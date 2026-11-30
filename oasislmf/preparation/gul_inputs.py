@@ -10,7 +10,7 @@ from collections import OrderedDict
 import pandas as pd
 import numpy as np
 
-from oasislmf.pytools.common.data import (building_count_dtype, correlations_headers, correlations_dtype, amplifications_dtype, items_dtype,
+from oasislmf.pytools.common.data import (areaperil_int, building_count_dtype, correlations_headers, correlations_dtype, amplifications_dtype, items_dtype,
                                           COVERAGE_BUILDINGS_FILE, coverage_buildings_dtype,
                                           coverage_buildings_headers,
                                           coverages_dtype, item_adjustment_dtype,
@@ -680,9 +680,11 @@ def get_gul_input_items(
     # If the keys file relates to a complex/custom model then look for a
     # ``modeldata`` column in the keys file, and ignore the area peril
     # and vulnerability ID columns, unless it's the dynamic model generator which
-    # uses them
+    # uses them. The placeholder areaperil_id is the largest value areaperil_int holds, which
+    # is what the former -1 wrapped to in items.bin, so it passes the range check (#2197).
     if 'model_data' in keys_df and 'areaperil_id' not in keys_df and 'vulnerability_id' not in keys_df:
-        keys_df['areaperil_id'] = keys_df['vulnerability_id'] = -1
+        keys_df['areaperil_id'] = np.iinfo(areaperil_int).max
+        keys_df['vulnerability_id'] = -1
     gul_inputs_df = merge_dataframes(
         keys_df,
         gul_inputs_df,
