@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from oasislmf.pytools.common.data import load_as_ndarray, oasis_int
+from oasislmf.pytools.common.data import _whole_numbers_as, load_as_ndarray, oasis_int
 from oasislmf.utils.exceptions import OasisException
 
 summary_map_dtype = np.dtype([('loc_id', oasis_int), ('item_id', oasis_int), ('peril_id', 'U3')])
@@ -94,3 +94,50 @@ def test_load_as_ndarray__csv_whole_number_floats_beyond_float64_precision(tmp_p
     (tmp_path / "big.csv").write_text("LocID,AreaPerilID\n1,18446744073709551615.0\n2,9007199254740993\n")
     result = load_as_ndarray(str(tmp_path), "big", dtype)
     assert result["AreaPerilID"].tolist() == [18446744073709551615, 9007199254740993]
+
+
+BIG_DTYPE = np.dtype([('LocID', np.int32), ('AreaPerilID', np.uint64)])
+
+
+def _load_big(tmp_path, values, dtype=BIG_DTYPE):
+    (tmp_path / "big.csv").write_text("LocID,AreaPerilID\n" + "".join(f"{i},{v}\n" for i, v in enumerate(values, 1)))
+    return load_as_ndarray(str(tmp_path), "big", dtype)
+
+
+def test_load_as_ndarray__csv_beyond_float64_precision_exponent_and_trailing_zeros(tmp_path):
+    result = _load_big(tmp_path, ["1.8446744073709551615e19", "9007199254740993.000", "+9007199254740995"])
+    assert result["AreaPerilID"].tolist() == [18446744073709551615, 9007199254740993, 9007199254740995]
+
+
+@pytest.mark.parametrize("value, match", [
+    ("9007199254740993.5", "not a whole number"),
+    ("1.84467440737095516155e19", "not a whole number"),
+    ("18446744073709551616", "out of range"),
+])
+def test_load_as_ndarray__csv_beyond_float64_precision_bad_values_raise(tmp_path, value, match):
+    with pytest.raises(OasisException, match=match):
+        _load_big(tmp_path, ["9007199254740993", value])
+
+
+def test_load_as_ndarray__csv_beyond_float64_precision_below_int64_raises(tmp_path):
+    dtype = np.dtype([('LocID', np.int32), ('AreaPerilID', np.int64)])
+    with pytest.raises(OasisException, match="out of range"):
+        _load_big(tmp_path, ["9007199254740993", "-9223372036854775809"], dtype)
+
+
+def test_load_as_ndarray__csv_no_integer_fields_keeps_loadtxt_error(tmp_path):
+    dtype = np.dtype([('peril_id', 'U3'), ('tiv', np.float64)])
+    (tmp_path / "tiv.csv").write_text("peril_id,tiv\nWTC,1.0\nWSS,abc\n")
+    with pytest.raises(ValueError):
+        load_as_ndarray(str(tmp_path), "tiv", dtype)
+
+
+@pytest.mark.parametrize("value, match", [
+    ("abc", "is not a number"),
+    ("1e", "is not a number"),
+    ("--1", "is not an integer"),
+    ("-1", "out of range"),
+])
+def test_whole_numbers_as__bad_text_raises(value, match):
+    with pytest.raises(OasisException, match=match):
+        _whole_numbers_as(np.array(["7", value]), np.uint64, "big.csv", "AreaPerilID")
