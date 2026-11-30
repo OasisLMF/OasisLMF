@@ -572,6 +572,8 @@ def run(run_dir,
         areaperil_j_to_Nhaz_bins = np.empty(max_areaperils_per_item, dtype=np.int64)
         areaperil_j_to_member_block = np.empty(max_areaperils_per_item, dtype=np.int32)
 
+        # prepare_event_samples' arrays, kept across events and grown to the largest
+        sample_workspace = new_sample_workspace(1024) if list_item_samples else None
         # what an event without any sparse item passes
         event_sample_codes = np.zeros(0, dtype=np.int64)
         event_sample_areaperil_j = np.zeros(0, dtype=np.int32)
@@ -727,8 +729,7 @@ def run(run_dir,
                                       norm_inv_cdf)
 
                 if list_item_samples:
-                    (event_sample_codes, event_sample_areaperil_j, event_sample_bins, event_sample_vuln,
-                     event_sample_haz, event_sample_losses_size) = prepare_event_samples(
+                    sample_workspace, n_event_samples, event_sample_losses_size = prepare_event_samples(
                         compute_info, coverages, compute, compute_depth, coverage_source_id,
                         items_event_data, items, item_mixed_cdf_groups,
                         fp_ap_inds, Nhaz_arr_this_event, item_map_ja_offsets, item_map_ja_mixed_cdf_group_idxs,
@@ -742,7 +743,12 @@ def run(run_dir,
                         placement_location_ja_offsets, placement_location_ja_placements,
                         placement_location_ja_code_offsets, placement_location_ja_codes,
                         sample_size, max_buildings, vuln_seeds, vuln_rndms_base, rng_index,
-                        haz_seeds, haz_rndms_base, hazard_rng_index)
+                        haz_seeds, haz_rndms_base, hazard_rng_index, sample_workspace)
+                    event_sample_codes = sample_workspace[0][:n_event_samples]
+                    event_sample_areaperil_j = sample_workspace[1][:n_event_samples]
+                    event_sample_bins = sample_workspace[4][:n_event_samples]
+                    event_sample_vuln = sample_workspace[5][:n_event_samples]
+                    event_sample_haz = sample_workspace[6][:n_event_samples]
                     if event_sample_losses_size > sample_losses.shape[0]:
                         sample_losses = np.zeros(event_sample_losses_size, dtype=oasis_float)
 
@@ -2890,7 +2896,7 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                           placement_location_ja_offsets, placement_location_ja_placements,
                           placement_location_ja_code_offsets, placement_location_ja_codes,
                           sample_size, n_buildings_max, vuln_seeds, vuln_rndms_base, n_vuln_rng,
-                          haz_seeds, haz_rndms_base, n_haz_rng):
+                          haz_seeds, haz_rndms_base, n_haz_rng, workspace):
     """List the live samples of the event's blended items, with their base random values.
 
     An item whose blended areaperil has several placements usually has most of its samples on
@@ -2910,13 +2916,14 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     so every item of the group reads the same ones.
 
     Returns:
-        tuple: per live sample, ``event_sample_codes`` (int64), its item code ``(building - 1) * S +
-        sample``, each sparse item's run ascending; ``event_sample_areaperil_j`` (int32), the item
-        areaperil it reads; ``event_sample_bins`` (int32, zeroed), where a source records its damage
-        bins; ``event_sample_vuln`` and ``event_sample_haz`` (float64), its damage and
-        hazard base random values (the latter 0 when the item draws no hazard); and the most sample
-        losses one coverage of the event holds, its sparse items' live samples and N * S for each
-        of its other items.
+        tuple: the workspace (``new_sample_workspace``), grown if this event needed more, which the
+        caller keeps for the next; the number n of live samples; and the most sample losses one
+        coverage of the event holds, its sparse items' live samples and N * S for each of its other
+        items. The workspace's first n entries are, per live sample: its item code
+        ``(building - 1) * S + sample``, each sparse item's run ascending (``codes``); the item
+        areaperil it reads (``codes_j``); where a source records its damage bin (``bins``); and its
+        damage and hazard base random values (``vuln_values``, ``haz_values``, the latter 0 when
+        the item draws no hazard).
     """
     # The group areaperils with hazard this event, bucketed by mixed cdf group (a counting sort):
     # only the groups of items of several placements, which are the only ones read below. A
@@ -2943,17 +2950,14 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
 
     # per live sample: its code, areaperil, and the keys of its damage and hazard draws,
     # (rng group, building, sample) as rng_index * B * S + code (-1 for no hazard draw)
-    capacity = 1024
-    codes = np.empty(capacity, dtype=np.int64)
-    codes_j = np.empty(capacity, dtype=np.int32)
-    vuln_keys = np.empty(capacity, dtype=np.int64)
-    haz_keys = np.empty(capacity, dtype=np.int64)
+    # The arrays are the run's workspace (new_sample_workspace), kept across events and grown only
+    # when an event needs more than any before; nothing is cleared, every entry read being written
+    # for the event first.
+    (codes, codes_j, vuln_keys, haz_keys, bins, vuln_values, haz_values,
+     scratch_a, scratch_b, scratch_c, scratch_j, sort_counts) = workspace
+    capacity = codes.shape[0]
     n_codes = 0
     rng_stride = n_buildings_max * sample_size
-    # sort_codes' scratch, grown to the largest item
-    sort_code_buf = np.empty(1024, dtype=np.int64)
-    sort_j_buf = np.empty(1024, dtype=np.int32)
-    sort_counts = np.empty(1 << RADIX_MAX_BITS, dtype=np.int64)
     # per rng group, the buildings 1..n drawn as full blocks
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
     haz_full = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
@@ -3046,11 +3050,11 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                         codes[n_codes] = np.int64(run[c]) - code_start
                         codes_j[n_codes] = areaperil_j
                         n_codes += 1
-            if n_codes - item_first > sort_code_buf.shape[0]:
-                sort_code_buf = np.empty(2 * (n_codes - item_first), dtype=np.int64)
-                sort_j_buf = np.empty(2 * (n_codes - item_first), dtype=np.int32)
+            if scratch_a.shape[0] < capacity:
+                scratch_a = np.empty(capacity, dtype=np.int64)
+                scratch_j = np.empty(capacity, dtype=np.int32)
             # several placements interleave their samples
-            sort_codes(codes, codes_j, item_first, n_codes, n_buildings * sample_size - 1, sort_code_buf, sort_j_buf,
+            sort_codes(codes, codes_j, item_first, n_codes, n_buildings * sample_size - 1, scratch_a, scratch_j,
                        sort_counts)
             for k in range(item_first, n_codes):
                 vuln_keys[k] = rng * rng_stride + codes[k]
@@ -3065,11 +3069,35 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
             coverage_samples += n_codes - item_first
         max_coverage_samples = max(max_coverage_samples, coverage_samples)
 
-    return (codes[:n_codes], codes_j[:n_codes],
-            np.zeros(n_codes, dtype=np.int32),
-            draw_keyed_samples(vuln_keys[:n_codes], vuln_seeds, vuln_rndms_base, vuln_full, sample_size, n_buildings_max),
-            draw_keyed_samples(haz_keys[:n_codes], haz_seeds, haz_rndms_base, haz_full, sample_size, n_buildings_max),
-            max_coverage_samples)
+    if bins.shape[0] < capacity:
+        bins = np.empty(capacity, dtype=np.int32)
+        vuln_values = np.empty(capacity, dtype=np.float64)
+        haz_values = np.empty(capacity, dtype=np.float64)
+        scratch_b = np.empty(capacity, dtype=np.int64)
+        scratch_c = np.empty(capacity, dtype=np.int64)
+    if scratch_a.shape[0] < capacity:
+        scratch_a = np.empty(capacity, dtype=np.int64)
+        scratch_j = np.empty(capacity, dtype=np.int32)
+    # the keys are sorted in place (nothing reads them after the draws), with their positions
+    draw_keyed_samples(vuln_keys, n_codes, vuln_values, scratch_a, scratch_b, scratch_c, sort_counts, vuln_seeds,
+                       vuln_rndms_base, vuln_full, sample_size, n_buildings_max)
+    draw_keyed_samples(haz_keys, n_codes, haz_values, scratch_a, scratch_b, scratch_c, sort_counts, haz_seeds,
+                       haz_rndms_base, haz_full, sample_size, n_buildings_max)
+    return ((codes, codes_j, vuln_keys, haz_keys, bins, vuln_values, haz_values, scratch_a, scratch_b, scratch_c,
+             scratch_j, sort_counts), n_codes, max_coverage_samples)
+
+
+@nb.njit(cache=True)
+def new_sample_workspace(capacity):
+    """The arrays prepare_event_samples fills per event, kept across events: the live samples' codes,
+    areaperils, damage and hazard keys, the sources' damage bins, the drawn values, and sort scratch.
+    """
+    return (np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int32),
+            np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int64),
+            np.empty(capacity, dtype=np.int32), np.empty(capacity, dtype=np.float64),
+            np.empty(capacity, dtype=np.float64), np.empty(capacity, dtype=np.int64),
+            np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int64),
+            np.empty(capacity, dtype=np.int32), np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
 
 
 @nb.njit(cache=True)
@@ -3081,8 +3109,10 @@ def _resized(a, n, capacity):
 
 
 @nb.njit(cache=True)
-def draw_keyed_samples(sample_keys, seeds, rndms_base, full_buildings, sample_size, n_buildings_max):
-    """The base random value of each key ``rng_index * B * S + (building - 1) * S + sample``; 0 for -1.
+def draw_keyed_samples(sample_keys, n, values, positions, key_scratch, position_scratch, counts, seeds, rndms_base,
+                       full_buildings, sample_size, n_buildings_max):
+    """Write into ``values[:n]`` the base random value of each of ``sample_keys[:n]``, keys
+    ``rng_index * B * S + (building - 1) * S + sample``, or 0 for a key of -1.
 
     The first building reads the rng group's row, ``rndms_base``. Any other is drawn once per (rng
     group, building) present: the full Latin Hypercube block when the building is among the group's
@@ -3090,24 +3120,24 @@ def draw_keyed_samples(sample_keys, seeds, rndms_base, full_buildings, sample_si
     over the distinct samples asked for, the union of what the group's items need, so that they
     agree on each value.
 
-    The keys are radix-sorted with their positions (``sort_codes``), so that equal keys, and a
-    (rng group, building)'s keys, are runs: each distinct key is drawn once and its value written
-    straight to the positions that asked for it.
+    The keys are radix-sorted in place with their positions (``sort_codes``): equal keys, and a
+    (rng group, building)'s keys, are then runs, so each distinct key is drawn once and its value
+    written straight to the positions that asked for it. ``sample_keys`` is therefore overwritten;
+    ``positions`` and the two scratch arrays hold at least ``n``, ``counts`` ``2 ** RADIX_MAX_BITS``.
     """
-    n = sample_keys.shape[0]
-    values = np.zeros(n, dtype=np.float64)
-    keys = np.empty(n, dtype=np.int64)
-    positions = np.empty(n, dtype=np.int64)
+    keys = sample_keys
     n_keys = 0
     max_key = 0
     for k in range(n):
-        if sample_keys[k] >= 0:
-            keys[n_keys] = sample_keys[k]
+        key = sample_keys[k]
+        if key >= 0:
+            keys[n_keys] = key
             positions[n_keys] = k
-            max_key = max(max_key, sample_keys[k])
+            max_key = max(max_key, key)
             n_keys += 1
-    sort_codes(keys, positions, 0, n_keys, max_key, np.empty(n_keys, dtype=np.int64), np.empty(n_keys, dtype=np.int64),
-               np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
+        else:
+            values[k] = 0.
+    sort_codes(keys, positions, 0, n_keys, max_key, key_scratch, position_scratch, counts)
 
     perms = np.empty(max(sample_size, 1), dtype=np.float64)
     # the identity for _lh_philox_partial_block, which keeps it so
@@ -3149,4 +3179,3 @@ def draw_keyed_samples(sample_keys, seeds, rndms_base, full_buildings, sample_si
             else:
                 values[positions[e]] = block[i]
         run_start = run_end
-    return values
