@@ -116,12 +116,12 @@ The final column is `damage_type`. It must be present in the csv file: csvtobin 
 
 | damage_type | Meaning |
 |:------------|:--------|
-| 0           | Default. Inferred from the last damage bin: if its `bin_to` is at most 1, damage values are factors of the TIV; otherwise they are absolute amounts |
+| 0           | Default. Inferred from the bin that sets the type (see below): if its `bin_to` is at most 1, damage values are factors of the TIV; otherwise they are absolute amounts |
 | 1           | Relative: damage values are factors applied to the TIV |
 | 2           | Absolute: damage values are loss amounts, and the TIV is not used |
 | 3           | Duration: damage values are numbers of days, applied to the annual TIV converted to a daily amount (TIV / 365) |
 
-gulmc reads the damage type from the last damage bin in use, so a model should use the same value for every bin. Files written for the old `interval_type` convention have zeros in this column, which gives the default behaviour. See [Absolute Damage](../../explanation/absolute-damage.rst) for worked examples.
+The type is set per vulnerability function, not for the whole dictionary. For each item, gulmc reads `damage_type` from the highest damage bin that the item's effective damage distribution reaches, and applies it to every damage value sampled for that item. A model can therefore mix types in one dictionary by giving each type its own contiguous range of bins and having each vulnerability function use only one range. For example, [PiWindBI](https://github.com/OasisLMF/OasisModels/tree/main/PiWindBI) has relative bins 1-12, absolute bins 13-24 and duration bins 25-36. A vulnerability function whose bins span more than one type is given the type of the highest bin it reaches. Files written for the old `interval_type` convention have zeros in this column, which gives the default behaviour. See [Absolute Damage](../../explanation/absolute-damage.rst) for worked examples.
 
 The data should be ordered by bin_index ascending and not contain nulls. The bin_index should be a contiguous sequence of integers starting from 1.
 
