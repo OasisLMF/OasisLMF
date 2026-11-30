@@ -222,10 +222,8 @@ def to_norm_space(unif, x_min, inv_factor, norm_inv_cdf):
     its own: transformed once here rather than once per item, building and sample (see
     ``get_corr_rval_norm``).
     """
-    N = len(norm_inv_cdf)
     for row in range(unif.shape[0]):
-        for col in range(unif.shape[1]):
-            unif[row, col] = norm_inv_cdf_lookup(unif[row, col], x_min, inv_factor, norm_inv_cdf, N)
+        fill_norm_row(unif[row], unif[row], x_min, inv_factor, norm_inv_cdf)
 
 
 @njit(cache=True, fastmath=True, inline='always')

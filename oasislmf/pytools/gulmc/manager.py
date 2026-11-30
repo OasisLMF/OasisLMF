@@ -1853,6 +1853,9 @@ def _compute_event_losses_core(compute_info,
                     run_lengths[item_j] = n_buildings * sample_size
                 building_i = 0
                 while (sample_k < sample_end) if sparse else (building_i < n_buildings):
+                    # a base row is in uniform space unless a correlated item's group row is taken below
+                    vuln_is_norm = False
+                    haz_is_norm = False
                     if sparse:
                         building_i = event_sample_codes[sample_k] // sample_size
                         run_start = sample_k
@@ -1875,8 +1878,6 @@ def _compute_event_losses_core(compute_info,
                         areaperil_j_of_sample = areaperil_j_of_building
                         vuln_base = vuln_draw_scratch
                         haz_base = haz_draw_scratch
-                        vuln_is_norm = False
-                        haz_is_norm = False
                         out_start = run_offset + run_start - item_event_data['sample_start']
                         # a source keeps its listed samples' bins for its dependents; anything else's go to scratch
                         src_bin_out = event_sample_bins[run_start:sample_k] if store_source_bin else sample_bin_buf
@@ -1887,8 +1888,6 @@ def _compute_event_losses_core(compute_info,
                         # every sample reads areaperil 0: an item of several placements is sparse, and
                         # effective damageability samples the mixture
                         areaperil_j_of_sample = areaperil_j_single
-                        vuln_is_norm = False
-                        haz_is_norm = False
                         if building_i == 0:
                             vuln_base = vuln_rndms_base[rng_index]
                             if compute_info['do_correlation'] and item['damage_correlation_value'] > 0:
@@ -2953,7 +2952,6 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     # when an event needs more than any before; nothing is cleared, every entry read being written
     # for the event first.
     codes, codes_j, bins, vuln_values, haz_values, scratch_a, scratch_j, sort_counts, listed_items = workspace
-    capacity = codes.shape[0]
     n_codes = 0
     n_listed = 0
     # per rng group, the buildings 1..n drawn as full blocks
@@ -2999,11 +2997,7 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                 # a debug run writes every sample's random values: list them all, each with the
                 # areaperil its placement reads (-1 unplaced, or on a placement no areaperil covers)
                 n_samples = n_buildings * sample_size
-                if n_codes + n_samples > capacity:
-                    while n_codes + n_samples > capacity:
-                        capacity *= 2
-                    codes = _resized(codes, n_codes, capacity)
-                    codes_j = _resized(codes_j, n_codes, capacity)
+                codes, codes_j = _reserved(codes, codes_j, n_codes, n_codes + n_samples)
                 for k in range(n_samples):
                     codes[n_codes + k] = k
                     codes_j[n_codes + k] = -1
@@ -3035,18 +3029,14 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                     run = placement_location_ja_codes[placement_location_ja_code_offsets[d]:placement_location_ja_code_offsets[d + 1]]
                     lo = np.searchsorted(run, code_start)
                     hi = np.searchsorted(run, code_end)
-                    if n_codes + hi - lo > capacity:
-                        while n_codes + hi - lo > capacity:
-                            capacity *= 2
-                        codes = _resized(codes, n_codes, capacity)
-                        codes_j = _resized(codes_j, n_codes, capacity)
+                    codes, codes_j = _reserved(codes, codes_j, n_codes, n_codes + hi - lo)
                     for c in range(lo, hi):
                         codes[n_codes] = np.int64(run[c]) - code_start
                         codes_j[n_codes] = areaperil_j
                         n_codes += 1
-            if scratch_a.shape[0] < capacity:
-                scratch_a = np.empty(capacity, dtype=np.int64)
-                scratch_j = np.empty(capacity, dtype=np.int32)
+            if scratch_a.shape[0] < codes.shape[0]:
+                scratch_a = np.empty(codes.shape[0], dtype=np.int64)
+                scratch_j = np.empty(codes.shape[0], dtype=np.int32)
             # several placements interleave their samples
             sort_codes(codes, codes_j, item_first, n_codes, n_buildings * sample_size - 1, scratch_a, scratch_j,
                        sort_counts)
@@ -3064,10 +3054,10 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
             coverage_samples += n_codes - item_first
         max_coverage_samples = max(max_coverage_samples, coverage_samples)
 
-    if bins.shape[0] < capacity:
-        bins = np.empty(capacity, dtype=np.int32)
-        vuln_values = np.empty(capacity, dtype=np.float64)
-        haz_values = np.empty(capacity, dtype=np.float64)
+    if bins.shape[0] < codes.shape[0]:
+        bins = np.empty(codes.shape[0], dtype=np.int32)
+        vuln_values = np.empty(codes.shape[0], dtype=np.float64)
+        haz_values = np.empty(codes.shape[0], dtype=np.float64)
     draw_group_samples(codes, items_event_data, listed_items, n_listed, False, vuln_values, n_vuln_rng, vuln_seeds,
                        vuln_rndms_base, vuln_full, sample_size)
     draw_group_samples(codes, items_event_data, listed_items, n_listed, True, haz_values, n_haz_rng, haz_seeds,
@@ -3095,6 +3085,17 @@ def _resized(a, n, capacity):
     out = np.empty(capacity, dtype=a.dtype)
     out[:n] = a[:n]
     return out
+
+
+@nb.njit(cache=True)
+def _reserved(codes, codes_j, n, needed):
+    """``codes`` and ``codes_j``, doubled as often as needed to hold ``needed``, their first ``n`` kept."""
+    capacity = codes.shape[0]
+    if needed <= capacity:
+        return codes, codes_j
+    while needed > capacity:
+        capacity *= 2
+    return _resized(codes, n, capacity), _resized(codes_j, n, capacity)
 
 
 @nb.njit(cache=True)
