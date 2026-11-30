@@ -3163,16 +3163,15 @@ def draw_group_samples(codes, items_event_data, listed_items, n_listed, hazard, 
         k0 = np.uint32(seed & PHILOX_U32_MASK)
         k1 = np.uint32(seed >> PHILOX_SHIFT32)
         while True:
-            # the group's next building: the lowest one an item still has samples in
-            building_i = -1
+            # the group's next building: the one of the lowest code its items have left
+            next_code = -1
             for g in range(g0, g1):
                 e = cursors[g]
-                if e < items_event_data[group_items[g]]['sample_end']:
-                    b = codes[e] // S
-                    if building_i < 0 or b < building_i:
-                        building_i = b
-            if building_i < 0:
+                if e < items_event_data[group_items[g]]['sample_end'] and (next_code < 0 or codes[e] < next_code):
+                    next_code = codes[e]
+            if next_code < 0:
                 break
+            building_i = next_code // S
             code_base = building_i * S
             code_end = code_base + S
             full_block = building_i < full_buildings[rng]
