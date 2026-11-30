@@ -2804,7 +2804,7 @@ RADIX_MAX_BITS = 16  # the widest radix digit: a histogram of 65536 counts
 def sort_codes(codes, payload, start, end, max_code, code_buf, payload_buf, counts):
     """Sort ``codes[start:end]`` ascending in place, moving ``payload`` along with them.
 
-    The codes are distinct and in [0, max_code]. An insertion sort below 16 codes, otherwise an
+    The codes are in [0, max_code]; equal ones keep their order. An insertion sort below 16 codes, otherwise an
     LSD radix sort, linear in the codes: its digit is about log2 of their number (6 to
     ``RADIX_MAX_BITS`` bits), so a short run does not pay for a wide histogram, and it takes as
     many passes as ``max_code`` has digits. ``code_buf`` and ``payload_buf`` are scratch of at least
@@ -3089,10 +3089,26 @@ def draw_keyed_samples(sample_keys, seeds, rndms_base, full_buildings, sample_si
     first ``full_buildings[rng_index]``, which some item computes whole; otherwise a partial block
     over the distinct samples asked for, the union of what the group's items need, so that they
     agree on each value.
+
+    The keys are radix-sorted with their positions (``sort_codes``), so that equal keys, and a
+    (rng group, building)'s keys, are runs: each distinct key is drawn once and its value written
+    straight to the positions that asked for it.
     """
-    values = np.zeros(sample_keys.shape[0], dtype=np.float64)
-    keys = np.unique(sample_keys[sample_keys >= 0])
-    key_values = np.empty(keys.shape[0], dtype=np.float64)
+    n = sample_keys.shape[0]
+    values = np.zeros(n, dtype=np.float64)
+    keys = np.empty(n, dtype=np.int64)
+    positions = np.empty(n, dtype=np.int64)
+    n_keys = 0
+    max_key = 0
+    for k in range(n):
+        if sample_keys[k] >= 0:
+            keys[n_keys] = sample_keys[k]
+            positions[n_keys] = k
+            max_key = max(max_key, sample_keys[k])
+            n_keys += 1
+    sort_codes(keys, positions, 0, n_keys, max_key, np.empty(n_keys, dtype=np.int64), np.empty(n_keys, dtype=np.int64),
+               np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
+
     perms = np.empty(max(sample_size, 1), dtype=np.float64)
     # the identity for _lh_philox_partial_block, which keeps it so
     identity_perms = np.arange(1, max(sample_size, 1) + 1).astype(np.float64)
@@ -3100,32 +3116,37 @@ def draw_keyed_samples(sample_keys, seeds, rndms_base, full_buildings, sample_si
     block = np.empty(max(sample_size, 1), dtype=np.float64)
     samples = np.empty(max(sample_size, 1), dtype=np.int64)
     run_start = 0
-    while run_start < keys.shape[0]:
+    while run_start < n_keys:
+        # a (rng group, building)'s keys, and its distinct samples, ascending
         run_key = keys[run_start] // sample_size
         run_end = run_start
-        while run_end < keys.shape[0] and keys[run_end] // sample_size == run_key:
-            samples[run_end - run_start] = keys[run_end] - run_key * sample_size
+        m = 0
+        while run_end < n_keys and keys[run_end] // sample_size == run_key:
+            if run_end == run_start or keys[run_end] != keys[run_end - 1]:
+                samples[m] = keys[run_end] - run_key * sample_size
+                m += 1
             run_end += 1
         rng = run_key // n_buildings_max
         building_i = run_key - rng * n_buildings_max
-        m = run_end - run_start
-        if building_i == 0:
-            for i in range(m):
-                key_values[run_start + i] = rndms_base[rng, samples[i]]
-        else:
+        full_block = building_i < full_buildings[rng]
+        if building_i > 0:
             seed = np.uint64(seeds[rng])
             k0 = np.uint32(seed & PHILOX_U32_MASK)
             k1 = np.uint32(seed >> PHILOX_SHIFT32)
-            if building_i < full_buildings[rng]:
+            if full_block:
                 _lh_philox_block(k0, k1, building_i, sample_size, perms, block)
-                for i in range(m):
-                    key_values[run_start + i] = block[samples[i]]
             else:
                 _lh_philox_partial_block(k0, k1, building_i, sample_size, samples, m, identity_perms, swapped, block)
-                for i in range(m):
-                    key_values[run_start + i] = block[i]
+        # each key's value to the positions that asked for it: the i-th distinct sample's
+        i = -1
+        for e in range(run_start, run_end):
+            if e == run_start or keys[e] != keys[e - 1]:
+                i += 1
+            if building_i == 0:
+                values[positions[e]] = rndms_base[rng, samples[i]]
+            elif full_block:
+                values[positions[e]] = block[samples[i]]
+            else:
+                values[positions[e]] = block[i]
         run_start = run_end
-    for k in range(sample_keys.shape[0]):
-        if sample_keys[k] >= 0:
-            values[k] = key_values[np.searchsorted(keys, sample_keys[k])]
     return values
