@@ -742,13 +742,13 @@ def run(run_dir,
                         placement_item_ind, placement_item_locations, placement_item_code_starts,
                         placement_location_ja_offsets, placement_location_ja_placements,
                         placement_location_ja_code_offsets, placement_location_ja_codes,
-                        sample_size, max_buildings, vuln_seeds, vuln_rndms_base, rng_index,
+                        sample_size, vuln_seeds, vuln_rndms_base, rng_index,
                         haz_seeds, haz_rndms_base, hazard_rng_index, sample_workspace)
                     event_sample_codes = sample_workspace[0][:n_event_samples]
                     event_sample_areaperil_j = sample_workspace[1][:n_event_samples]
-                    event_sample_bins = sample_workspace[4][:n_event_samples]
-                    event_sample_vuln = sample_workspace[5][:n_event_samples]
-                    event_sample_haz = sample_workspace[6][:n_event_samples]
+                    event_sample_bins = sample_workspace[2][:n_event_samples]
+                    event_sample_vuln = sample_workspace[3][:n_event_samples]
+                    event_sample_haz = sample_workspace[4][:n_event_samples]
                     if event_sample_losses_size > sample_losses.shape[0]:
                         sample_losses = np.zeros(event_sample_losses_size, dtype=oasis_float)
 
@@ -2895,7 +2895,7 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                           placement_item_ind, placement_item_locations, placement_item_code_starts,
                           placement_location_ja_offsets, placement_location_ja_placements,
                           placement_location_ja_code_offsets, placement_location_ja_codes,
-                          sample_size, n_buildings_max, vuln_seeds, vuln_rndms_base, n_vuln_rng,
+                          sample_size, vuln_seeds, vuln_rndms_base, n_vuln_rng,
                           haz_seeds, haz_rndms_base, n_haz_rng, workspace):
     """List the live samples of the event's blended items, with their base random values.
 
@@ -2912,7 +2912,7 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     source records its live samples' damage bins (``event_sample_bins``), and its dependent reads
     the bin at each of its own live samples, "no damage" where its source has none.
 
-    A sample's base random values are its rng group's, per building (see ``draw_keyed_samples``),
+    A sample's base random values are its rng group's, per building (see ``draw_group_samples``),
     so every item of the group reads the same ones.
 
     Returns:
@@ -2948,16 +2948,14 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                 touched[bucket_fill[bucket]] = item_map_ja_mixed_cdf_group_areaperil_idxs[item_pos]
                 bucket_fill[bucket] += 1
 
-    # per live sample: its code, areaperil, and the keys of its damage and hazard draws,
-    # (rng group, building, sample) as rng_index * B * S + code (-1 for no hazard draw)
+    # per live sample: its code and areaperil; per listed (sparse) item, its item_i.
     # The arrays are the run's workspace (new_sample_workspace), kept across events and grown only
     # when an event needs more than any before; nothing is cleared, every entry read being written
     # for the event first.
-    (codes, codes_j, vuln_keys, haz_keys, bins, vuln_values, haz_values,
-     scratch_a, scratch_b, scratch_c, scratch_j, sort_counts) = workspace
+    codes, codes_j, bins, vuln_values, haz_values, scratch_a, scratch_j, sort_counts, listed_items = workspace
     capacity = codes.shape[0]
     n_codes = 0
-    rng_stride = n_buildings_max * sample_size
+    n_listed = 0
     # per rng group, the buildings 1..n drawn as full blocks
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
     haz_full = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
@@ -3006,8 +3004,6 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                         capacity *= 2
                     codes = _resized(codes, n_codes, capacity)
                     codes_j = _resized(codes_j, n_codes, capacity)
-                    vuln_keys = _resized(vuln_keys, n_codes, capacity)
-                    haz_keys = _resized(haz_keys, n_codes, capacity)
                 for k in range(n_samples):
                     codes[n_codes + k] = k
                     codes_j[n_codes + k] = -1
@@ -3044,8 +3040,6 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                             capacity *= 2
                         codes = _resized(codes, n_codes, capacity)
                         codes_j = _resized(codes_j, n_codes, capacity)
-                        vuln_keys = _resized(vuln_keys, n_codes, capacity)
-                        haz_keys = _resized(haz_keys, n_codes, capacity)
                     for c in range(lo, hi):
                         codes[n_codes] = np.int64(run[c]) - code_start
                         codes_j[n_codes] = areaperil_j
@@ -3056,9 +3050,10 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
             # several placements interleave their samples
             sort_codes(codes, codes_j, item_first, n_codes, n_buildings * sample_size - 1, scratch_a, scratch_j,
                        sort_counts)
-            for k in range(item_first, n_codes):
-                vuln_keys[k] = rng * rng_stride + codes[k]
-                haz_keys[k] = haz_rng * rng_stride + codes[k] if haz_rng >= 0 else -1
+            if n_listed == listed_items.shape[0]:
+                listed_items = _resized(listed_items, n_listed, 2 * n_listed)
+            listed_items[n_listed] = item_i
+            n_listed += 1
             items_event_data[item_i]['sparse'] = 1
             items_event_data[item_i]['sample_start'] = item_first
             items_event_data[item_i]['sample_end'] = n_codes
@@ -3073,31 +3068,25 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
         bins = np.empty(capacity, dtype=np.int32)
         vuln_values = np.empty(capacity, dtype=np.float64)
         haz_values = np.empty(capacity, dtype=np.float64)
-        scratch_b = np.empty(capacity, dtype=np.int64)
-        scratch_c = np.empty(capacity, dtype=np.int64)
-    if scratch_a.shape[0] < capacity:
-        scratch_a = np.empty(capacity, dtype=np.int64)
-        scratch_j = np.empty(capacity, dtype=np.int32)
-    # the keys are sorted in place (nothing reads them after the draws), with their positions
-    draw_keyed_samples(vuln_keys, n_codes, vuln_values, scratch_a, scratch_b, scratch_c, sort_counts, vuln_seeds,
-                       vuln_rndms_base, vuln_full, sample_size, n_buildings_max)
-    draw_keyed_samples(haz_keys, n_codes, haz_values, scratch_a, scratch_b, scratch_c, sort_counts, haz_seeds,
-                       haz_rndms_base, haz_full, sample_size, n_buildings_max)
-    return ((codes, codes_j, vuln_keys, haz_keys, bins, vuln_values, haz_values, scratch_a, scratch_b, scratch_c,
-             scratch_j, sort_counts), n_codes, max_coverage_samples)
+    draw_group_samples(codes, items_event_data, listed_items, n_listed, False, vuln_values, n_vuln_rng, vuln_seeds,
+                       vuln_rndms_base, vuln_full, sample_size)
+    draw_group_samples(codes, items_event_data, listed_items, n_listed, True, haz_values, n_haz_rng, haz_seeds,
+                       haz_rndms_base, haz_full, sample_size)
+    return ((codes, codes_j, bins, vuln_values, haz_values, scratch_a, scratch_j, sort_counts, listed_items),
+            n_codes, max_coverage_samples)
 
 
 @nb.njit(cache=True)
 def new_sample_workspace(capacity):
     """The arrays prepare_event_samples fills per event, kept across events: the live samples' codes,
-    areaperils, damage and hazard keys, the sources' damage bins, the drawn values, and sort scratch.
+    areaperils, the sources' damage bins, the drawn damage and hazard values, the item sort's
+    scratch, and the listed (sparse) items.
     """
     return (np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int32),
-            np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int64),
             np.empty(capacity, dtype=np.int32), np.empty(capacity, dtype=np.float64),
             np.empty(capacity, dtype=np.float64), np.empty(capacity, dtype=np.int64),
-            np.empty(capacity, dtype=np.int64), np.empty(capacity, dtype=np.int64),
-            np.empty(capacity, dtype=np.int32), np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
+            np.empty(capacity, dtype=np.int32), np.empty(1 << RADIX_MAX_BITS, dtype=np.int64),
+            np.empty(capacity, dtype=np.int64))
 
 
 @nb.njit(cache=True)
@@ -3109,73 +3098,126 @@ def _resized(a, n, capacity):
 
 
 @nb.njit(cache=True)
-def draw_keyed_samples(sample_keys, n, values, positions, key_scratch, position_scratch, counts, seeds, rndms_base,
-                       full_buildings, sample_size, n_buildings_max):
-    """Write into ``values[:n]`` the base random value of each of ``sample_keys[:n]``, keys
-    ``rng_index * B * S + (building - 1) * S + sample``, or 0 for a key of -1.
+def draw_group_samples(codes, items_event_data, listed_items, n_listed, hazard, values, n_rng, seeds, rndms_base,
+                       full_buildings, sample_size):
+    """Write the base random value of each live sample of the ``n_listed`` listed (sparse) items.
 
-    The first building reads the rng group's row, ``rndms_base``. Any other is drawn once per (rng
-    group, building) present: the full Latin Hypercube block when the building is among the group's
-    first ``full_buildings[rng_index]``, which some item computes whole; otherwise a partial block
-    over the distinct samples asked for, the union of what the group's items need, so that they
-    agree on each value.
+    A listed item's live samples are ``codes[sample_start:sample_end]``, codes
+    ``(building - 1) * S + sample`` ascending; ``values[e]`` gets the value of ``codes[e]``, or 0
+    when the item has no rng group (no hazard draw). The rng group is the item's damage one, or
+    its hazard one if ``hazard``.
 
-    The keys are radix-sorted in place with their positions (``sort_codes``): equal keys, and a
-    (rng group, building)'s keys, are then runs, so each distinct key is drawn once and its value
-    written straight to the positions that asked for it. ``sample_keys`` is therefore overwritten;
-    ``positions`` and the two scratch arrays hold at least ``n``, ``counts`` ``2 ** RADIX_MAX_BITS``.
+    The first building reads the group's row, ``rndms_base``. Any other is drawn once per (rng
+    group, building): the full Latin Hypercube block when the building is among the group's first
+    ``full_buildings[rng_index]``, which some item computes whole; otherwise a partial block over
+    the union of the samples the group's items ask for. That union is given ascending:
+    ``_lh_philox_partial_block`` gives the i-th sample asked for the i-th stratum, so the group's
+    items agree on each value only if they ask for the same set in the same order.
+
+    Nothing is sorted. An item's run being ascending, its samples of one building are a contiguous
+    segment: the group's items are walked together building by building, one cursor each, and
+    the union is marked over the S samples.
     """
-    keys = sample_keys
-    n_keys = 0
-    max_key = 0
-    for k in range(n):
-        key = sample_keys[k]
-        if key >= 0:
-            keys[n_keys] = key
-            positions[n_keys] = k
-            max_key = max(max_key, key)
-            n_keys += 1
+    S = max(sample_size, 1)
+    # the listed items bucketed by rng group (a counting sort)
+    group_offsets = np.zeros(n_rng + 1, dtype=np.int64)
+    for k in range(n_listed):
+        item_i = listed_items[k]
+        rng = items_event_data[item_i]['hazard_rng_index'] if hazard else items_event_data[item_i]['rng_index']
+        if rng >= 0:
+            group_offsets[rng + 1] += 1
         else:
-            values[k] = 0.
-    sort_codes(keys, positions, 0, n_keys, max_key, key_scratch, position_scratch, counts)
+            for e in range(items_event_data[item_i]['sample_start'], items_event_data[item_i]['sample_end']):
+                values[e] = 0.
+    for rng in range(n_rng):
+        group_offsets[rng + 1] += group_offsets[rng]
+    group_items = np.empty(group_offsets[n_rng], dtype=np.int64)
+    cursors = np.empty(group_offsets[n_rng], dtype=np.int64)
+    fill = group_offsets[:n_rng].copy()
+    for k in range(n_listed):
+        item_i = listed_items[k]
+        rng = items_event_data[item_i]['hazard_rng_index'] if hazard else items_event_data[item_i]['rng_index']
+        if rng >= 0:
+            group_items[fill[rng]] = item_i
+            fill[rng] += 1
 
-    perms = np.empty(max(sample_size, 1), dtype=np.float64)
+    perms = np.empty(S, dtype=np.float64)
     # the identity for _lh_philox_partial_block, which keeps it so
-    identity_perms = np.arange(1, max(sample_size, 1) + 1).astype(np.float64)
-    swapped = np.empty(max(sample_size, 1), dtype=np.int64)
-    block = np.empty(max(sample_size, 1), dtype=np.float64)
-    samples = np.empty(max(sample_size, 1), dtype=np.int64)
-    run_start = 0
-    while run_start < n_keys:
-        # a (rng group, building)'s keys, and its distinct samples, ascending
-        run_key = keys[run_start] // sample_size
-        run_end = run_start
-        m = 0
-        while run_end < n_keys and keys[run_end] // sample_size == run_key:
-            if run_end == run_start or keys[run_end] != keys[run_end - 1]:
-                samples[m] = keys[run_end] - run_key * sample_size
-                m += 1
-            run_end += 1
-        rng = run_key // n_buildings_max
-        building_i = run_key - rng * n_buildings_max
-        full_block = building_i < full_buildings[rng]
-        if building_i > 0:
-            seed = np.uint64(seeds[rng])
-            k0 = np.uint32(seed & PHILOX_U32_MASK)
-            k1 = np.uint32(seed >> PHILOX_SHIFT32)
-            if full_block:
+    identity_perms = np.arange(1, S + 1).astype(np.float64)
+    swapped = np.empty(S, dtype=np.int64)
+    block = np.empty(S, dtype=np.float64)
+    samples = np.empty(S, dtype=np.int64)
+    # per sample: the (group, building) stamp that last marked it, and its rank in the union
+    mark = np.full(S, -1, dtype=np.int64)
+    slot = np.empty(S, dtype=np.int64)
+    stamp = 0
+    for rng in range(n_rng):
+        g0 = group_offsets[rng]
+        g1 = group_offsets[rng + 1]
+        if g0 == g1:
+            continue
+        for g in range(g0, g1):
+            cursors[g] = items_event_data[group_items[g]]['sample_start']
+        seed = np.uint64(seeds[rng])
+        k0 = np.uint32(seed & PHILOX_U32_MASK)
+        k1 = np.uint32(seed >> PHILOX_SHIFT32)
+        while True:
+            # the group's next building: the lowest one an item still has samples in
+            building_i = -1
+            for g in range(g0, g1):
+                e = cursors[g]
+                if e < items_event_data[group_items[g]]['sample_end']:
+                    b = codes[e] // S
+                    if building_i < 0 or b < building_i:
+                        building_i = b
+            if building_i < 0:
+                break
+            code_base = building_i * S
+            code_end = code_base + S
+            full_block = building_i < full_buildings[rng]
+            if building_i > 0 and full_block:
                 _lh_philox_block(k0, k1, building_i, sample_size, perms, block)
-            else:
+            elif building_i > 0:
+                # the union of the samples asked for, ascending
+                stamp += 1
+                m = 0
+                for g in range(g0, g1):
+                    end = items_event_data[group_items[g]]['sample_end']
+                    e = cursors[g]
+                    while e < end and codes[e] < code_end:
+                        s = codes[e] - code_base
+                        if mark[s] != stamp:
+                            mark[s] = stamp
+                            samples[m] = s
+                            m += 1
+                        e += 1
+                if m * m > S:
+                    i = 0
+                    for s in range(S):
+                        if mark[s] == stamp:
+                            samples[i] = s
+                            i += 1
+                else:
+                    for i in range(1, m):
+                        s = samples[i]
+                        j = i - 1
+                        while j >= 0 and samples[j] > s:
+                            samples[j + 1] = samples[j]
+                            j -= 1
+                        samples[j + 1] = s
+                for i in range(m):
+                    slot[samples[i]] = i
                 _lh_philox_partial_block(k0, k1, building_i, sample_size, samples, m, identity_perms, swapped, block)
-        # each key's value to the positions that asked for it: the i-th distinct sample's
-        i = -1
-        for e in range(run_start, run_end):
-            if e == run_start or keys[e] != keys[e - 1]:
-                i += 1
-            if building_i == 0:
-                values[positions[e]] = rndms_base[rng, samples[i]]
-            elif full_block:
-                values[positions[e]] = block[samples[i]]
-            else:
-                values[positions[e]] = block[i]
-        run_start = run_end
+            for g in range(g0, g1):
+                end = items_event_data[group_items[g]]['sample_end']
+                e = cursors[g]
+                while e < end and codes[e] < code_end:
+                    s = codes[e] - code_base
+                    if building_i == 0:
+                        values[e] = rndms_base[rng, s]
+                    elif full_block:
+                        values[e] = block[s]
+                    else:
+                        values[e] = block[slot[s]]
+                    e += 1
+                cursors[g] = e
