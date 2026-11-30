@@ -1869,6 +1869,7 @@ def test_process_locations_logs_later_chunk_runs_at_debug(caplog):
     """Steps are built once per lookup; later chunks log their runs at DEBUG so big portfolios don't flood INFO."""
     lookup = Lookup(config=_step_logging_config())
     lookup.process_locations(pd.DataFrame({"loc_id": [1, 2]}))
+    caplog.clear()  # only look at what the second chunk logs
 
     with caplog.at_level("DEBUG", logger="oasislmf.lookup.builtin"):
         lookup.process_locations(pd.DataFrame({"loc_id": [3, 4, 5, 6]}))
