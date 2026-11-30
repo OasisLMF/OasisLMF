@@ -2797,6 +2797,78 @@ if __name__ == '__main__':
     run(**kwargs)
 
 
+RADIX_MAX_BITS = 16  # the widest radix digit: a histogram of 65536 counts
+
+
+@nb.njit(cache=True)
+def sort_codes(codes, payload, start, end, max_code, code_buf, payload_buf, counts):
+    """Sort ``codes[start:end]`` ascending in place, moving ``payload`` along with them.
+
+    The codes are distinct and in [0, max_code]. An insertion sort below 16 codes, otherwise an
+    LSD radix sort, linear in the codes: its digit is about log2 of their number (6 to
+    ``RADIX_MAX_BITS`` bits), so a short run does not pay for a wide histogram, and it takes as
+    many passes as ``max_code`` has digits. ``code_buf`` and ``payload_buf`` are scratch of at least
+    ``end - start``, ``counts`` of ``2 ** RADIX_MAX_BITS``.
+    """
+    n = end - start
+    if n < 2:
+        return
+    if n < 16:
+        for i in range(start + 1, end):
+            code = codes[i]
+            value = payload[i]
+            k = i - 1
+            while k >= start and codes[k] > code:
+                codes[k + 1] = codes[k]
+                payload[k + 1] = payload[k]
+                k -= 1
+            codes[k + 1] = code
+            payload[k + 1] = value
+        return
+    digit_bits = 6
+    while digit_bits < RADIX_MAX_BITS and (1 << (digit_bits + 1)) <= n:
+        digit_bits += 1
+    n_buckets = 1 << digit_bits
+    mask = n_buckets - 1
+    code_bits = 1
+    while (max_code >> code_bits) > 0:
+        code_bits += 1
+    # the codes go back and forth between their place in codes and the scratch
+    in_scratch = False
+    for shift in range(0, code_bits, digit_bits):
+        for bucket in range(n_buckets):
+            counts[bucket] = 0
+        for i in range(n):
+            code = code_buf[i] if in_scratch else codes[start + i]
+            counts[(code >> shift) & mask] += 1
+        total = 0
+        for bucket in range(n_buckets):
+            count = counts[bucket]
+            counts[bucket] = total
+            total += count
+        for i in range(n):
+            if in_scratch:
+                code = code_buf[i]
+                value = payload_buf[i]
+            else:
+                code = codes[start + i]
+                value = payload[start + i]
+            bucket = (code >> shift) & mask
+            pos = counts[bucket]
+            counts[bucket] += 1
+            if in_scratch:
+                codes[start + pos] = code
+                payload[start + pos] = value
+            else:
+                code_buf[pos] = code
+                payload_buf[pos] = value
+        in_scratch = not in_scratch
+    if in_scratch:
+        for i in range(n):
+            codes[start + i] = code_buf[i]
+            payload[start + i] = payload_buf[i]
+
+
 @nb.njit(cache=True, inline='always')
 def group_bucket(groups, group):
     """The position of ``group`` in the ascending ``groups``, or -1 when it is not there."""
@@ -2878,6 +2950,10 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     haz_keys = np.empty(capacity, dtype=np.int64)
     n_codes = 0
     rng_stride = n_buildings_max * sample_size
+    # sort_codes' scratch, grown to the largest item
+    sort_code_buf = np.empty(1024, dtype=np.int64)
+    sort_j_buf = np.empty(1024, dtype=np.int32)
+    sort_counts = np.empty(1 << RADIX_MAX_BITS, dtype=np.int64)
     # per rng group, the buildings 1..n drawn as full blocks
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
     haz_full = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
@@ -2970,11 +3046,12 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                         codes[n_codes] = np.int64(run[c]) - code_start
                         codes_j[n_codes] = areaperil_j
                         n_codes += 1
-            if n_codes - item_first > 1:
-                # several placements interleave their samples
-                order = np.argsort(codes[item_first:n_codes], kind='mergesort')
-                codes[item_first:n_codes] = codes[item_first:n_codes][order]
-                codes_j[item_first:n_codes] = codes_j[item_first:n_codes][order]
+            if n_codes - item_first > sort_code_buf.shape[0]:
+                sort_code_buf = np.empty(2 * (n_codes - item_first), dtype=np.int64)
+                sort_j_buf = np.empty(2 * (n_codes - item_first), dtype=np.int32)
+            # several placements interleave their samples
+            sort_codes(codes, codes_j, item_first, n_codes, n_buildings * sample_size - 1, sort_code_buf, sort_j_buf,
+                       sort_counts)
             for k in range(item_first, n_codes):
                 vuln_keys[k] = rng * rng_stride + codes[k]
                 haz_keys[k] = haz_rng * rng_stride + codes[k] if haz_rng >= 0 else -1
