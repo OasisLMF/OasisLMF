@@ -138,6 +138,9 @@ gulmc_compute_info_type = nb.from_dtype(np.dtype([
     # the stamp of the last item computed, kept across calls and events: the per-areaperil scratch
     # stamped with it lives as long as the run, so a stamp must never repeat
     ('item_stamp', np.int64),
+    # the number of group areaperils with hazard in the last event (see reconstruct_coverages): the
+    # slots to reset at the next
+    ('n_haz_group_areaperils', np.int64),
     ('max_bytes_per_item', np.int64),
     ('Ndamage_bins_max', oasis_int),
     ('sample_size', oasis_int),

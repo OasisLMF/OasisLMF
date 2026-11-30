@@ -132,6 +132,13 @@ def _per_run_scratch(intensity_bins, max_areaperils_per_item=1):
             np.empty(max_areaperils_per_item, dtype=np.int32))
 
 
+def _haz_group_areaperils(group_areaperil_ja_offsets):
+    """The event's group areaperils with hazard, ascending, and each group's run of them: every group
+    areaperil here has hazard, so a group's run is its whole range (see reconstruct_coverages)."""
+    offsets = group_areaperil_ja_offsets.astype(np.int64)
+    return np.arange(offsets[-1], dtype=np.int64), offsets[:-1].copy(), offsets[1:].copy()
+
+
 def _no_norm_rows(vuln_rndms_base, haz_rndms_base):
     """The base rows' normal-space copies and their flags, none filled yet."""
     return (np.empty_like(vuln_rndms_base), np.zeros(vuln_rndms_base.shape[0], dtype=np.bool_),
@@ -314,7 +321,7 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
     args = (
         compute_info, coverages, coverage_ids, items_event_data, items, item_mixed_cdf_groups,
         item_areaperil_ja_offsets, item_areaperil_ja_cell_groups, item_areaperil_ja_member_blocks,
-        item_areaperil_haz_arr_i, item_areaperil_event_rp,
+        item_areaperil_haz_arr_i, item_areaperil_event_rp, *_haz_group_areaperils(item_areaperil_ja_offsets),
         blended_areaperil_ja_offsets, blended_areaperil_ja_probabilities,
         np.full(item_mixed_cdf_groups.shape[0], -1, dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
         np.zeros((0, 2, HERMITE_TERMS)), 1,
@@ -639,7 +646,7 @@ def test_rp_protection_only_affects_protected_items():
     compute_event_losses(
         compute_info, coverages, coverage_ids, items_event_data, items, item_mixed_cdf_groups,
         item_areaperil_ja_offsets, item_areaperil_ja_cell_groups, item_areaperil_ja_member_blocks,
-        item_areaperil_haz_arr_i, item_areaperil_event_rp,
+        item_areaperil_haz_arr_i, item_areaperil_event_rp, *_haz_group_areaperils(item_areaperil_ja_offsets),
         blended_areaperil_ja_offsets, blended_areaperil_ja_probabilities,
         np.full(item_mixed_cdf_groups.shape[0], -1, dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
         np.zeros((0, 2, HERMITE_TERMS)), 1,
