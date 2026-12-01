@@ -2320,8 +2320,8 @@ def compute_event_losses(compute_info,
                           haz_pdf.shape[0]))
     haz_bin_id_buf = np.empty(haz_rows, dtype=np.int32)
     haz_cdf_buf = np.empty(haz_rows, dtype=oasis_float)
-    # per row an item's samples reach -- a hazard row, or a source damage bin for a dependent -- its
-    # damage cdf, written once per item when a sample first needs it
+    # the item's damage cdfs, one row per (member block, condition) its samples reach, written when a
+    # sample first needs it: no more rows than its hazard rows, or a dependent's source damage bins
     n_rows = max(haz_rows, cond_cdf.shape[1])
     row_cdf_buf = np.empty((n_rows, vuln_cdf.shape[2]), dtype=oasis_float)
     row_lengths = np.zeros(n_rows, dtype=np.int64)

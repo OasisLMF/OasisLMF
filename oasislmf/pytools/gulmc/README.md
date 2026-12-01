@@ -191,7 +191,8 @@ areaperil its placement falls on: it draws an intensity bin from that areaperil'
 damage from that bin's damage cdf, so a sampled areaperil needs only its hazard, read when a sample
 first lands there. The damage cdf is copied from the table (an aggregate's members summed) into a
 small per-item row buffer the first time a sample reaches it, so every sample searches a short,
-contiguous row. Under effective damageability the samples are drawn from the mixed cdf itself. A dependent
+contiguous row. A row is one (member block, intensity bin), shared by all the item's areaperils
+reaching it: a blended item's areaperils usually share one block. Under effective damageability the samples are drawn from the mixed cdf itself. A dependent
 is live or dead per placement like any item; its cdf is its conditional curves weighted by its
 source's damage pmf, the same on every areaperil, and is never cached. Dead areaperils, uncovered
 placements and a float weight shortfall carry no loss: their probability sits on damage bin 0,
@@ -379,7 +380,7 @@ damage cdf, taken from the table (`vuln_cdf`) built once per run.
 When a vulnerability_id maps to multiple underlying vulnerability functions, its damage cdf is
 their weighted sum, with per-areaperil weights normalised at build time: a member block of
 `vuln_member_ja_*`, of which an ordinary vulnerability is the one-member case. The sum is built once
-per item for each intensity bin its samples reach, into the item's row buffer.
+per item for each (member block, intensity bin) its samples reach, into the item's row buffer.
 
 ### Dynamic Footprints
 
