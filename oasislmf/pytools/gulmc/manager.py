@@ -1321,6 +1321,35 @@ def areaperil_cdf_slot(compute_info, cell_group, haz_arr_i, member_block, item, 
                            mixed_cdf_cache_nbins)
 
 
+@nb.njit(cache=True, fastmath=True)
+def shared_damage_row(key, item_stamp, damage_row_table):
+    """The row of the item's row buffer holding the damage cdf of ``key``, as ``-(row + 1)`` if it is new.
+
+    A damage cdf depends on the member block and the condition (intensity bin, or a dependent's
+    source damage bin) only, ``key`` encoding both, while an item reaches it through many hazard
+    rows, one per areaperil and intensity bin: the item's areaperils often share a block. So rows are
+    found by key in ``damage_row_table``: its slots, a power of two of them, ``[stamp, key, row]``
+    stamped with the item, by open addressing; its last row ``[stamp, rows used]`` of the item, a new
+    key taking the item's next row. Called once per hazard row of an item, not per sample.
+    """
+    mask = damage_row_table.shape[0] - 2
+    count = damage_row_table.shape[0] - 1
+    slot = nb_int64((np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(32)) & mask
+    while damage_row_table[slot, 0] == item_stamp:
+        if damage_row_table[slot, 1] == key:
+            return damage_row_table[slot, 2]
+        slot = (slot + 1) & mask
+    if damage_row_table[count, 0] != item_stamp:
+        damage_row_table[count, 0] = item_stamp
+        damage_row_table[count, 1] = 0
+    row = damage_row_table[count, 1]
+    damage_row_table[count, 1] += 1
+    damage_row_table[slot, 0] = item_stamp
+    damage_row_table[slot, 1] = key
+    damage_row_table[slot, 2] = row
+    return -(row + 1)
+
+
 @nb.njit(cache=True, fastmath=True, inline='always')
 def fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
                     vuln_member_ja_weights, block, condition):
@@ -1376,7 +1405,8 @@ def resolve_sample_areaperils(n_samples, areaperil_j_of_sample, item_stamp, area
 def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                        haz_z_unif, vuln_z_unif, areaperil_j_of_sample, areaperil_j_live,
                        areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
-                       haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, row_stamp, item_stamp,
+                       haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, damage_row_of, damage_row_table,
+                       item_stamp,
                        table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
                        mixed_eff_damage_cdf, n_mixed, damage_bin_scaling,
                        damage_bins, out, is_dependent, src_bin_out, parent_bins):
@@ -1390,7 +1420,9 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
     On a live areaperil the sample's condition is drawn from the areaperil's hazard cdf (an intensity
     bin), and its loss from the damage cdf of the areaperil's member block under that condition. That
     cdf is written to the item's row buffer the first time a sample needs it, so the search is over a
-    short contiguous row; a row is one hazard row of the item (one source damage bin for a dependent).
+    short contiguous row. A row is one (member block, condition) of the item, shared by every hazard
+    row (areaperil, intensity bin) reaching it (see ``shared_damage_row``); a dependent's condition is
+    a source damage bin.
 
     Coverage dependency: a dependent item (``is_dependent``, full Monte Carlo) takes as its
     condition its source's per-sample sampled damage bin, read from ``parent_bins``, and reads the
@@ -1414,8 +1446,10 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
         haz_bin_id_buf (np.array[int32]): the intensity bin id of each of those rows.
         row_cdf_buf (np.array[oasis_float, 2d]): per row, the damage cdf the samples on it read.
         row_lengths (np.array[int64]): per row, the length of that cdf.
-        row_stamp (np.array[int64]): per row, the item it was written for; a row is written at most
-          once per item.
+        damage_row_of (np.array[int64, 2d]): per hazard row, or per source damage bin for a dependent,
+          ``[stamp, row]``: the item it was resolved for and the row of its damage cdf.
+        damage_row_table (np.array[int64, 2d]): the item's rows by (member block, condition), see
+          ``shared_damage_row``.
         item_stamp (int): this item's stamp.
         table (np.array[oasis_float, 3d]): the damage cdfs sampled from, ``vuln_cdf`` or, for a
           dependent, ``cond_cdf``.
@@ -1465,9 +1499,9 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
             if is_dependent:
                 # the dependent's condition is the source's sampled damage bin, read straight from
                 # the stack -- no ratio round-trip, so a source of any damage type works. Its cdf is
-                # the same on every areaperil, so the row is the bin.
+                # the same on every areaperil, so it is looked up by the bin.
                 condition = parent_bins[sample_idx]
-                row = condition
+                lookup = condition
             else:
                 haz_start = areaperil_j_to_haz_start[areaperil_j]
                 Nhaz_bins = areaperil_j_to_Nhaz_bins[areaperil_j]
@@ -1478,12 +1512,18 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                     # last bin, Nhaz_bins - 1, not one past it.
                     haz_row += binary_search(haz_z_unif[sample_idx], haz_cdf_buf[haz_start:haz_start + Nhaz_bins], Nhaz_bins - 1)
                 condition = haz_bin_id_buf[haz_row] - 1
-                row = haz_row
-            if row_stamp[row] != item_stamp:
-                row_stamp[row] = item_stamp
-                fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_member_ja_offsets,
-                                vuln_member_ja_rows, vuln_member_ja_weights, areaperil_j_to_member_block[areaperil_j],
-                                condition)
+                lookup = haz_row
+            if damage_row_of[lookup, 0] != item_stamp:
+                # its damage cdf, built only if no other lookup of the item has the same (block, condition)
+                damage_row_of[lookup, 0] = item_stamp
+                block = areaperil_j_to_member_block[areaperil_j]
+                row = shared_damage_row(block * table.shape[1] + condition, item_stamp, damage_row_table)
+                if row < 0:
+                    row = -(row + 1)
+                    fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_member_ja_offsets,
+                                    vuln_member_ja_rows, vuln_member_ja_weights, block, condition)
+                damage_row_of[lookup, 1] = row
+            row = damage_row_of[lookup, 1]
             out[sample_idx] = get_gul_from_vuln_cdf(vuln_z_unif[sample_idx], row_cdf_buf[row], row_lengths[row],
                                                     damage_bins, damage_bin_scaling, src_bin_out, sample_idx)
 
@@ -1565,7 +1605,8 @@ def _compute_event_losses_core(compute_info,
                                haz_cdf_buf,
                                row_cdf_buf,
                                row_lengths,
-                               row_stamp,
+                               damage_row_of,
+                               damage_row_table,
                                areaperil_j_live,
                                areaperil_j_stamp,
                                areaperil_j_to_haz_start,
@@ -1997,7 +2038,8 @@ def _compute_event_losses_core(compute_info,
                     sample_item_losses(compute_info, n_samples, hazard_rng_index,
                                        haz_z_unif, vuln_z_unif, areaperil_j_of_sample, areaperil_j_live,
                                        areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
-                                       haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, row_stamp, item_stamp,
+                                       haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, damage_row_of,
+                                       damage_row_table, item_stamp,
                                        table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
                                        vuln_member_ja_weights, mixed_eff_damage_cdf, n_mixed, damage_bin_scaling,
                                        damage_bins, sample_losses[out_start:out_start + n_samples], is_dependent,
@@ -2283,7 +2325,14 @@ def compute_event_losses(compute_info,
     n_rows = max(haz_rows, cond_cdf.shape[1])
     row_cdf_buf = np.empty((n_rows, vuln_cdf.shape[2]), dtype=oasis_float)
     row_lengths = np.zeros(n_rows, dtype=np.int64)
-    row_stamp = np.full(n_rows, -1, dtype=np.int64)
+    # a row is the damage cdf of a (member block, condition), shared by the item's hazard rows reaching
+    # it (see shared_damage_row): per hazard row, or source damage bin, [stamp, row]; and the rows by
+    # key, in slots at most half full, there being no more keys than rows, then the item's row count
+    damage_row_of = np.full((n_rows, 2), -1, dtype=np.int64)
+    damage_row_slots = 2
+    while damage_row_slots < 2 * n_rows:
+        damage_row_slots *= 2
+    damage_row_table = np.full((damage_row_slots + 1, 3), -1, dtype=np.int64)
     # an areaperil's cdf and a group's mixture are summed here, in float64, over the whole damage axis
     cdf_acc = np.empty(Ndamage_bins_max, dtype=np.float64)
     mix_acc = np.empty(Ndamage_bins_max, dtype=np.float64)
@@ -2397,7 +2446,8 @@ def compute_event_losses(compute_info,
                                       haz_cdf_buf,
                                       row_cdf_buf,
                                       row_lengths,
-                                      row_stamp,
+                                      damage_row_of,
+                                      damage_row_table,
                                       areaperil_j_live,
                                       areaperil_j_stamp,
                                       areaperil_j_to_haz_start,
