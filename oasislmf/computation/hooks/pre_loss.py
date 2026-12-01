@@ -22,7 +22,7 @@ class PreLoss(ComputationStep):
 
     step_params = [{'name': 'pre_loss_module', 'required': True, 'is_path': True, 'pre_exist': True,
                     'help': 'pre loss calculation lookup module path'},
-                   {'name': 'pre_loss_class_name', 'default': 'PreLoss',
+                   {'name': 'pre_loss_class_name', 'admin_only': True, 'default': 'PreLoss',
                     'help': 'Name of the class to use for the pre loss calculation'},
                    {'name': 'pre_loss_setting_json', 'is_path': True, 'pre_exist': True,
                     'help': 'pre loss calculation config JSON file path'},

@@ -44,9 +44,21 @@ COMPUTATION_SETTINGS_ROLE_HELP = (
     "(e.g. analysis settings). 'admin' lets those settings override any value; 'user' only lets them "
     "change values that were not set explicitly by the caller (command line, MDK config, keyword "
     "arguments or OASIS_ENV_OVERRIDE environment variables), and logs a warning for each one ignored. "
+    "Under 'user', parameters that choose which code runs or where files are read and written (paths, "
+    "hook modules and classes, custom gulcalc) can never be set from computation_settings. "
     "When not given, the Python API applies them as 'admin' and the command line uses each settings "
     "file's own role, as before."
 )
+
+
+def is_admin_only(param):
+    """True if only the admin role may set `param` from computation_settings.
+
+    That is every path parameter ('is_path': hook modules, lookup code, data and run directories,
+    input and output files) and those flagged 'admin_only' (hook class names, custom gulcalc binary,
+    output file names), as they decide which code runs or where files are read and written.
+    """
+    return bool(param.get('admin_only') or param.get('is_path'))
 
 
 def merge_computation_settings(computation_settings, new_settings, user_role, source, logger):
@@ -252,8 +264,9 @@ class ComputationStep:
         # Values the caller chose (env override or a non-None keyword argument, None meaning unset as
         # in OasisManager.consolidate_input) are restricted to the admin role; defaults are not, so a
         # non-admin computation_settings_role can still change them.
-        # Params that are excluded from the computation settings schema are always restricted.
-        explicit = {p['name'] for p in cls.get_params() if p.get('exclude_from_schema')}
+        # Params that are excluded from the computation settings schema, and admin-only params (which
+        # choose the code that runs or where files go), are always restricted.
+        explicit = {p['name'] for p in cls.get_params() if p.get('exclude_from_schema') or is_admin_only(p)}
         for param in func_args:
             if env_override and has_oasis_env(param):
                 func_args[param] = get_oasis_env(param, type_map[param])
