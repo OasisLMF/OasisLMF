@@ -967,6 +967,9 @@ def build_vuln_pdf(item, Nhaz_bins, haz_bin_id, vuln_array, Ndamage_bins_max,
     and the result is normalised by the total weight. When no member has a positive weight, each
     counts once and the result is their plain average.
 
+    Intensity bin 0, which a dynamic footprint's intensity_bin_dict.csv can give, means no damage:
+    100% in the first damage bin, the no-loss one, whatever the vulnerability.
+
     The pdf is written to rows ``[:Nhaz_bins]`` of ``vuln_pdf_empty`` with explicit loops rather
     than through views or row slices (see the refcount note in common/event_stream.py).
 
@@ -1002,6 +1005,9 @@ def build_vuln_pdf(item, Nhaz_bins, haz_bin_id, vuln_array, Ndamage_bins_max,
             weight = np.float64(entry['weight']) if use_weights else 1.
             if weight > 0:
                 for haz_i in range(Nhaz_bins):
+                    if haz_bin_id[haz_i] == 0:
+                        vuln_pdf_empty[haz_i, 0] += weight  # no damage
+                        continue
                     has_prob = False
                     for damage_bin_i in range(Ndamage_bins_max):
                         probability = vuln_array[vuln_i, damage_bin_i, haz_bin_id[haz_i] - 1]
@@ -1020,6 +1026,9 @@ def build_vuln_pdf(item, Nhaz_bins, haz_bin_id, vuln_array, Ndamage_bins_max,
     else:
         vuln_idx = item['vulnerability_idx']
         for haz_i in range(Nhaz_bins):
+            if haz_bin_id[haz_i] == 0:
+                vuln_pdf_empty[haz_i, 0] = 1.  # no damage
+                continue
             for damage_bin_i in range(Ndamage_bins_max):
                 vuln_pdf_empty[haz_i, damage_bin_i] = vuln_array[vuln_idx, damage_bin_i, haz_bin_id[haz_i] - 1]
 
@@ -1704,8 +1713,8 @@ def compute_event_losses(compute_info,
         intensity_bin_peril_ids (np.array[int32]): sorted unique encoded peril_ids (length n_perils).
         intensity_bins (np.array[int32, 2d]): shape (n_perils, max_intensity - intensity_bins_start + 1)
           mapping [peril_idx, intensity_value - intensity_bins_start] -> intensity_bin_id.
-        intensity_bins_start (int): the intensity of the first column of intensity_bins, 0 unless
-          the model's intensity_bin_dict has negative intensities.
+        intensity_bins_start (int): the intensity of the first column of intensity_bins, the lowest
+          intensity of the model's intensity_bin_dict.
         conditional_vuln_array (np.array[oasis_float]): damage-transition matrices, indexed
           [cond_idx, dependent damage bin - 1, source damage bin - 1]. Empty when no dependency.
         vuln_idx_to_cond_idx (np.array[int64]): dense vuln index -> conditional row, or -1.

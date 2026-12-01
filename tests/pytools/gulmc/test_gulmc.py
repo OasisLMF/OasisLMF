@@ -17,7 +17,8 @@ from oasislmf.pytools.getmodel.common import FootprintHeader
 from oasislmf.pytools.getmodel.footprint import SHARED_MANIFEST, Footprint
 from oasislmf.pytools.gulmc.items import get_dynamic_footprint_adjustments
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
-from oasislmf.pytools.gulmc.structure import create_gulmc_structure, dynamic_footprint_path
+from oasislmf.pytools.gulmc.structure import create_gulmc_structure, dynamic_footprint_path, gulmc_structure_exists
+from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.utils import assert_allclose
 from oasislmf.pytools.converters.bintocsv.manager import bintocsv
 from tests.pytools.utils import copy_test_model, read_gul_stream, set_coverage_buildings
@@ -653,6 +654,30 @@ def test_dynamic_footprint_negative_intensities_take_their_own_bins(tmp_path, mo
 
     assert (tmp_path / 'positive.bin').stat().st_size > 1000
     assert filecmp.cmp(tmp_path / 'positive.bin', tmp_path / 'negative.bin', shallow=False)
+
+
+def test_gulmc_structures_saved_without_the_intensity_table_start_are_rebuilt(tmp_path, monkeypatch):
+    """Structures saved by a version whose metadata has no intensity table start (3 fields) are not used."""
+    run_dir = tmp_path / 'run'
+    make_dynamic_test_model(run_dir)
+    monkeypatch.chdir(run_dir)
+    create_gulmc_structure(str(run_dir), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+    assert gulmc_structure_exists(str(run_dir))
+    metadata_path = next(run_dir.glob('**/gulmc_structure/metadata.npy'))
+    np.save(metadata_path, np.load(metadata_path)[:3])
+    assert not gulmc_structure_exists(str(run_dir))
+
+
+def test_dynamic_footprint_item_peril_missing_from_intensity_bins_is_refused(tmp_path, monkeypatch):
+    """An item's intensities are binned by its peril's row of intensity_bin_dict.csv: an item whose peril has
+    none is refused when the model is loaded, rather than binned with another peril's row (#2239)."""
+    run_dir = tmp_path / 'run'
+    make_dynamic_test_model(run_dir)
+    bins_path = run_dir / 'static' / 'intensity_bin_dict.csv'
+    pd.read_csv(bins_path).assign(peril_id='OSF').to_csv(bins_path, index=False)
+    monkeypatch.chdir(run_dir)
+    with pytest.raises(OasisException, match='WTC'):
+        create_gulmc_structure(str(run_dir), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
 
 
 def test_dynamic_footprint_incomplete_save_is_not_used(tmp_path, monkeypatch):

@@ -65,21 +65,31 @@ gulmc maps each intensity to an intensity bin with the model's ``intensity_bin_d
 subtracting the item's ``intensity_adjustment``. Intensities may be negative, in the hazard case,
 in the table, or after the adjustment: a flood model can measure depth from a datum, or use negative
 intensities for off-floodplain flooding, and a temperature-like hazard can be below 0 throughout.
-A negative intensity listed in the table takes its own bin, as any other listed intensity does.
+Each peril reads its own rows, so perils may list different ranges of intensity. A listed
+intensity is where its bin starts: it holds up to the peril's next listed intensity. So, for each
+peril:
 
-An intensity the table does not list takes a bin by these rules, for each peril:
+- an intensity takes the bin of the largest listed intensity at or below it. An intensity missing
+  between two rows takes the bin of the row below it, and one above the largest listed intensity
+  takes that intensity's bin, the largest standing for that much or more;
+- an intensity below the lowest listed intensity takes that intensity's bin, the lowest standing
+  for that little or less.
 
-- one above the largest intensity of the peril in the table takes that intensity's bin, the table's
-  last row standing for that much or more;
-- one below 0 and below the lowest intensity of the peril in the table takes that intensity's bin,
-  the table's first row standing for that little or less. For a peril whose table starts at 0, any
-  intensity below 0 takes the bin of intensity 0;
-- one missing between two of the table's rows takes the bin of intensity 0, so the table should
-  list every integer intensity from its lowest to its largest (see
-  `#2239 <https://github.com/OasisLMF/OasisLMF/issues/2239>`_).
+For example, with rows for 6 (bin 2), 7 (bin 2) and 9 (bin 6), intensity 8 takes bin 2 and 12
+takes bin 6. A table need not list every integer intensity, only those where a bin starts. A table
+listing every integer intensity from 0 to its largest gives the same bins as before negative
+intensities were supported (see `#2165 <https://github.com/OasisLMF/OasisLMF/issues/2165>`_ and
+`#2239 <https://github.com/OasisLMF/OasisLMF/issues/2239>`_).
 
-A model whose table and intensities are all 0 or more gets the same bins as before negative
-intensities were supported.
+Bin 0 means no damage: an intensity in bin 0 loses nothing, whatever the vulnerability (all its
+probability goes to the first damage bin, the no-loss one). Use it for intensities that cause no
+damage, rather than a bin of the vulnerability file.
+
+The table is checked when the model is loaded. One intensity of a peril listed twice with
+different bins is refused, as is an item whose peril the table does not list. gulmc holds the
+table as one entry per integer intensity from the lowest listed to the largest, so the file may
+span at most 100 000 intensities; a larger span is refused as most likely a stray row. A model that
+needs more sets the ``OASIS_MAX_INTENSITY_SPAN`` environment variable to a larger limit.
 
 Interpolating between return periods
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

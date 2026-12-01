@@ -22,7 +22,7 @@ from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id
 from oasislmf.pytools.gul.structure import coverage_building_counts
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
 from oasislmf.pytools.getmodel.manager import (
-    get_damage_bins, get_vulns, get_intensity_bin_dict, read_conditional_vulnerability,
+    get_damage_bins, get_vulns, get_intensity_bin_dict, decode_peril_id, read_conditional_vulnerability,
 )
 from oasislmf.pytools.gul.random import (
     compute_norm_cdf_lookup, compute_norm_inv_cdf_lookup,
@@ -643,6 +643,11 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     # --- dynamic footprint intensity bins --------------------------------------
     if dynamic_footprint:
         intensity_bin_peril_ids, intensity_bins, intensity_bins_start = get_intensity_bin_dict(os.path.join(run_dir, 'static'))
+        # an item's intensities are binned by its peril's row: without one it would read another peril's
+        missing = np.setdiff1d(np.unique(items['peril_id']), intensity_bin_peril_ids)
+        if missing.shape[0] > 0:
+            raise OasisException(f"dynamic footprint: intensity_bin_dict.csv has no bins for the items' peril(s) "
+                                 f"{[decode_peril_id(p) or '(none)' for p in missing]}")
     else:
         intensity_bin_peril_ids = np.empty(0, dtype=np.int32)
         intensity_bins = np.empty((0, 0), dtype=np.int32)
