@@ -1,4 +1,6 @@
 """A lookup may return `areaperil_id`, the spelling used by dynamic footprint files, for `area_peril_id` (#2216)."""
+import logging
+
 import pandas as pd
 import pytest
 
@@ -17,9 +19,18 @@ def test_alias_renames_areaperil_id():
     assert list(df.columns) == ['loc_id', 'areaperil_id']  # input not modified
 
 
-def test_alias_keeps_area_peril_id_when_both_present():
+def test_alias_keeps_area_peril_id_when_both_present(caplog):
     df = pd.DataFrame({'area_peril_id': [7], 'areaperil_id': [99]})
-    assert alias_area_peril_id(df) is df
+    with caplog.at_level(logging.WARNING, logger='oasislmf.lookup.base'):
+        assert alias_area_peril_id(df) is df
+    assert 'both area_peril_id and areaperil_id' in caplog.text
+
+
+@pytest.mark.parametrize('columns', [['loc_id', 'areaperil_id'], ['loc_id', 'area_peril_id']])
+def test_alias_does_not_warn_for_one_spelling(caplog, columns):
+    with caplog.at_level(logging.WARNING, logger='oasislmf.lookup.base'):
+        alias_area_peril_id(pd.DataFrame({c: [1] for c in columns}))
+    assert not caplog.records
 
 
 def test_alias_leaves_other_frames_alone():
