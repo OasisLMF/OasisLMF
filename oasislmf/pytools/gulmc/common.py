@@ -37,16 +37,38 @@ items_MC_data_type = nb.from_dtype(np.dtype([item_id[NAME_DTYPE_SLICE],
                                              # damage draws, so 0 when correlation is off -- the
                                              # writer needs the effective value, not the file's
                                              ('damage_correlation_value', oasis_float),
-                                             # 1 when only the item's live samples are computed,
-                                             # listed in [sample_start, sample_end) of the event's
-                                             # sample codes (see prepare_event_samples)
-                                             ('sparse', np.int8),
-                                             ('sample_start', np.int64),
-                                             ('sample_end', np.int64),
-                                             # a sparse dependent: its source item's row here, whose
-                                             # live samples carry the damage bins it reads
-                                             ('source_item_i', np.int64),
+                                             # its row in the event's listed (sparse) items, whose
+                                             # live samples alone are computed (see
+                                             # prepare_event_samples); -1 for any other item
+                                             ('listed', np.int32),
                                              ]))
+
+# The live-sample listing of blended locations (see gulmc's prepare_event_samples), one record per:
+# - listed sample of a location: its location code (building - 1) * S + sample, and the placement it
+#   stands on (-1 for an unplaced sample of a debug run)
+listed_sample_dtype = np.dtype([('code', np.int64), ('placement', np.int32)], align=True)
+# - draw slot: the damage and hazard base random values
+sample_value_dtype = np.dtype([('vuln', np.float64), ('haz', np.float64)], align=True)
+# - sample a sparse item keeps: its item code, and the damage bin a source of coverage dependency drew
+kept_sample_dtype = np.dtype([('code', np.int64), ('bin', np.int32)], align=True)
+# - listed (sparse) item: its row in items_event_data and its location; its run of its location's
+#   list [sample_start, sample_end), and the code of its first building's first sample within the
+#   location; where its base random values are read, at the slot plus the position (haz_slot only when
+#   it draws hazard); where the core writes the samples it keeps [kept_start, kept_end); and, for a
+#   dependent of coverage dependency, its source's row here, whose kept samples carry the bins it reads
+listed_item_dtype = np.dtype([('item_i', np.int64), ('location', np.int64), ('sample_start', np.int64),
+                              ('sample_end', np.int64), ('code_start', np.int64), ('vuln_slot', np.int64),
+                              ('haz_slot', np.int64), ('kept_start', np.int64), ('kept_end', np.int64),
+                              ('source', np.int64)], align=True)
+# - placement location, kept across events: its run of slots (its distinct blended areaperils), the
+#   event it was last listed for, its list and the last code an item reaches, and the draw stamp and
+#   first draw run that found it last
+location_info_dtype = np.dtype([('slot_start', np.int64), ('slot_end', np.int64), ('stamp', np.int64),
+                                ('list_start', np.int64), ('list_end', np.int64), ('code_end', np.int64),
+                                ('run_stamp', np.int64), ('run_first', np.int64)], align=True)
+# - (location, blended areaperil) slot: its blend, the event it was last read in, and the group of an
+#   item reading it then, whose hazard list names the blend's areaperils with hazard
+location_slot_dtype = np.dtype([('blend', np.int64), ('stamp', np.int64), ('group', np.int64)], align=True)
 
 VulnCdfLookup = nb.from_dtype(np.dtype([('start', oasis_int),
                                         ('length', oasis_int)]))
@@ -141,6 +163,9 @@ gulmc_compute_info_type = nb.from_dtype(np.dtype([
     # the number of group areaperils with hazard in the last event (see reconstruct_coverages): the
     # slots to reset at the next
     ('n_haz_group_areaperils', np.int64),
+    # the stamp of the last rng group whose draw runs were found (see draw_location_samples), kept
+    # across events so that it never repeats
+    ('draw_stamp', np.int64),
     ('max_bytes_per_item', np.int64),
     ('Ndamage_bins_max', oasis_int),
     ('sample_size', oasis_int),

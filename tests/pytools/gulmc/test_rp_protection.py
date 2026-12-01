@@ -9,6 +9,8 @@ Three levels of coverage:
   2. reconstruct_coverages            – event_rp is stored in items_event_data
   3. compute_event_losses             – losses are zeroed when event_rp < item_rp
 """
+from collections import namedtuple
+
 import numpy as np
 from oasislmf.pytools.common.id_index import build as id_index_build
 import pytest
@@ -19,6 +21,7 @@ from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.getmodel.common import EventDynamic
 from oasislmf.pytools.gulmc.common import (
     items_MC_data_type, coverage_type, haz_arr_type, gulmc_compute_info_type, NormInversionParameters,
+    kept_sample_dtype, listed_item_dtype, listed_sample_dtype, sample_value_dtype,
 )
 from oasislmf.pytools.gul.core import HERMITE_TERMS
 from oasislmf.pytools.gulmc.manager import process_areaperils_in_footprint, compute_event_losses
@@ -118,10 +121,16 @@ def _make_items_array(intensity_adjustment=0, return_period=0):
     return items
 
 
-# no item computes only its live samples (see prepare_event_samples): their codes, areaperils,
-# damage bins, and damage and hazard base values
-_NO_SPARSE_SAMPLES = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32),
-                      np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64))
+# compute_event_losses' sparse-sample arguments, in its order (see prepare_event_samples)
+_SparseSamples = namedtuple('_SparseSamples', ['listed_samples', 'sample_values', 'kept_samples', 'listed_items',
+                                               'placement_offsets', 'placement_areaperil_j'])
+# no item computes only its live samples; the one blended areaperil is a base one, of one placement
+_NO_SPARSE_SAMPLES = _SparseSamples(listed_samples=np.zeros(0, dtype=listed_sample_dtype),
+                                    sample_values=np.zeros(0, dtype=sample_value_dtype),
+                                    kept_samples=np.zeros(0, dtype=kept_sample_dtype),
+                                    listed_items=np.zeros(0, dtype=listed_item_dtype),
+                                    placement_offsets=np.array([0, 1], dtype=oasis_int),
+                                    placement_areaperil_j=np.zeros(1, dtype=np.int32))
 
 
 def _per_run_scratch(intensity_bins, max_areaperils_per_item=1):
@@ -197,6 +206,7 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
 
     # --- items_event_data ---
     items_event_data = np.zeros(1, dtype=items_MC_data_type)
+    items_event_data['listed'] = -1   # computed for every sample, not listed (see prepare_event_samples)
     items_event_data[0]['item_id'] = 1
     items_event_data[0]['item_idx'] = 0       # index into items array
     items_event_data[0]['rng_index'] = 0
@@ -566,6 +576,7 @@ def test_rp_protection_only_affects_protected_items():
     items[1]['return_period'] = 0
 
     items_event_data = np.zeros(2, dtype=items_MC_data_type)
+    items_event_data['listed'] = -1   # computed for every sample, not listed (see prepare_event_samples)
     items_event_data['packed_buildings'] = 1      # one building each: the unpacked identity
     items_event_data[0]['item_id'] = 1
     items_event_data[0]['item_idx'] = 0

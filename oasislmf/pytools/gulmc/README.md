@@ -157,25 +157,28 @@ type that holds the location's codes, so it grows with S, plus about two offsets
 location's samples stand on. Memory-mapped and shared by the gulmc processes.
 
 **Only the live samples are computed.** Under full Monte Carlo most samples of a blended item
-usually land on areaperils with no hazard in the event, and lose nothing. So, per event,
-`prepare_event_samples` lists each such item's live samples, starting from the footprint rather
-than from the samples: the group areaperils with hazard, the placements that read them
-(`blended_areaperil_ja_placements`), then the location's samples standing there. The item is then
-`sparse` and the event loop computes those samples only, a building's at a time; everything else
-stays at zero. The work follows the live samples, not buildings times S. A debug run lists every
-sample instead, live or not, as it writes every sample's random values. Items of a single
-placement are not made sparse: they are live or dead whole. Coverage dependency stays
-sparse: a source and its dependent share an areaperil, hence their placements, so a sparse source
-records its live samples' damage bins (`event_sample_bins`, aligned with the sample codes) and its
-dependent reads the bin at each of its own live samples by merging the two sorted runs, "no damage"
-where the source lost nothing (it can be protected where its dependent is not).
+usually land on areaperils with no hazard in the event, and lose nothing. Placement is per
+location, shared by its items (its coverages and perils), so per event `prepare_event_samples`
+lists each blended location's samples once, starting from the footprint rather than from the
+samples: the group areaperils with hazard, the placements that read them
+(`blended_areaperil_ja_placements`), then the location's samples standing there, for every blend
+its items read. Such an item is then `sparse`: its run is its building range of the location's
+list, and the event loop computes, a building's at a time, the samples of that run live for the
+item itself (on its own areaperil, after its protection); everything else stays at zero. The work
+follows the live samples, not buildings times S, and is listed once per location rather than once
+per item. A debug run lists every sample instead, live or not, as it writes every sample's random
+values. Items of a single placement are not made sparse: they are live or dead whole. Coverage
+dependency stays sparse: a source and its dependent share an areaperil, hence their placements, so
+a sparse source records the damage bins of the samples it keeps (`kept_samples`, beside
+its kept codes) and its dependent reads the bin at each of its own by merging the two sorted runs,
+"no damage" where the source lost nothing (it can be protected where its dependent is not).
 
 A building other than the first draws its base random values from a block per (rng group,
 building), shared by the group's items. A sparse item needs only some of a block, so it is drawn by
 `_lh_philox_partial_block`: the first m steps of the block's shuffle give m distinct strata, still a
-valid Latin Hypercube sample. Which stratum a sample gets depends on the set drawn, so the set is the
-union of what the group's items need in the event, and a building that any item computes whole is
-drawn as the full block. A location's results are therefore repeatable for a given event, and the
+valid Latin Hypercube sample. Which stratum a sample gets depends on the set drawn, so the set is
+the group's locations' samples with hazard in the event, whatever an item's protection, and a
+building that any item computes whole is drawn as the full block. A location's results are therefore repeatable for a given event, and the
 first building, the group's shared row, is drawn exactly as before.
 
 Per event, the first item of a group that `compute_event_losses` reaches computes the group's
