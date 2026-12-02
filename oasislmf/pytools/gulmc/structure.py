@@ -7,6 +7,9 @@ Follows the same pattern as ``oasislmf.pytools.fm.financial_structure``:
     allowing multiple gulmc processes to share physical memory pages through
     the OS page cache.
 """
+import ctypes
+import ctypes.util
+import gc
 import hashlib
 import logging
 import os
@@ -16,6 +19,7 @@ import numpy as np
 import numpy.lib.recfunctions as rfn
 import numba as nb
 import pandas as pd
+import pyarrow as pa
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.data import (building_count_dtype, isin_sorted, load_as_ndarray, oasis_int, oasis_float, unique_sorted)
 from oasislmf.utils.exceptions import OasisException
@@ -521,7 +525,7 @@ def dynamic_footprint_path(run_dir):
 
 
 def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint, model_df_engine,
-                     dynamic_footprint_dir=None, sample_size=None):
+                     sample_size=None):
     """Build all read-only gulmc data structures from input files.
 
     This extracts the preparation logic from ``manager.run()`` into a
@@ -535,8 +539,6 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         peril_filter (list): list of perils to include (empty = all).
         dynamic_footprint (bool): whether to apply dynamic footprint logic.
         model_df_engine (str): engine for loading model dataframes.
-        dynamic_footprint_dir (str, optional): if given and the model has a dynamic footprint, save
-            its hazard there for the gulmc processes to memory-map. Defaults to None.
         sample_size (int, optional): number of samples. Only needed, and then required, when the
             model has a blended areaperil of more than one placement: placements are drawn here,
             once for the run. Defaults to None.
@@ -724,16 +726,12 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     # --- footprint (temporary open to get num_intensity_bins) ------------------
     # FootprintParquetDynamic.__enter__ reads input/sections.csv and input/keys.csv
     # via relative paths, so cwd must be the run directory. Lazy: a dynamic footprint's sections
-    # are only loaded if save_shared needs them, as the gulmc process that builds its own
-    # structures loads them again when it opens the footprint to run.
+    # are not loaded here; create_gulmc_structure saves them once these structures are freed.
     logger.debug('import footprint')
     with setcwd(run_dir), Footprint.load(model_storage, ignore_file_type,
                                          df_engine=model_df_engine,
                                          areaperil_ids=item_map_ja_areaperil_ids, lazy=True) as footprint_obj:
         num_intensity_bins = footprint_obj.num_intensity_bins
-        if dynamic_footprint_dir is not None and isinstance(footprint_obj, FootprintParquetDynamic):
-            if footprint_obj.save_shared(dynamic_footprint_dir):
-                logger.info(f"dynamic footprint saved to {dynamic_footprint_dir}")
 
     # --- vulnerabilities -------------------------------------------------------
     logger.debug('import vulnerabilities')
@@ -865,7 +863,6 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
     shutil.rmtree(dynamic_footprint_path(run_dir), ignore_errors=True)
     structures = build_structures(run_dir, ignore_file_type, peril_filter,
                                   dynamic_footprint, model_df_engine,
-                                  dynamic_footprint_dir=dynamic_footprint_path(run_dir),
                                   sample_size=sample_size)
 
     os.makedirs(structure_path, exist_ok=True)
@@ -893,6 +890,45 @@ def load_gulmc_structure(run_dir):
     """Load pre-computed gulmc structures via memory-mapped numpy files.
 
     Each array is loaded with ``mmap_mode='r'`` so that multiple gulmc
+    # The dynamic footprint's hazard is loaded only now, once the structures are freed, so the two are
+    # never in memory together: it needs only the exposure's areaperils, read back from their file.
+    del structures
+    save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine,
+                           np.load(os.path.join(structure_path, 'item_map_ja_areaperil_ids.npy'), mmap_mode='r'))
+    # this process goes on to run the kernel: give the footprint load's memory back to the system
+    release_memory()
+
+
+def release_memory():
+    """Return the memory of freed objects to the operating system.
+
+    Freeing a large pandas load is not enough for the process to shrink. Some of its dataframes are only
+    reachable through reference cycles, which wait for the garbage collector; pyarrow's allocator keeps
+    the pages it freed for reuse; and glibc's malloc keeps freed heap memory. On the JBA dynamic footprint
+    save the three hold 6, 6.5 and 0.6 GB of the 15 GB the process otherwise keeps for the rest of the run.
+    """
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    libc_path = ctypes.util.find_library('c')
+    if libc_path:
+        libc = ctypes.CDLL(libc_path)
+        if hasattr(libc, 'malloc_trim'):  # glibc only
+            libc.malloc_trim(0)
+
+
+def save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine, areaperil_ids):
+    """Save the model's dynamic footprint for this portfolio, for the gulmc processes to memory-map.
+
+    Nothing is saved for any other footprint type.
+    """
+    run_dir = os.path.abspath(run_dir)
+    model_storage = get_storage_from_config_path(os.path.join(run_dir, 'model_storage.json'),
+                                                 os.path.join(run_dir, 'static'))
+    shared_dir = dynamic_footprint_path(run_dir)
+    with setcwd(run_dir), Footprint.load(model_storage, set(ignore_file_type), df_engine=model_df_engine,
+                                         areaperil_ids=areaperil_ids, lazy=True) as footprint_obj:
+        if isinstance(footprint_obj, FootprintParquetDynamic) and footprint_obj.save_shared(shared_dir):
+            logger.info(f"dynamic footprint saved to {shared_dir}")
     processes share physical memory pages through the OS page cache.
 
     Args:
