@@ -424,15 +424,12 @@ def _fill_cell_leads(entry_areaperil_id, entry_vuln_id, entry_intensity_adjustme
     """
     n_entries = entry_areaperil_id.shape[0]
     areaperil_start = 0
-    run_start = 0
     n_run_adjustments = 0
     for e in range(n_entries):
         if e == 0 or entry_areaperil_id[e] != entry_areaperil_id[e - 1]:
             areaperil_start = e
-            run_start = e
             n_run_adjustments = 0
         elif entry_vuln_id[e] != entry_vuln_id[e - 1]:
-            run_start = e
             n_run_adjustments = 0
         adjustment = entry_intensity_adjustment[e]
         lead = -1

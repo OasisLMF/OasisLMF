@@ -8,12 +8,12 @@ Follows the same pattern as ``oasislmf.pytools.fm.financial_structure``:
     the OS page cache.
 """
 import ctypes
-import ctypes.util
 import gc
 import hashlib
 import logging
 import os
 import shutil
+import sys
 
 import numpy as np
 import numpy.lib.recfunctions as rfn
@@ -908,14 +908,14 @@ def release_memory():
 
     Freeing a large pandas load is not enough for the process to shrink. Some of its dataframes are only
     reachable through reference cycles, which wait for the garbage collector; pyarrow's allocator keeps
-    the pages it freed for reuse; and glibc's malloc keeps freed heap memory. On the JBA dynamic footprint
-    save the three hold 6, 6.5 and 0.6 GB of the 15 GB the process otherwise keeps for the rest of the run.
+    the pages it freed for reuse; and glibc's malloc keeps freed heap memory. Before the footprint save
+    was streamed, the three held 13 of the 15 GB the JBA India save left in the process for the rest of the run.
     """
     gc.collect()
     pa.default_memory_pool().release_unused()
-    libc_path = ctypes.util.find_library('c')
-    if libc_path:
-        libc = ctypes.CDLL(libc_path)
+    if sys.platform.startswith('linux'):
+        # the C library the process has already loaded: looking it up by name would run ldconfig
+        libc = ctypes.CDLL(None)
         if hasattr(libc, 'malloc_trim'):  # glibc only
             libc.malloc_trim(0)
 
