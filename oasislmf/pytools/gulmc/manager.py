@@ -275,6 +275,7 @@ def run(run_dir,
         mixed_cdf_group_areaperil_ja_offsets = structures['mixed_cdf_group_areaperil_ja_offsets']
         mixed_cdf_group_areaperil_ja_cell_groups = structures['mixed_cdf_group_areaperil_ja_cell_groups']
         mixed_cdf_group_areaperil_ja_member_blocks = structures['mixed_cdf_group_areaperil_ja_member_blocks']
+        mixed_cdf_group_areaperil_ja_areaperil_idxs = structures['mixed_cdf_group_areaperil_ja_areaperil_idxs']
         placement_item_ind = structures['placement_item_ind']
         blended_areaperil_placement_ja_offsets = structures['blended_areaperil_placement_ja_offsets']
         blended_areaperil_placement_ja_areaperil_j = structures['blended_areaperil_placement_ja_areaperil_j']
@@ -603,15 +604,14 @@ def run(run_dir,
         fp_ap_inds = np.zeros(n_max_areaperils + 1, dtype=np.uint32)
         fp_event_rps = np.zeros(n_max_areaperils + 1, dtype=np.int32)
         fp_haz_arr_ptr = np.zeros(n_max_areaperils + 2, dtype=np.int64)
-        # Per group areaperil, this event's areaperil number (0 when its areaperil has no hazard
-        # this event) and, under a dynamic footprint, its return period (read only where there is
-        # hazard). The per-group and per-group-areaperil state below is sized on the model, which
-        # can have hundreds of millions of them, and starts at 0: np.zeros is mapped lazily, so
-        # only the pages of what the events reach become resident, where filling with -1 would
-        # make all of it resident in every process.
-        n_mixed_cdf_group_areaperils = int(mixed_cdf_group_areaperil_ja_offsets[-1])
-        mixed_cdf_group_areaperil_haz_arr_i = np.zeros(n_mixed_cdf_group_areaperils, dtype=oasis_int)
-        mixed_cdf_group_areaperil_event_rp = np.zeros(n_mixed_cdf_group_areaperils, dtype=np.int32)
+        # Per areaperil, its number in this event's footprint, 0 when it has no hazard this event;
+        # its return period is then fp_event_rps at that number. A group areaperil reads its
+        # areaperil's through mixed_cdf_group_areaperil_ja_areaperil_idxs, a shared structure array:
+        # the state is per areaperil because a blended model has many group areaperils per areaperil
+        # (225M for 12.5M on JBA India), and an event's hazard reaches all of their pages.
+        # The per-group state below is sized on the model and starts at 0: np.zeros is mapped
+        # lazily, so only the pages of what the events reach become resident.
+        areaperil_haz_arr_i = np.zeros(n_max_areaperils, dtype=oasis_int)
         # this event's group areaperils with hazard, and per group its run of them (see
         # reconstruct_coverages), with their groups and sort scratch: at most one per item map entry
         n_item_map_entries = item_map_ja_mixed_cdf_group_areaperil_idxs.shape[0]
@@ -688,8 +688,8 @@ def run(run_dir,
                     mixed_cdf_group_areaperil_ja_offsets,
                     mixed_cdf_group_items_ja_offsets,
                     mixed_cdf_group_items_ja_item_idxs,
-                    mixed_cdf_group_areaperil_haz_arr_i,
-                    mixed_cdf_group_areaperil_event_rp,
+                    mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                    areaperil_haz_arr_i,
                     mixed_cdf_group_event_tag,
                     event_tag,
                     event_mixed_cdf_groups,
@@ -791,8 +791,9 @@ def run(run_dir,
                             mixed_cdf_group_areaperil_ja_offsets,
                             mixed_cdf_group_areaperil_ja_cell_groups,
                             mixed_cdf_group_areaperil_ja_member_blocks,
-                            mixed_cdf_group_areaperil_haz_arr_i,
-                            mixed_cdf_group_areaperil_event_rp,
+                            mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                            areaperil_haz_arr_i,
+                            fp_event_rps,
                             haz_group_areaperils,
                             mixed_cdf_group_haz_start,
                             mixed_cdf_group_haz_end,
@@ -1087,19 +1088,18 @@ def fill_haz_bins(haz_pdf, haz_start, Nhaz_records, item, intensity_adjustment, 
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def group_areaperil_is_live(mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp, mixed_cdf_group_areaperil_idx,
+def group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps, mixed_cdf_group_areaperil_idx,
                             protection_rp,
                             dynamic_footprint):
     """Whether an item areaperil can take a loss this event.
 
     It cannot when its areaperil has no hazard this event, or, under a dynamic footprint, when the
-    event's return period there is within the item's protection. The return period is read only for
-    an areaperil with hazard this event, which is when reconstruct_coverages wrote it.
+    event's return period there is within the item's protection.
     """
-    if mixed_cdf_group_areaperil_haz_arr_i[mixed_cdf_group_areaperil_idx] == 0:
+    haz_arr_i = areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[mixed_cdf_group_areaperil_idx]]
+    if haz_arr_i == 0:
         return False
-    if dynamic_footprint is not None and protection_rp > 0 \
-            and mixed_cdf_group_areaperil_event_rp[mixed_cdf_group_areaperil_idx] < protection_rp:
+    if dynamic_footprint is not None and protection_rp > 0 and event_rps[haz_arr_i] < protection_rp:
         return False
     return True
 
@@ -1379,7 +1379,7 @@ def fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_me
 @nb.njit(cache=True, fastmath=True, inline='always')
 def resolve_sample_areaperils(n_samples, areaperil_j_of_sample, item_stamp, areaperil_j_stamp, areaperil_j_live,
                               areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
-                              group_start, mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                              group_start, mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                               mixed_cdf_group_areaperil_ja_member_blocks, protection_rp, dynamic_footprint,
                               haz_pdf, haz_arr_ptr, item, intensity_adjustment, intensity_bin_peril_ids, intensity_bins,
                               bin_slot, haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf, haz_used):
@@ -1394,13 +1394,13 @@ def resolve_sample_areaperils(n_samples, areaperil_j_of_sample, item_stamp, area
             continue
         areaperil_j_stamp[areaperil_j] = item_stamp
         group_areaperil_idx = group_start + areaperil_j
-        live = group_areaperil_is_live(mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+        live = group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                        group_areaperil_idx, protection_rp, dynamic_footprint)
         areaperil_j_live[areaperil_j] = live
         if not live:
             continue
         Nhaz_bins = footprint_hazard(
-            haz_pdf, haz_arr_ptr, mixed_cdf_group_areaperil_haz_arr_i[group_areaperil_idx], item,
+            haz_pdf, haz_arr_ptr, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_areaperil_idx]], item,
             intensity_adjustment, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
             haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf, haz_used)
         areaperil_j_to_haz_start[areaperil_j] = haz_used
@@ -1548,8 +1548,9 @@ def _compute_event_losses_core(compute_info,
                                mixed_cdf_group_areaperil_ja_offsets,
                                mixed_cdf_group_areaperil_ja_cell_groups,
                                mixed_cdf_group_areaperil_ja_member_blocks,
-                               mixed_cdf_group_areaperil_haz_arr_i,
-                               mixed_cdf_group_areaperil_event_rp,
+                               mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                               areaperil_haz_arr_i,
+                               event_rps,
                                haz_group_areaperils,
                                mixed_cdf_group_haz_start,
                                mixed_cdf_group_haz_end,
@@ -1736,7 +1737,7 @@ def _compute_event_losses_core(compute_info,
                     slot = cached_mixed_cdf_slot(compute_info, mixed_cdf_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
                     if slot < 0:
                         slot = areaperil_cdf_slot(
-                            compute_info, mixed_cdf_group, mixed_cdf_group_areaperil_haz_arr_i[group_start],
+                            compute_info, mixed_cdf_group, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_start]],
                             mixed_cdf_group_areaperil_ja_member_blocks[group_start], item, intensity_adjustment,
                             haz_pdf, haz_arr_ptr, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
                             haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf,
@@ -1744,7 +1745,7 @@ def _compute_event_losses_core(compute_info,
                             mixed_cdf_cache_tag, mixed_cdf_cache, mixed_cdf_cache_nbins, mixed_cdf_group_hermite,
                             damage_bins, norm_inv_parameters, norm_inv_cdf, cdf_acc, curve_buf, hermite_he_lo,
                             hermite_he_hi)
-                    item_live = group_areaperil_is_live(mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                    item_live = group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                                         group_start, protection_rp, dynamic_footprint)
                 else:
                     slot = cached_mixed_cdf_slot(compute_info, mixed_cdf_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
@@ -1765,14 +1766,14 @@ def _compute_event_losses_core(compute_info,
                         for haz_k in range(mixed_cdf_group_haz_start[mixed_cdf_group], mixed_cdf_group_haz_end[mixed_cdf_group]):
                             group_areaperil_idx = haz_group_areaperils[haz_k]
                             areaperil_j = group_areaperil_idx - group_start
-                            if not group_areaperil_is_live(mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                            if not group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                                            group_areaperil_idx, protection_rp, dynamic_footprint):
                                 continue
                             cell_group = mixed_cdf_group_areaperil_ja_cell_groups[group_areaperil_idx]
                             cell_slot = cached_mixed_cdf_slot(compute_info, cell_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
                             if cell_slot < 0:
                                 cell_slot = areaperil_cdf_slot(
-                                    compute_info, cell_group, mixed_cdf_group_areaperil_haz_arr_i[group_areaperil_idx],
+                                    compute_info, cell_group, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_areaperil_idx]],
                                     mixed_cdf_group_areaperil_ja_member_blocks[group_areaperil_idx], item, intensity_adjustment,
                                     haz_pdf, haz_arr_ptr, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
                                     haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf,
@@ -1824,7 +1825,7 @@ def _compute_event_losses_core(compute_info,
                     group_areaperil_idx = group_start + areaperil_j
                     # protection applies to a dependent too: protected, its coverage takes no loss
                     # whatever its source suffered
-                    live = group_areaperil_is_live(mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                    live = group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                                    group_areaperil_idx, protection_rp, dynamic_footprint)
                     areaperil_j_live[areaperil_j] = live
                     areaperil_j_to_member_block[areaperil_j] = mixed_cdf_group_areaperil_ja_member_blocks[group_areaperil_idx]
@@ -1953,7 +1954,7 @@ def _compute_event_losses_core(compute_info,
                             areaperil_j = (blended_areaperil_placement_ja_areaperil_j[placement_start + placement]
                                            if placement >= 0 else -1)
                             if not keep_all and (areaperil_j < 0 or not group_areaperil_is_live(
-                                    mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                                    mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                     group_start + areaperil_j, protection_rp, dynamic_footprint)):
                                 continue  # no hazard there for this item, or protected
                             code = listed_samples[position]['code'] - code_start
@@ -2041,7 +2042,7 @@ def _compute_event_losses_core(compute_info,
                         haz_used = resolve_sample_areaperils(
                             n_samples, areaperil_j_of_sample, item_stamp, areaperil_j_stamp, areaperil_j_live,
                             areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
-                            group_start, mixed_cdf_group_areaperil_haz_arr_i, mixed_cdf_group_areaperil_event_rp,
+                            group_start, mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                             mixed_cdf_group_areaperil_ja_member_blocks, protection_rp, dynamic_footprint,
                             haz_pdf, haz_arr_ptr, item, intensity_adjustment, intensity_bin_peril_ids, intensity_bins,
                             bin_slot, haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf, haz_used)
@@ -2107,8 +2108,9 @@ def compute_event_losses(compute_info,
                          mixed_cdf_group_areaperil_ja_offsets,
                          mixed_cdf_group_areaperil_ja_cell_groups,
                          mixed_cdf_group_areaperil_ja_member_blocks,
-                         mixed_cdf_group_areaperil_haz_arr_i,
-                         mixed_cdf_group_areaperil_event_rp,
+                         mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                         areaperil_haz_arr_i,
+                         event_rps,
                          haz_group_areaperils,
                          mixed_cdf_group_haz_start,
                          mixed_cdf_group_haz_end,
@@ -2202,10 +2204,11 @@ def compute_event_losses(compute_info,
           group of its areaperil, which is the group itself for a size-1 group.
         mixed_cdf_group_areaperil_ja_member_blocks (np.array[int32]): per group areaperil, the
           vulnerability member block its damage cdf is read from.
-        mixed_cdf_group_areaperil_haz_arr_i (np.array[oasis_int]): per group areaperil, its areaperil's
-          number in this event's footprint (``haz_arr_ptr``), 0 when it has no hazard this event.
-        mixed_cdf_group_areaperil_event_rp (np.array[int32]): this event's return period per group areaperil
-          (dynamic footprint only).
+        mixed_cdf_group_areaperil_ja_areaperil_idxs (np.array[oasis_int]): per group areaperil, the
+          index of its areaperil in the item map.
+        areaperil_haz_arr_i (np.array[oasis_int]): per areaperil, its number in this event's
+          footprint (``haz_arr_ptr``), 0 when it has no hazard this event.
+        event_rps (np.array[int32]): this event's return period per footprint number (dynamic footprint only).
         haz_group_areaperils (np.array[int64]): this event's group areaperils with hazard, ascending
           (see ``reconstruct_coverages``).
         mixed_cdf_group_haz_start (np.array[int32]): per mixed cdf group reached this event, the start
@@ -2393,8 +2396,9 @@ def compute_event_losses(compute_info,
                                       mixed_cdf_group_areaperil_ja_offsets,
                                       mixed_cdf_group_areaperil_ja_cell_groups,
                                       mixed_cdf_group_areaperil_ja_member_blocks,
-                                      mixed_cdf_group_areaperil_haz_arr_i,
-                                      mixed_cdf_group_areaperil_event_rp,
+                                      mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                                      areaperil_haz_arr_i,
+                                      event_rps,
                                       haz_group_areaperils,
                                       mixed_cdf_group_haz_start,
                                       mixed_cdf_group_haz_end,
@@ -2583,8 +2587,8 @@ def reconstruct_coverages(compute_info,
                           mixed_cdf_group_areaperil_ja_offsets,
                           mixed_cdf_group_items_ja_offsets,
                           mixed_cdf_group_items_ja_item_idxs,
-                          mixed_cdf_group_areaperil_haz_arr_i,
-                          mixed_cdf_group_areaperil_event_rp,
+                          mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                          areaperil_haz_arr_i,
                           mixed_cdf_group_event_tag,
                           event_tag,
                           event_mixed_cdf_groups,
@@ -2656,11 +2660,11 @@ def reconstruct_coverages(compute_info,
         mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of group areaperils.
         mixed_cdf_group_items_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of items.
         mixed_cdf_group_items_ja_item_idxs (np.array[oasis_int]): the items of each group, in item order.
-        mixed_cdf_group_areaperil_haz_arr_i (np.array[oasis_int]): per group areaperil, its areaperil's
-          number in this event's footprint (from 1), 0 when it has no hazard this event. Holds the
-          previous event's on entry, 0 outside the previous event's ``haz_group_areaperils``.
-        mixed_cdf_group_areaperil_event_rp (np.array[int32]): written: return period per group areaperil
-          (dynamic footprint only).
+        mixed_cdf_group_areaperil_ja_areaperil_idxs (np.array[oasis_int]): per group areaperil, the
+          index of its areaperil in the item map.
+        areaperil_haz_arr_i (np.array[oasis_int]): written: per areaperil, its number in this event's
+          footprint (from 1), 0 when it has no hazard this event. Holds the previous event's on entry,
+          0 outside the areaperils of the previous event's ``haz_group_areaperils``.
         mixed_cdf_group_event_tag (np.array[int64]): per mixed cdf group, the event_tag it was last reached in.
         event_tag (int): distinct for every event, so a group is reached once per event without
           resetting mixed_cdf_group_event_tag.
@@ -2738,11 +2742,12 @@ def reconstruct_coverages(compute_info,
     # for each item:
     #  - compute the seeds for the hazard intensity sampling and for the damage sampling
     #  - store data for later processing (hazard cdf index, etc.)
-    # Pass 1: for each areaperil with hazard this event, record its number (and return period) in
-    # the group areaperils that read it, after resetting to 0 (no hazard) those the previous event
-    # recorded, so that those this walk never reaches hold 0. A group is registered on its first visit.
+    # Pass 1: for each areaperil with hazard this event, record its number, after resetting to 0
+    # (no hazard) those the previous event recorded, found through its list of group areaperils, so
+    # that the areaperils this walk never reaches hold 0; and list the group areaperils that read it.
+    # A group is registered on its first visit.
     for haz_k in range(compute_info['n_haz_group_areaperils']):
-        mixed_cdf_group_areaperil_haz_arr_i[haz_group_areaperils[haz_k]] = 0
+        areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[haz_group_areaperils[haz_k]]] = 0
     n_haz = 0
     n_event_mixed_cdf_groups = 0
     for ap_i in range(1, Nhaz_arr_this_event + 1):
@@ -2750,6 +2755,7 @@ def reconstruct_coverages(compute_info,
         # A hazard rng row is only consumed when the hazard intensity is non-deterministic
         # (more than one intensity bin for this areaperil) and we are running full Monte Carlo.
         ap_needs_haz_rng = (not compute_info['effective_damageability']) and (haz_arr_ptr[ap_i + 1] - haz_arr_ptr[ap_i] > 1)
+        areaperil_haz_arr_i[ap_ind] = ap_i
         for item_pos in range(item_map_ja_offsets[ap_ind], item_map_ja_offsets[ap_ind + 1]):
             mixed_cdf_group_idx = item_map_ja_mixed_cdf_group_idxs[item_pos]
             if mixed_cdf_group_event_tag[mixed_cdf_group_idx] != event_tag:
@@ -2757,19 +2763,15 @@ def reconstruct_coverages(compute_info,
                 event_mixed_cdf_groups[n_event_mixed_cdf_groups] = mixed_cdf_group_idx
                 n_event_mixed_cdf_groups += 1
                 mixed_cdf_group_needs_haz_rng[mixed_cdf_group_idx] = False
-            mixed_cdf_group_areaperil_idx = item_map_ja_mixed_cdf_group_areaperil_idxs[item_pos]
-            mixed_cdf_group_areaperil_haz_arr_i[mixed_cdf_group_areaperil_idx] = ap_i
-            haz_group_areaperils[n_haz] = mixed_cdf_group_areaperil_idx
+            haz_group_areaperils[n_haz] = item_map_ja_mixed_cdf_group_areaperil_idxs[item_pos]
             haz_group_areaperil_groups[n_haz] = mixed_cdf_group_idx
             n_haz += 1
-            if dynamic_footprint is not None:
-                mixed_cdf_group_areaperil_event_rp[mixed_cdf_group_areaperil_idx] = event_rps[ap_i]
             if ap_needs_haz_rng:
                 mixed_cdf_group_needs_haz_rng[mixed_cdf_group_idx] = True
     compute_info['n_haz_group_areaperils'] = n_haz
     # Ascending, the list is grouped by group (a group's areaperils have consecutive indices), each
     # group's in group order, the order its areaperils are mixed in; the footprint's is by areaperil id.
-    sort_codes(haz_group_areaperils, haz_group_areaperil_groups, 0, n_haz, mixed_cdf_group_areaperil_haz_arr_i.shape[0] - 1,
+    sort_codes(haz_group_areaperils, haz_group_areaperil_groups, 0, n_haz, mixed_cdf_group_areaperil_ja_areaperil_idxs.shape[0] - 1,
                haz_sort_scratch[0], haz_sort_scratch[1], haz_sort_scratch[2])
     for haz_k in range(n_haz):
         mixed_cdf_group_idx = haz_group_areaperil_groups[haz_k]

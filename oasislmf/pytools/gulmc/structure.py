@@ -78,6 +78,7 @@ ARRAY_FILES = [
     'mixed_cdf_group_areaperil_ja_offsets',
     'mixed_cdf_group_areaperil_ja_cell_groups',
     'mixed_cdf_group_areaperil_ja_member_blocks',
+    'mixed_cdf_group_areaperil_ja_areaperil_idxs',
     'blended_areaperil_ja_offsets',
     'blended_areaperil_ja_probabilities',
     'blended_areaperil_placement_ja_offsets',
@@ -705,6 +706,10 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         agg_vuln_id_ja_id_ind, agg_vuln_id_ja_offsets, agg_vuln_id_ja_vuln_ids)
     del entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs
     item_map_ja_id_ind = id_index_build(item_map_ja_areaperil_ids)
+    # each group areaperil is one item map entry: its areaperil, by which gulmc reads its hazard
+    mixed_cdf_group_areaperil_ja_areaperil_idxs = np.empty(n_mixed_cdf_group_areaperils, dtype=oasis_int)
+    mixed_cdf_group_areaperil_ja_areaperil_idxs[item_map_ja_mixed_cdf_group_areaperil_idxs] = np.repeat(
+        np.arange(item_map_ja_areaperil_ids.shape[0], dtype=oasis_int), np.diff(item_map_ja_offsets))
     # an aggregate group keeps vulnerability_idx 0, never read (see generate_item_map)
     items['vulnerability_idx'] = mixed_cdf_groups['vulnerability_idx'][item_mixed_cdf_groups]
 
@@ -811,6 +816,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         'mixed_cdf_group_areaperil_ja_offsets': mixed_cdf_group_areaperil_ja_offsets,
         'mixed_cdf_group_areaperil_ja_cell_groups': mixed_cdf_group_areaperil_ja_cell_groups,
         'mixed_cdf_group_areaperil_ja_member_blocks': mixed_cdf_group_areaperil_ja_member_blocks,
+        'mixed_cdf_group_areaperil_ja_areaperil_idxs': mixed_cdf_group_areaperil_ja_areaperil_idxs,
         'blended_areaperil_ja_offsets': blended_areaperil_ja_offsets,
         'blended_areaperil_ja_probabilities': blended_areaperil_ja_probabilities,
         'blended_areaperil_placement_ja_offsets': blended_areaperil_placement_ja_offsets,
@@ -884,12 +890,6 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
         for name in ARRAY_FILES
     )
     logger.info(f"gulmc structures saved to {structure_path} ({total_bytes / 1024 / 1024:.1f} MB)")
-
-
-def load_gulmc_structure(run_dir):
-    """Load pre-computed gulmc structures via memory-mapped numpy files.
-
-    Each array is loaded with ``mmap_mode='r'`` so that multiple gulmc
     # The dynamic footprint's hazard is loaded only now, once the structures are freed, so the two are
     # never in memory together: it needs only the exposure's areaperils, read back from their file.
     del structures
@@ -929,6 +929,12 @@ def save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine, areaperil
                                          areaperil_ids=areaperil_ids, lazy=True) as footprint_obj:
         if isinstance(footprint_obj, FootprintParquetDynamic) and footprint_obj.save_shared(shared_dir):
             logger.info(f"dynamic footprint saved to {shared_dir}")
+
+
+def load_gulmc_structure(run_dir):
+    """Load pre-computed gulmc structures via memory-mapped numpy files.
+
+    Each array is loaded with ``mmap_mode='r'`` so that multiple gulmc
     processes share physical memory pages through the OS page cache.
 
     Args:
