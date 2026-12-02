@@ -41,6 +41,8 @@ logger = logging.getLogger(__name__)
 # the section_id key of a file partitioned by section (section_id=N/), given as an integer so that
 # a reader does not infer its type from every partition name
 SECTION_PARTITIONING = ds.partitioning(pa.schema([("section_id", pa.int64())]), flavor="hive")
+# the events the run computes, read from the run directory as input/sections.csv is
+EVENTS_FILE = os.path.join('input', 'events.bin')
 
 # files of a dynamic footprint's hazard saved for sharing between processes, see FootprintParquetDynamic.save_shared
 SHARED_MANIFEST = 'manifest.json'
@@ -668,7 +670,7 @@ class FootprintParquetDynamic(Footprint):
     partition_read_max_share = 1 / 1000
 
     def __init__(self, storage: BaseStorage, df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
-                 areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False) -> None:
+                 areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False, event_ids=None) -> None:
         """The constructor for the FootprintParquetDynamic class.
 
         Args:
@@ -682,6 +684,8 @@ class FootprintParquetDynamic(Footprint):
                 read from the model data.
             lazy (bool): if True, __enter__ does not load the sections, save_shared does; get_event
                 is then not available.
+            event_ids (list or None): the events the run computes, the only ones whose definition is
+                loaded. None takes input/events.bin, or every event when the run directory has none.
 
         Raises:
             OasisFootPrintError: if section_merge is not a known option
@@ -690,6 +694,7 @@ class FootprintParquetDynamic(Footprint):
         self.section_merge = validate_section_merge(section_merge)
         self.shared_dir = shared_dir
         self.lazy = lazy
+        self.event_ids = event_ids
 
     def _section_partitions(self, filename):
         """List the section_ids a parquet file is partitioned into.
@@ -726,6 +731,11 @@ class FootprintParquetDynamic(Footprint):
             self.areaperil_ids = pd.read_csv('input/keys.csv', usecols=['AreaPerilID']).AreaPerilID.unique()
 
         self.areaperil_ids_filter = [("areaperil_id", "in", self.areaperil_ids)]
+        # the definitions of the events the run computes, not of every event of the model's catalogue
+        if self.event_ids is None and os.path.isfile(EVENTS_FILE):
+            self.event_ids = np.fromfile(EVENTS_FILE, dtype=np.int32)
+        self.event_ids_filter = None if self.event_ids is None else [
+            ("event_id", "in", np.unique(np.asarray(self.event_ids, dtype=np.int64)))]
         self.absent_sections_reported = {}
 
         self.df_event_definition = None
@@ -764,7 +774,26 @@ class FootprintParquetDynamic(Footprint):
         logger.info(f"sections {newly_absent} have no data in {filename} for this portfolio, "
                     f"so their locations are treated as not at risk")
 
-    def _read_sections(self, filename, sections, partitions, filters=None):
+    def _columns(self, filename, columns):
+        """The columns of a parquet file the footprint build reads: every required one, and the optional ones it has.
+
+        Reading only these keeps the other columns of the model data, such as a string peril_id,
+        out of memory: a bulk load holds every row of the portfolio's sections.
+
+        Args:
+            filename (str): the parquet file or dataset directory
+            columns (tuple[list, list]): the required and the optional columns, as SHARED_HAZARD_CASE_COLUMNS
+
+        Returns: (list) the columns to read, section_id among them
+        """
+        required, optional = columns
+        if not optional:
+            return list(required)
+        # the names only: the partitioning is inferred, as a flat file has its own section_id type
+        names = set(ds.dataset(filename, filesystem=self.storage.fs, format='parquet', partitioning='hive').schema.names)
+        return list(required) + [column for column in optional if column in names]
+
+    def _read_sections(self, filename, sections, partitions, filters=None, columns=None):
         """Read the requested sections of a parquet file, treating absent sections as empty.
 
         Args:
@@ -773,6 +802,7 @@ class FootprintParquetDynamic(Footprint):
             partitions (set[int] | None): the section_ids the file is partitioned into, or None
                 if it is not partitioned
             filters (list): optional pyarrow filters pushed down to the reader
+            columns (list or None): the columns to read, section_id among them; None reads them all
 
         Returns: (pd.DataFrame) the concatenated sections with a section_id column, or an
             empty DataFrame if none of the sections holds any data.
@@ -782,10 +812,12 @@ class FootprintParquetDynamic(Footprint):
             return pd.DataFrame()
 
         if partitions is not None and len(sections) <= len(partitions) * self.partition_read_max_share:
-            df_sections = self._read_partitions(filename, sorted(partitions.intersection(sections)), filters)
+            df_sections = self._read_partitions(filename, sorted(partitions.intersection(sections)), filters, columns)
         else:
             section_filters = (filters or []) + [("section_id", "in", sections)]
-            df_sections = self.get_df_reader(filename, filters=section_filters, partitioning=SECTION_PARTITIONING).as_pandas()
+            reader_kwargs = {} if columns is None else {'columns': columns}
+            df_sections = select_columns(self.get_df_reader(filename, filters=section_filters, partitioning=SECTION_PARTITIONING,
+                                                            **reader_kwargs).as_pandas(), columns)
         # one integer type whichever layout the file has, so the fillna and merge in
         # _build_footprint behave the same for partitioned and flat files
         df_sections['section_id'] = df_sections['section_id'].astype('int64')
@@ -793,20 +825,25 @@ class FootprintParquetDynamic(Footprint):
         self._report_absent_sections(filename, set(sections) - present)
         return df_sections
 
-    def _read_partitions(self, filename, sections, filters=None):
+    def _read_partitions(self, filename, sections, filters=None, columns=None):
         """Read the section_id=N/ directories of a partitioned file.
 
         Args:
             filename (str): the partitioned dataset directory
             sections (list[int]): the section_ids to read, all of which have a partition
             filters (list): optional pyarrow filters pushed down to the reader
+            columns (list or None): the columns to read; section_id, which the directory names
+                rather than the files hold, is added to each partition. None reads them all
 
         Returns: (pd.DataFrame) the concatenated sections with a section_id column
         """
         reader_kwargs = {'filters': filters} if filters else {}
+        if columns is not None:
+            reader_kwargs['columns'] = [column for column in columns if column != 'section_id']
         df_partitions = []
         for section in sections:
-            df_partition = self.get_df_reader(f'{filename}/section_id={section}', **reader_kwargs).as_pandas()
+            df_partition = select_columns(self.get_df_reader(f'{filename}/section_id={section}', **reader_kwargs).as_pandas(),
+                                          reader_kwargs.get('columns'))
             df_partitions.append(df_partition.assign(section_id=section))
 
         if not df_partitions:
@@ -821,9 +858,11 @@ class FootprintParquetDynamic(Footprint):
 
         Returns: (bool) False if no event in the model data affects the portfolio at all
         """
-        df_event_definition = self._read_sections(event_defintion_filename, self.location_sections, partitions)
+        df_event_definition = self._read_sections(
+            event_defintion_filename, self.location_sections, partitions, filters=self.event_ids_filter,
+            columns=self._columns(event_defintion_filename, SHARED_EVENT_DEFINITION_COLUMNS))
         if df_event_definition.empty:
-            logger.warning(f"no section of this portfolio is in {event_defintion_filename}, "
+            logger.warning(f"no section of this portfolio is in {event_defintion_filename} for the run's events, "
                            f"so no event affects it and every loss will be zero")
             return False
 
@@ -845,7 +884,8 @@ class FootprintParquetDynamic(Footprint):
                 or None if it is not partitioned
         """
         df_hazard_case = self._read_sections(
-            hazard_case_filename, self.location_sections, partitions, filters=self.areaperil_ids_filter)
+            hazard_case_filename, self.location_sections, partitions, filters=self.areaperil_ids_filter,
+            columns=self._columns(hazard_case_filename, SHARED_HAZARD_CASE_COLUMNS))
         if df_hazard_case.empty:
             # the modelled perils leave every section of this portfolio unaffected
             logger.warning(f"no section of this portfolio has hazard in {hazard_case_filename}, "
@@ -1173,6 +1213,16 @@ def validate_hazard_case(df_hazard_case):
         bad = total <= 0
         if bad.any():
             refuse("probabilities adding up to 0 for their (section_id, areaperil_id, return_period)", bad)
+
+
+def select_columns(df, columns):
+    """``df`` with only ``columns`` (those it has), or all of them for None.
+
+    For a reader engine that reads every column whatever it is asked for, as OasisPyarrowReader does.
+    """
+    if columns is None:
+        return df
+    return df[[column for column in columns if column in df.columns]]
 
 
 def confluence_areaperils(df_hazard_case):
