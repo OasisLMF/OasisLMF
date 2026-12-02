@@ -219,7 +219,7 @@ location spans must be in sections.csv, which is the lookup's job, as for any lo
 | `vuln_cdf` / `vuln_cdf_lengths` | (vulnerability, intensity bin) | its damage cdf, over the whole damage axis, and its length as a cdf. Built once from the vulnerability pdfs (`build_cdf_table`); an intensity bin with no probability is no damage |
 | `cond_cdf` / `cond_cdf_lengths` | (conditional vulnerability, source damage bin) | the same for the conditional vulnerabilities of coverage dependency |
 | `item_map_ja_id_ind` / `_ja_areaperil_ids` / `_ja_offsets` | footprint areaperil | the group areaperils that read it, as `item_map_ja_mixed_cdf_group_idxs` / `item_map_ja_mixed_cdf_group_areaperil_idxs` |
-| `mixed_cdf_group_areaperil_haz_arr_i` | group areaperil | per event: index into haz_arr_ptr, -1 when its areaperil has no hazard this event |
+| `mixed_cdf_group_areaperil_haz_arr_i` | group areaperil | per event: its areaperil's number in the event's footprint, from 1, the index into `haz_arr_ptr`; 0 when it has no hazard this event. Starts at 0 and is reset per event only where the previous event wrote, so the pages of areaperils no event reaches never become resident |
 | `mixed_cdf_group_areaperil_event_rp` | group areaperil | per event: the event's return period there (dynamic footprint) |
 | `mixed_cdf_group_event_tag` | mixed cdf group | per event: the event it was last reached in, so its items register once |
 
@@ -245,13 +245,13 @@ to a power of two. `--vuln-cache-size` (MB, default 200) caps it, rounded down.
 ### `run(**kwargs)`
 
 Main entry point. Loads all model data, sets up buffers, and runs the event loop.
-Includes performance profiling instrumentation that prints per-phase timing to stderr.
 
 ### `process_areaperils_in_footprint(event_footprint, present_areaperils, dynamic_footprint)`
 
-Filters the event footprint to retain only areaperils that have associated items.
-Assigns a sequential `haz_arr_i` index (0, 1, 2, ...) to each retained areaperil, which is
-used as the index into `haz_arr_ptr` for accessing the hazard intensity pdf.
+Filters the event footprint to retain only areaperils that have associated items, and indexes
+their hazard intensity records (`haz_arr_ptr`). `run` passes it the footprint arrays' `[1:]` views,
+so downstream the event's areaperils are numbered from 1 and number 0, an empty slot, means no
+hazard (see `mixed_cdf_group_areaperil_haz_arr_i`).
 
 ### `reconstruct_coverages(...)`
 

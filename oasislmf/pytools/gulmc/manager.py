@@ -564,7 +564,7 @@ def run(run_dir,
         # large, and are stamped rather than cleared (see compute_event_losses)
         bin_slot = np.full(intensity_bins.max() + 1 if intensity_bins.size > 0 else 1, -1, dtype=np.int64)
         areaperil_j_live = np.empty(max_areaperils_per_item, dtype=np.bool_)
-        areaperil_j_stamp = np.full(max_areaperils_per_item, -1, dtype=np.int64)
+        areaperil_j_stamp = np.zeros(max_areaperils_per_item, dtype=np.int64)  # item stamps start at 1
         areaperil_j_to_haz_start = np.empty(max_areaperils_per_item, dtype=np.int64)
         areaperil_j_to_Nhaz_bins = np.empty(max_areaperils_per_item, dtype=np.int64)
         areaperil_j_to_member_block = np.empty(max_areaperils_per_item, dtype=np.int32)
@@ -2337,12 +2337,14 @@ def compute_event_losses(compute_info,
     row_lengths = np.zeros(n_rows, dtype=np.int64)
     # a row is the damage cdf of a (member block, condition), shared by the item's hazard rows reaching
     # it (see shared_damage_row): per hazard row, or source damage bin, [stamp, row]; and the rows by
-    # key, in slots at most half full, there being no more keys than rows, then the item's row count
-    damage_row_of = np.full((n_rows, 2), -1, dtype=np.int64)
+    # key, in slots at most half full, there being no more keys than rows, then the item's row count.
+    # Stamped with the item (from 1), they start at 0: np.zeros writes nothing, where filling them
+    # would, every call
+    damage_row_of = np.zeros((n_rows, 2), dtype=np.int64)
     damage_row_slots = 2
     while damage_row_slots < 2 * n_rows:
         damage_row_slots *= 2
-    damage_row_table = np.full((damage_row_slots + 1, 3), -1, dtype=np.int64)
+    damage_row_table = np.zeros((damage_row_slots + 1, 3), dtype=np.int64)
     # an areaperil's cdf and a group's mixture are summed here, in float64, over the whole damage axis
     cdf_acc = np.empty(Ndamage_bins_max, dtype=np.float64)
     mix_acc = np.empty(Ndamage_bins_max, dtype=np.float64)
