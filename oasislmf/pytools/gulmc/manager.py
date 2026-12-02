@@ -62,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 
 NO_RNG_INDEX = nb_int64(-1)
+# the cells the cdf cache tags are first sized for, before an event has more (see run)
+INITIAL_EVENT_CELLS = 1 << 16
 
 
 def validate_coverage_dependency(items, item_is_aggregate, vuln_idx_to_cond_idx):
@@ -133,22 +135,22 @@ def validate_coverage_dependency(items, item_is_aggregate, vuln_idx_to_cond_idx)
 
 
 @redirect_logging(exec_name='gulmc')
-def mixed_cdf_cache_slots(n_mixed_cdf_groups, budget_slots):
+def mixed_cdf_cache_slots(n_cdf_keys, budget_slots):
     """Size the mixed cdf cache, in slots of one cdf each: a power of two for masking.
 
     The cache is cleared every event, since a cdf depends on the event's hazard, and an event
-    writes each mixed cdf group at most once while nothing is evicted, so it never needs more slots
-    than there are groups. Past ``budget_slots`` it is rounded down to fit: a write is read before
+    writes each key at most once while nothing is evicted, so it never needs more slots than an
+    event can have keys. Past ``budget_slots`` it is rounded down to fit: a write is read before
     the next one, so even a single slot gives the right cdfs, only recomputing more.
 
     Args:
-        n_mixed_cdf_groups (int): number of mixed cdf groups, the cache's keys.
+        n_cdf_keys (int): the most cdf keys an event can have: mixed cdf groups and cells.
         budget_slots (int): slots that fit ``max_cached_vuln_cdf_size_MB``.
 
     Returns:
         int: the number of slots.
     """
-    ideal = 1 << max(n_mixed_cdf_groups - 1, 0).bit_length()
+    ideal = 1 << max(n_cdf_keys - 1, 0).bit_length()
     budget = 1 << (max(budget_slots, 1).bit_length() - 1)
     return min(ideal, budget)
 
@@ -273,7 +275,8 @@ def run(run_dir,
         mixed_cdf_group_items_ja_offsets = structures['mixed_cdf_group_items_ja_offsets']
         mixed_cdf_group_items_ja_item_idxs = structures['mixed_cdf_group_items_ja_item_idxs']
         mixed_cdf_group_areaperil_ja_offsets = structures['mixed_cdf_group_areaperil_ja_offsets']
-        mixed_cdf_group_areaperil_ja_cell_groups = structures['mixed_cdf_group_areaperil_ja_cell_groups']
+        mixed_cdf_group_is_direct = structures['mixed_cdf_group_is_direct']
+        item_map_ja_cell_leads = structures['item_map_ja_cell_leads']
         mixed_cdf_group_areaperil_ja_member_blocks = structures['mixed_cdf_group_areaperil_ja_member_blocks']
         mixed_cdf_group_areaperil_ja_areaperil_idxs = structures['mixed_cdf_group_areaperil_ja_areaperil_idxs']
         placement_item_ind = structures['placement_item_ind']
@@ -515,12 +518,14 @@ def run(run_dir,
         max_bytes_per_block = gulSampleslevelHeader_size + (sample_size + NUM_IDX + 1) * gulSampleslevelRec_size
         max_bytes_per_item = max_bytes_per_block * max_emitted_blocks(items['packed_buildings'])
 
-        # Size the mixed cdf cache: the effective damage cdfs of the mixed cdf groups, an areaperil's own
-        # cdf being its size-1 group's. max_cached_vuln_cdf_size_MB caps it.
+        # Size the mixed cdf cache: the effective damage cdfs of the mixed cdf groups and of the event's
+        # cells, an areaperil's own cdf under a vulnerability, of which there is at most one per item map
+        # entry. max_cached_vuln_cdf_size_MB caps it.
         cdf_size_bytes = Ndamage_bins_max * oasis_float.itemsize
         budget_slots = int(max_cached_vuln_cdf_size_MB * 1024 * 1024 // cdf_size_bytes)
         n_mixed_cdf_groups = mixed_cdf_group_items_ja_offsets.shape[0] - 1
-        n_mixed_cdf_slots = mixed_cdf_cache_slots(n_mixed_cdf_groups, budget_slots)
+        n_item_map_entries = item_map_ja_mixed_cdf_group_areaperil_idxs.shape[0]
+        n_mixed_cdf_slots = mixed_cdf_cache_slots(n_mixed_cdf_groups + n_item_map_entries, budget_slots)
         logger.info(f"max vulnerability cdf cache size is {max_cached_vuln_cdf_size_MB}MB")
         logger.info(f"generating a mixed cdf cache of {n_mixed_cdf_slots} slots for {n_mixed_cdf_groups} mixed cdf groups, "
                     f"{n_mixed_cdf_slots * cdf_size_bytes / 1024 / 1024:.3f}MB")
@@ -614,10 +619,10 @@ def run(run_dir,
         areaperil_haz_arr_i = np.zeros(n_max_areaperils, dtype=oasis_int)
         # this event's group areaperils with hazard, and per group its run of them (see
         # reconstruct_coverages), with their groups and sort scratch: at most one per item map entry
-        n_item_map_entries = item_map_ja_mixed_cdf_group_areaperil_idxs.shape[0]
         haz_group_areaperils = np.empty(n_item_map_entries, dtype=np.int64)
-        haz_group_areaperil_groups = np.empty(n_item_map_entries, dtype=np.int32)
-        haz_sort_scratch = (np.empty(n_item_map_entries, dtype=np.int64), np.empty(n_item_map_entries, dtype=np.int32),
+        haz_group_areaperil_cells = np.empty(n_item_map_entries, dtype=np.int32)
+        haz_group_areaperil_group_cells = np.empty(n_item_map_entries, dtype=np.int64)
+        haz_sort_scratch = (np.empty(n_item_map_entries, dtype=np.int64), np.empty(n_item_map_entries, dtype=np.int64),
                             np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
         mixed_cdf_group_haz_start = np.zeros(n_mixed_cdf_groups, dtype=np.int32)
         mixed_cdf_group_haz_end = np.zeros(n_mixed_cdf_groups, dtype=np.int32)
@@ -632,16 +637,18 @@ def run(run_dir,
         # field it reads back is written for the event first
         items_event_data = np.empty(2 ** NP_BASE_ARRAY_SIZE, dtype=items_MC_data_type)
 
-        # Pre-allocate the cdf cache once (reused across events, no need to zero). A group's tag is
-        # the counter when its cdf was cached; the counter starts past the ring's length, so the
-        # tag 0 every group starts with reads as expired (see cached_mixed_cdf_slot)
-        mixed_cdf_cache_tag = np.zeros(n_mixed_cdf_groups, dtype=np.int64)
+        # Pre-allocate the cdf cache once (reused across events, no need to zero). A cdf's key is its
+        # group, or the mixed cdf group count plus its cell's number this event; its tag is the counter
+        # when its cdf was cached. The counter starts past the ring's length, so the tag 0 every key
+        # starts with reads as expired (see cached_mixed_cdf_slot). The cells' part of the tags, and
+        # of the Hermite terms, grows to the most cells an event has.
+        mixed_cdf_cache_tag = np.zeros(n_mixed_cdf_groups + INITIAL_EVENT_CELLS, dtype=np.int64)
         compute_info['mixed_cdf_cache_ctr'] = n_mixed_cdf_slots + 1
         mixed_cdf_cache = np.empty((n_mixed_cdf_slots, Ndamage_bins_max), dtype=oasis_float)
         mixed_cdf_cache_nbins = np.zeros(n_mixed_cdf_slots, dtype=np.int32)
         # a group's Hermite terms are kept only when some item sums correlated buildings
         needs_hermite = do_correlation and np.any((items['packed_buildings'] > 1) & (items['damage_correlation_value'] > 0))
-        mixed_cdf_group_hermite = np.zeros((n_mixed_cdf_groups if needs_hermite else 0, 2, HERMITE_TERMS), dtype=np.float64)
+        mixed_cdf_group_hermite = np.zeros((mixed_cdf_cache_tag.shape[0] if needs_hermite else 0, 2, HERMITE_TERMS), dtype=np.float64)
 
         # per-event coverage state starts at zero; reconstruct_coverages then only resets the
         # coverages touched by the previous event
@@ -684,6 +691,7 @@ def run(run_dir,
                     item_map_ja_offsets,
                     item_map_ja_mixed_cdf_group_idxs,
                     item_map_ja_mixed_cdf_group_areaperil_idxs,
+                    item_map_ja_cell_leads,
                     items,
                     mixed_cdf_group_areaperil_ja_offsets,
                     mixed_cdf_group_items_ja_offsets,
@@ -695,7 +703,8 @@ def run(run_dir,
                     event_mixed_cdf_groups,
                     mixed_cdf_group_needs_haz_rng,
                     haz_group_areaperils,
-                    haz_group_areaperil_groups,
+                    haz_group_areaperil_cells,
+                    haz_group_areaperil_group_cells,
                     haz_sort_scratch,
                     mixed_cdf_group_haz_start,
                     mixed_cdf_group_haz_end,
@@ -775,6 +784,13 @@ def run(run_dir,
                 # mixed_cdf_cache_ctr - tag <= n_mixed_cdf_slots, so advancing the counter by that many
                 # invalidates every tag written for previous events.
                 compute_info['mixed_cdf_cache_ctr'] += n_mixed_cdf_slots
+                n_cdf_keys = n_mixed_cdf_groups + compute_info['n_event_cells']
+                if n_cdf_keys > mixed_cdf_cache_tag.shape[0]:
+                    # every tag is expired and every Hermite term rewritten before it is read, so nothing is copied
+                    n_cdf_keys = max(n_cdf_keys, n_mixed_cdf_groups + 2 * (mixed_cdf_cache_tag.shape[0] - n_mixed_cdf_groups))
+                    mixed_cdf_cache_tag = np.zeros(n_cdf_keys, dtype=np.int64)
+                    if needs_hermite:
+                        mixed_cdf_group_hermite = np.zeros((n_cdf_keys, 2, HERMITE_TERMS), dtype=np.float64)
 
                 processing_done = False
                 logger.info(f"event {event_ids[0]} STARTED")
@@ -789,12 +805,13 @@ def run(run_dir,
                             items,
                             item_mixed_cdf_groups,
                             mixed_cdf_group_areaperil_ja_offsets,
-                            mixed_cdf_group_areaperil_ja_cell_groups,
+                            mixed_cdf_group_is_direct,
                             mixed_cdf_group_areaperil_ja_member_blocks,
                             mixed_cdf_group_areaperil_ja_areaperil_idxs,
                             areaperil_haz_arr_i,
                             fp_event_rps,
                             haz_group_areaperils,
+                            haz_group_areaperil_cells,
                             mixed_cdf_group_haz_start,
                             mixed_cdf_group_haz_end,
                             blended_areaperil_ja_offsets,
@@ -1260,33 +1277,33 @@ def accumulate_condition_hermite(scaling_factor, table, vuln_member_ja_offsets, 
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def cached_mixed_cdf_slot(compute_info, mixed_cdf_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask):
-    """The cache slot holding a mixed cdf group's cdf this event, or -1.
+def cached_mixed_cdf_slot(compute_info, cdf_key, mixed_cdf_cache_tag, mixed_cdf_cache_mask):
+    """The cache slot holding a cdf key's cdf this event, a mixed cdf group's or a cell's, or -1.
 
     A slot is overwritten only by the write that wraps round to it, so a cdf holds until the ring
     has taken as many writes after it as it has slots.
     """
-    stored = mixed_cdf_cache_tag[mixed_cdf_group]
+    stored = mixed_cdf_cache_tag[cdf_key]
     if compute_info['mixed_cdf_cache_ctr'] - stored > mixed_cdf_cache_mask + 1:
         return nb_int64(-1)
     return stored & mixed_cdf_cache_mask
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def store_mixed_cdf(compute_info, mixed_cdf_group, cdf, n_bins, mixed_cdf_cache_tag, mixed_cdf_cache, mixed_cdf_cache_nbins):
-    """Write a mixed cdf group's cdf to the next slot of the ring and return the slot."""
+def store_mixed_cdf(compute_info, cdf_key, cdf, n_bins, mixed_cdf_cache_tag, mixed_cdf_cache, mixed_cdf_cache_nbins):
+    """Write a cdf key's cdf to the next slot of the ring and return the slot."""
     mixed_cdf_cache_mask = nb_int64(mixed_cdf_cache.shape[0] - 1)
     slot = compute_info['mixed_cdf_cache_ctr'] & mixed_cdf_cache_mask
     for damage_bin_i in range(n_bins):
         mixed_cdf_cache[slot, damage_bin_i] = cdf[damage_bin_i]
     mixed_cdf_cache_nbins[slot] = nb_int32(n_bins)
-    mixed_cdf_cache_tag[mixed_cdf_group] = compute_info['mixed_cdf_cache_ctr']
+    mixed_cdf_cache_tag[cdf_key] = compute_info['mixed_cdf_cache_ctr']
     compute_info['mixed_cdf_cache_ctr'] += 1
     return slot
 
 
 @nb.njit(cache=True, fastmath=True)
-def areaperil_cdf_slot(compute_info, cell_group, haz_arr_i, member_block, item, intensity_adjustment,
+def areaperil_cdf_slot(compute_info, cell_key, haz_arr_i, member_block, item, intensity_adjustment,
                        haz_pdf, haz_arr_ptr, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
                        haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf,
                        vuln_cdf, vuln_cdf_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
@@ -1294,7 +1311,7 @@ def areaperil_cdf_slot(compute_info, cell_group, haz_arr_i, member_block, item, 
                        damage_bins, norm_inv_parameters, norm_inv_cdf, cdf_acc, curve_buf, hermite_he_lo, hermite_he_hi):
     """Convolve an areaperil's own effective damage cdf into the cache and return its slot.
 
-    The cdf is its size-1 mixed cdf group's (``cell_group``): the areaperil's hazard this event
+    The cdf is its cell's (``cell_key``, see ``compute_event_losses``): the areaperil's hazard this event
     (``haz_arr_i``) weighting the damage cdfs of its vulnerability's members. It does not depend on
     protection, which only decides whether an item counts it. When Hermite terms are kept, the
     group's are computed with it, in the two parts the tiv does and does not multiply.
@@ -1308,8 +1325,8 @@ def areaperil_cdf_slot(compute_info, cell_group, haz_arr_i, member_block, item, 
     n_bins = convolve_damage_cdf(cdf_acc, vuln_cdf, vuln_cdf_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
                                  vuln_member_ja_weights, member_block, haz_bin_id_buf, haz_pdf_prob_buf, n_haz_bins)
     if mixed_cdf_group_hermite.shape[0] > 0:
-        hermite_per_tiv = mixed_cdf_group_hermite[cell_group, 0]
-        hermite_fixed = mixed_cdf_group_hermite[cell_group, 1]
+        hermite_per_tiv = mixed_cdf_group_hermite[cell_key, 0]
+        hermite_fixed = mixed_cdf_group_hermite[cell_key, 1]
         for k in range(HERMITE_TERMS):
             hermite_per_tiv[k] = 0.
             hermite_fixed[k] = 0.
@@ -1326,7 +1343,7 @@ def areaperil_cdf_slot(compute_info, cell_group, haz_arr_i, member_block, item, 
                                          vuln_member_ja_weights, member_block, haz_bin_id_buf, haz_pdf_prob_buf, n_haz_bins,
                                          1., damage_bins_interpolation, norm_inv_parameters, norm_inv_cdf, curve_buf,
                                          hermite_part, hermite_he_lo, hermite_he_hi)
-    return store_mixed_cdf(compute_info, cell_group, cdf_acc, n_bins, mixed_cdf_cache_tag, mixed_cdf_cache,
+    return store_mixed_cdf(compute_info, cell_key, cdf_acc, n_bins, mixed_cdf_cache_tag, mixed_cdf_cache,
                            mixed_cdf_cache_nbins)
 
 
@@ -1546,12 +1563,13 @@ def _compute_event_losses_core(compute_info,
                                items,
                                item_mixed_cdf_groups,
                                mixed_cdf_group_areaperil_ja_offsets,
-                               mixed_cdf_group_areaperil_ja_cell_groups,
+                               mixed_cdf_group_is_direct,
                                mixed_cdf_group_areaperil_ja_member_blocks,
                                mixed_cdf_group_areaperil_ja_areaperil_idxs,
                                areaperil_haz_arr_i,
                                event_rps,
                                haz_group_areaperils,
+                               haz_group_areaperil_cells,
                                mixed_cdf_group_haz_start,
                                mixed_cdf_group_haz_end,
                                blended_areaperil_ja_offsets,
@@ -1656,6 +1674,8 @@ def _compute_event_losses_core(compute_info,
     The arguments are those of compute_event_losses, followed by its scratch buffers.
     """
     mixed_cdf_cache_mask = nb_int64(mixed_cdf_cache.shape[0] - 1)
+    # the cells' cdf keys follow the groups'
+    n_mixed_cdf_groups = nb_int64(mixed_cdf_group_is_direct.shape[0])
     Ndamage_bins_max = vuln_cdf.shape[2]
     damage_bins_interpolation = damage_bins['interpolation']  # one field view per call, not per item
     # continues from the previous call: the per-areaperil scratch persists across calls (see run)
@@ -1731,13 +1751,15 @@ def _compute_event_losses_core(compute_info,
             # damage bin 0.
             item_live = True
             if not is_dependent:
-                if mixed_cdf_group_areaperil_ja_cell_groups[group_start] == mixed_cdf_group:
-                    # an areaperil read directly: its own cdf, which protection does not change, so it
-                    # decides here whether the item counts it
-                    slot = cached_mixed_cdf_slot(compute_info, mixed_cdf_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
+                if mixed_cdf_group_is_direct[mixed_cdf_group]:
+                    # an areaperil read directly: its own cdf, its cell's, which protection does not
+                    # change, so it decides here whether the item counts it. The group is reached this
+                    # event, so its one areaperil has hazard and its run holds that one cell.
+                    cdf_key = n_mixed_cdf_groups + haz_group_areaperil_cells[mixed_cdf_group_haz_start[mixed_cdf_group]]
+                    slot = cached_mixed_cdf_slot(compute_info, cdf_key, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
                     if slot < 0:
                         slot = areaperil_cdf_slot(
-                            compute_info, mixed_cdf_group, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_start]],
+                            compute_info, cdf_key, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_start]],
                             mixed_cdf_group_areaperil_ja_member_blocks[group_start], item, intensity_adjustment,
                             haz_pdf, haz_arr_ptr, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
                             haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf,
@@ -1748,7 +1770,8 @@ def _compute_event_losses_core(compute_info,
                     item_live = group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                                         group_start, protection_rp, dynamic_footprint)
                 else:
-                    slot = cached_mixed_cdf_slot(compute_info, mixed_cdf_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
+                    cdf_key = mixed_cdf_group
+                    slot = cached_mixed_cdf_slot(compute_info, cdf_key, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
                     if slot < 0:
                         # a blended group: its live areaperils' own cdfs by probability, computed by
                         # its first item this event. Protection is part of its key, so the group's
@@ -1769,11 +1792,11 @@ def _compute_event_losses_core(compute_info,
                             if not group_areaperil_is_live(mixed_cdf_group_areaperil_ja_areaperil_idxs, areaperil_haz_arr_i, event_rps,
                                                            group_areaperil_idx, protection_rp, dynamic_footprint):
                                 continue
-                            cell_group = mixed_cdf_group_areaperil_ja_cell_groups[group_areaperil_idx]
-                            cell_slot = cached_mixed_cdf_slot(compute_info, cell_group, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
+                            cell_key = n_mixed_cdf_groups + haz_group_areaperil_cells[haz_k]
+                            cell_slot = cached_mixed_cdf_slot(compute_info, cell_key, mixed_cdf_cache_tag, mixed_cdf_cache_mask)
                             if cell_slot < 0:
                                 cell_slot = areaperil_cdf_slot(
-                                    compute_info, cell_group, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_areaperil_idx]],
+                                    compute_info, cell_key, areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[group_areaperil_idx]],
                                     mixed_cdf_group_areaperil_ja_member_blocks[group_areaperil_idx], item, intensity_adjustment,
                                     haz_pdf, haz_arr_ptr, dynamic_footprint, intensity_bin_peril_ids, intensity_bins, bin_slot,
                                     haz_bin_id_buf, haz_pdf_prob_buf, haz_cdf_buf,
@@ -1791,8 +1814,8 @@ def _compute_event_losses_core(compute_info,
                                 # the terms are linear in the weights, so a blended group's are its
                                 # areaperils' weighted by p
                                 for k in range(HERMITE_TERMS):
-                                    mixed_cdf_group_hermite[mixed_cdf_group, 0, k] += p_areaperil * mixed_cdf_group_hermite[cell_group, 0, k]
-                                    mixed_cdf_group_hermite[mixed_cdf_group, 1, k] += p_areaperil * mixed_cdf_group_hermite[cell_group, 1, k]
+                                    mixed_cdf_group_hermite[mixed_cdf_group, 0, k] += p_areaperil * mixed_cdf_group_hermite[cell_key, 0, k]
+                                    mixed_cdf_group_hermite[mixed_cdf_group, 1, k] += p_areaperil * mixed_cdf_group_hermite[cell_key, 1, k]
                         # an empty cdf means nothing is live
                         add_no_loss_mass(mix_acc, live_probability, n_mixed)
                         slot = store_mixed_cdf(compute_info, mixed_cdf_group, mix_acc, n_mixed, mixed_cdf_cache_tag,
@@ -1802,8 +1825,8 @@ def _compute_event_losses_core(compute_info,
                     mixed_eff_damage_cdf[damage_bin_i] = mixed_cdf_cache[slot, damage_bin_i]
                 if do_hermite:
                     for k in range(HERMITE_TERMS):
-                        hermite_coeffs[k] = (tiv * mixed_cdf_group_hermite[mixed_cdf_group, 0, k]
-                                             + mixed_cdf_group_hermite[mixed_cdf_group, 1, k]) if tiv > 0 else 0.
+                        hermite_coeffs[k] = (tiv * mixed_cdf_group_hermite[cdf_key, 0, k]
+                                             + mixed_cdf_group_hermite[cdf_key, 1, k]) if tiv > 0 else 0.
             else:
                 # A dependent's cdf comes from its source's damage, not from the footprint hazard: the
                 # conditions are the source's damage bins and their distribution the source's damage
@@ -2106,12 +2129,13 @@ def compute_event_losses(compute_info,
                          items,
                          item_mixed_cdf_groups,
                          mixed_cdf_group_areaperil_ja_offsets,
-                         mixed_cdf_group_areaperil_ja_cell_groups,
+                         mixed_cdf_group_is_direct,
                          mixed_cdf_group_areaperil_ja_member_blocks,
                          mixed_cdf_group_areaperil_ja_areaperil_idxs,
                          areaperil_haz_arr_i,
                          event_rps,
                          haz_group_areaperils,
+                         haz_group_areaperil_cells,
                          mixed_cdf_group_haz_start,
                          mixed_cdf_group_haz_end,
                          blended_areaperil_ja_offsets,
@@ -2183,11 +2207,12 @@ def compute_event_losses(compute_info,
     full Monte Carlo draws its samples from the damage cdf table. Results are written into a byte
     buffer for streaming output.
 
-    One cache holds the mixed cdf groups' cdfs, one ring of slots (a power of two) indexed by a
-    monotonic write counter: ``mixed_cdf_cache_tag[group]`` is the counter value of the group's
-    write, valid until the ring has taken as many writes after it as it has slots. An areaperil's
-    own cdf under a vulnerability is its size-1 group's, convolved once per event however many
-    blended groups read it; a blended group's is its areaperils' cdfs mixed by probability.
+    One cache holds the cdfs, one ring of slots (a power of two) indexed by a monotonic write
+    counter: ``mixed_cdf_cache_tag[key]`` is the counter value of the key's write, valid until the
+    ring has taken as many writes after it as it has slots. A key is a mixed cdf group, or the
+    group count plus one of this event's cells: an areaperil's own cdf under a vulnerability, convolved
+    once per event however many groups read it. A directly read group's cdf is its cell's; a blended
+    group's is its areaperils' cdfs mixed by probability.
 
     Args:
         compute_info (gulmc_compute_info_type): computation state (event_id, cursor position,
@@ -2200,8 +2225,8 @@ def compute_event_losses(compute_info,
         item_mixed_cdf_groups (np.array[int32]): per item, its mixed cdf group (see ``build_item_mixed_cdf_groups``).
         mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of group
           areaperils, j-th for the group's j-th areaperil.
-        mixed_cdf_group_areaperil_ja_cell_groups (np.array[int32]): per group areaperil, the size-1
-          group of its areaperil, which is the group itself for a size-1 group.
+        mixed_cdf_group_is_direct (np.array[bool]): per mixed cdf group, whether it reads one areaperil
+          directly, its cdf being that areaperil's own, rather than a blended areaperil.
         mixed_cdf_group_areaperil_ja_member_blocks (np.array[int32]): per group areaperil, the
           vulnerability member block its damage cdf is read from.
         mixed_cdf_group_areaperil_ja_areaperil_idxs (np.array[oasis_int]): per group areaperil, the
@@ -2211,6 +2236,8 @@ def compute_event_losses(compute_info,
         event_rps (np.array[int32]): this event's return period per footprint number (dynamic footprint only).
         haz_group_areaperils (np.array[int64]): this event's group areaperils with hazard, ascending
           (see ``reconstruct_coverages``).
+        haz_group_areaperil_cells (np.array[int32]): the cell of each, whose cdf, the areaperil's own
+          under the group's vulnerability, is cached under the key ``n_mixed_cdf_groups + cell``.
         mixed_cdf_group_haz_start (np.array[int32]): per mixed cdf group reached this event, the start
           of its run in ``haz_group_areaperils``.
         mixed_cdf_group_haz_end (np.array[int32]): per mixed cdf group reached this event, the end of
@@ -2218,13 +2245,14 @@ def compute_event_losses(compute_info,
         blended_areaperil_ja_offsets (np.array[oasis_int]): per blended areaperil, its areaperils.
         blended_areaperil_ja_probabilities (np.array[float64]): probability the building is on
           each areaperil, the weights of the analytic mixture.
-        mixed_cdf_cache_tag (np.array[int64]): per mixed cdf group, the value of
-          ``compute_info['mixed_cdf_cache_ctr']`` when its cdf was cached; 0, an expired tag, if never.
+        mixed_cdf_cache_tag (np.array[int64]): per cdf key, a mixed cdf group or this event's cell
+          (see ``haz_group_areaperil_cells``), the value of ``compute_info['mixed_cdf_cache_ctr']``
+          when its cdf was cached; 0, an expired tag, if never.
         mixed_cdf_cache (np.array[oasis_float, 2d]): ring of mixed cdfs, one per slot; its row
           count is a power of two.
         mixed_cdf_cache_nbins (np.array[int32]): per slot, its cdf's length, 0 for a group none of
           whose areaperils can take a loss this event.
-        mixed_cdf_group_hermite (np.array[float64, 3d]): per mixed cdf group, the Hermite terms of its
+        mixed_cdf_group_hermite (np.array[float64, 3d]): per cdf key, as the tags, the Hermite terms of its
           cdf without the tiv, as [part the tiv multiplies, part it does not]. Empty when no item
           needs them.
         max_areaperils_per_item (int): the largest K, sizing the per-areaperil scratch.
@@ -2394,12 +2422,13 @@ def compute_event_losses(compute_info,
                                       items,
                                       item_mixed_cdf_groups,
                                       mixed_cdf_group_areaperil_ja_offsets,
-                                      mixed_cdf_group_areaperil_ja_cell_groups,
+                                      mixed_cdf_group_is_direct,
                                       mixed_cdf_group_areaperil_ja_member_blocks,
                                       mixed_cdf_group_areaperil_ja_areaperil_idxs,
                                       areaperil_haz_arr_i,
                                       event_rps,
                                       haz_group_areaperils,
+                                      haz_group_areaperil_cells,
                                       mixed_cdf_group_haz_start,
                                       mixed_cdf_group_haz_end,
                                       blended_areaperil_ja_offsets,
@@ -2583,6 +2612,7 @@ def reconstruct_coverages(compute_info,
                           item_map_ja_offsets,
                           item_map_ja_mixed_cdf_group_idxs,
                           item_map_ja_mixed_cdf_group_areaperil_idxs,
+                          item_map_ja_cell_leads,
                           items,
                           mixed_cdf_group_areaperil_ja_offsets,
                           mixed_cdf_group_items_ja_offsets,
@@ -2594,7 +2624,8 @@ def reconstruct_coverages(compute_info,
                           event_mixed_cdf_groups,
                           mixed_cdf_group_needs_haz_rng,
                           haz_group_areaperils,
-                          haz_group_areaperil_groups,
+                          haz_group_areaperil_cells,
+                          haz_group_areaperil_group_cells,
                           haz_sort_scratch,
                           mixed_cdf_group_haz_start,
                           mixed_cdf_group_haz_end,
@@ -2655,6 +2686,8 @@ def reconstruct_coverages(compute_info,
         item_map_ja_offsets (np.array[oasis_int]): item map CSR offsets (N_areaperil + 1).
         item_map_ja_mixed_cdf_group_idxs (np.array[oasis_int]): mixed cdf group index per entry.
         item_map_ja_mixed_cdf_group_areaperil_idxs (np.array[oasis_int]): group areaperil index per entry.
+        item_map_ja_cell_leads (np.array[oasis_int]): per entry, the offset from its areaperil's first
+          entry of the first entry of its cell, the one that numbers the cell.
         items (np.ndarray): items table merged with correlation parameters, containing
           group_id, hazard_group_id, coverage_id, group_seq_id, hazard_group_seq_id, etc.
         mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of group areaperils.
@@ -2675,8 +2708,12 @@ def reconstruct_coverages(compute_info,
         haz_group_areaperils (np.array[int64]): written: this event's group areaperils with hazard,
           ascending, so each group's are a run in group order; their number is
           ``compute_info['n_haz_group_areaperils']``. Holds the previous event's on entry.
-        haz_group_areaperil_groups (np.array[int32]): scratch: the group of each.
-        haz_sort_scratch (tuple): ``sort_codes`` scratch for the two above.
+        haz_group_areaperil_cells (np.array[int32]): written: the cell of each, numbered from 0 in the
+          order this event reaches them, ``compute_info['n_event_cells']`` of them. A cell is an
+          (areaperil, vulnerability, intensity adjustment): the group areaperils of a cell read one cdf.
+        haz_group_areaperil_group_cells (np.array[int64]): scratch: the cell and group of each, packed
+          as ``cell << 32 | group`` to move with them as one sort payload.
+        haz_sort_scratch (tuple): ``sort_codes`` scratch for the codes and that payload.
         mixed_cdf_group_haz_start (np.array[int32]): written per group reached: the start of its run.
         mixed_cdf_group_haz_end (np.array[int32]): written per group reached: the end of its run.
         coverages (numpy.array[coverage_type]): coverage data indexed by coverage_id. On entry,
@@ -2744,11 +2781,14 @@ def reconstruct_coverages(compute_info,
     #  - store data for later processing (hazard cdf index, etc.)
     # Pass 1: for each areaperil with hazard this event, record its number, after resetting to 0
     # (no hazard) those the previous event recorded, found through its list of group areaperils, so
-    # that the areaperils this walk never reaches hold 0; and list the group areaperils that read it.
-    # A group is registered on its first visit.
+    # that the areaperils this walk never reaches hold 0; and list the group areaperils that read it,
+    # with their cell. A cell is numbered by its lead entry, which comes first among the areaperil's
+    # entries, so the others find its number among those just listed. A group is registered on its
+    # first visit.
     for haz_k in range(compute_info['n_haz_group_areaperils']):
         areaperil_haz_arr_i[mixed_cdf_group_areaperil_ja_areaperil_idxs[haz_group_areaperils[haz_k]]] = 0
     n_haz = 0
+    n_cells = 0
     n_event_mixed_cdf_groups = 0
     for ap_i in range(1, Nhaz_arr_this_event + 1):
         ap_ind = ap_inds[ap_i]
@@ -2756,27 +2796,41 @@ def reconstruct_coverages(compute_info,
         # (more than one intensity bin for this areaperil) and we are running full Monte Carlo.
         ap_needs_haz_rng = (not compute_info['effective_damageability']) and (haz_arr_ptr[ap_i + 1] - haz_arr_ptr[ap_i] > 1)
         areaperil_haz_arr_i[ap_ind] = ap_i
-        for item_pos in range(item_map_ja_offsets[ap_ind], item_map_ja_offsets[ap_ind + 1]):
+        ap_item_start = item_map_ja_offsets[ap_ind]
+        ap_haz_start = n_haz
+        for item_pos in range(ap_item_start, item_map_ja_offsets[ap_ind + 1]):
             mixed_cdf_group_idx = item_map_ja_mixed_cdf_group_idxs[item_pos]
             if mixed_cdf_group_event_tag[mixed_cdf_group_idx] != event_tag:
                 mixed_cdf_group_event_tag[mixed_cdf_group_idx] = event_tag
                 event_mixed_cdf_groups[n_event_mixed_cdf_groups] = mixed_cdf_group_idx
                 n_event_mixed_cdf_groups += 1
                 mixed_cdf_group_needs_haz_rng[mixed_cdf_group_idx] = False
+            cell_lead = item_map_ja_cell_leads[item_pos]
+            if ap_item_start + cell_lead == item_pos:
+                cell = n_cells
+                n_cells += 1
+            else:
+                cell = haz_group_areaperil_cells[ap_haz_start + cell_lead]
             haz_group_areaperils[n_haz] = item_map_ja_mixed_cdf_group_areaperil_idxs[item_pos]
-            haz_group_areaperil_groups[n_haz] = mixed_cdf_group_idx
+            haz_group_areaperil_cells[n_haz] = cell
+            haz_group_areaperil_group_cells[n_haz] = (nb_int64(cell) << 32) | nb_int64(mixed_cdf_group_idx)
             n_haz += 1
             if ap_needs_haz_rng:
                 mixed_cdf_group_needs_haz_rng[mixed_cdf_group_idx] = True
     compute_info['n_haz_group_areaperils'] = n_haz
+    compute_info['n_event_cells'] = n_cells
     # Ascending, the list is grouped by group (a group's areaperils have consecutive indices), each
     # group's in group order, the order its areaperils are mixed in; the footprint's is by areaperil id.
-    sort_codes(haz_group_areaperils, haz_group_areaperil_groups, 0, n_haz, mixed_cdf_group_areaperil_ja_areaperil_idxs.shape[0] - 1,
+    sort_codes(haz_group_areaperils, haz_group_areaperil_group_cells, 0, n_haz, mixed_cdf_group_areaperil_ja_areaperil_idxs.shape[0] - 1,
                haz_sort_scratch[0], haz_sort_scratch[1], haz_sort_scratch[2])
+    previous_group = -1
     for haz_k in range(n_haz):
-        mixed_cdf_group_idx = haz_group_areaperil_groups[haz_k]
-        if haz_k == 0 or mixed_cdf_group_idx != haz_group_areaperil_groups[haz_k - 1]:
+        group_cell = haz_group_areaperil_group_cells[haz_k]
+        mixed_cdf_group_idx = group_cell & 0xFFFFFFFF
+        haz_group_areaperil_cells[haz_k] = group_cell >> 32
+        if mixed_cdf_group_idx != previous_group:
             mixed_cdf_group_haz_start[mixed_cdf_group_idx] = haz_k
+            previous_group = mixed_cdf_group_idx
         mixed_cdf_group_haz_end[mixed_cdf_group_idx] = haz_k + 1
 
     # Pass 2: register the items of each group reached, in the order the groups were reached and

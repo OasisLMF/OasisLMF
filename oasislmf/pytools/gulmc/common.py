@@ -163,6 +163,8 @@ gulmc_compute_info_type = nb.from_dtype(np.dtype([
     # the number of group areaperils with hazard in the last event (see reconstruct_coverages): the
     # slots to reset at the next
     ('n_haz_group_areaperils', np.int64),
+    # cells (areaperil, vulnerability, intensity adjustment) with hazard this event, see reconstruct_coverages
+    ('n_event_cells', np.int64),
     # the stamp of the last rng group whose draw runs were found (see draw_location_samples), kept
     # across events so that it never repeats
     ('draw_stamp', np.int64),

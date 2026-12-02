@@ -124,13 +124,17 @@ blended areaperil, `mixed_cdf_group_areaperil_ja_offsets[item_mixed_cdf_groups[i
 an item's j-th. A blended areaperil of K cells read by L items of one vulnerability therefore costs
 K entries, not K * L, both in the structure and in the per-event walk of `reconstruct_coverages`.
 
-An areaperil read directly is a **size-1 group**: one areaperil of probability 1, whose cdf is the
-areaperil's own. Protection does not change that cdf, only whether an item counts it, so it is not
-in a size-1 group's key. Every areaperil a blended group reads has its size-1 group under the
-group's vulnerability (`mixed_cdf_group_areaperil_ja_cell_groups`), with no items when nothing
-reads the areaperil directly, so an areaperil's cdf is computed once per event however many groups
-read it. Without blending every group is a size-1 group, one per (areaperil, vulnerability[,
-intensity adjustment]).
+An areaperil read directly is a **direct group** (`mixed_cdf_group_is_direct`): one areaperil of
+probability 1, whose cdf is the areaperil's own. Protection does not change that cdf, only whether
+an item counts it, so it is not in a direct group's key. Without blending every group is a direct
+group, one per (areaperil, vulnerability[, intensity adjustment]).
+
+Groups exist only for items. An areaperil's own cdf under a vulnerability and intensity adjustment,
+a **cell**, is what a direct group reads and what a blended group mixes; the group areaperils of one
+cell are found through the item map, whose entries for an areaperil each record the first entry of
+their cell (`item_map_ja_cell_leads`). `reconstruct_coverages` numbers the event's cells as it meets
+them, so a cell's cdf is computed once per event however many groups read it, and its state is sized
+on the event's cells, not on every cell the portfolio could read.
 
 Placement is drawn once per run, when the structure is built: one Latin Hypercube block of S
 uniforms per (location, building), keyed on the location's OED identifiers and not on the event, so
@@ -182,9 +186,9 @@ building that any item computes whole is drawn as the full block. A location's r
 first building, the group's shared row, is drawn exactly as before.
 
 Per event, the first item of a group that `compute_event_losses` reaches computes the group's
-**mixed cdf**, kept in the mixed cdf cache (below) for the group's other items. A size-1 group's is
+**mixed cdf**, kept in the mixed cdf cache (below) for the group's other items. A direct group's is
 its areaperil's hazard this event weighting the damage cdf table (`areaperil_cdf_slot`); a blended
-group's is its live areaperils' own cdfs, read from their size-1 groups, mixed by
+group's is its live areaperils' own cdfs, read from their cells, mixed by
 `blended_areaperil_ja_probabilities`. The analytic values (mean, standard deviation, Hermite terms
 of a summed correlated item) come from the mixed cdf. In full Monte Carlo a sample reads the
 areaperil its placement falls on: it draws an intensity bin from that areaperil's hazard cdf and its
@@ -197,7 +201,7 @@ is live or dead per placement like any item; its cdf is its conditional curves w
 source's damage pmf, the same on every areaperil, and is never cached. Dead areaperils, uncovered
 placements and a float weight shortfall carry no loss: their probability sits on damage bin 0,
 which must be the zero-loss bin of the damage bin dictionary (getmodel mixes the same way, with
-the shared code in `common/damage_cdf.py`). Under a dynamic footprint the event's return period is held per group
+the shared code in `common/damage_cdf.py`). Under a dynamic footprint the event's return period is read per group
 areaperil, so an item's standard of protection is decided per placement: a building can be
 protected where the event is a 1-in-20 and exposed where it is a 1-in-50. The sections a blended
 location spans must be in sections.csv, which is the lookup's job, as for any location.
@@ -213,32 +217,34 @@ location spans must be in sections.csv, which is the lookup's job, as for any lo
 | `item_mixed_cdf_groups` | item | its mixed cdf group |
 | `mixed_cdf_group_items_ja_offsets` / `mixed_cdf_group_items_ja_item_idxs` | mixed cdf group | its items, in item order |
 | `mixed_cdf_group_areaperil_ja_offsets` | mixed cdf group | its run of group areaperils |
-| `mixed_cdf_group_areaperil_ja_cell_groups` | group areaperil | the size-1 group of its areaperil, the key of the areaperil's own cdf; the group itself for a size-1 group |
+| `mixed_cdf_group_is_direct` | mixed cdf group | whether it reads one areaperil directly, its cdf being that areaperil's own |
+| `mixed_cdf_group_areaperil_ja_areaperil_idxs` | group areaperil | its areaperil's index in the item map, through which its hazard is read |
 | `mixed_cdf_group_areaperil_ja_member_blocks` | group areaperil | its vulnerability member block (below) |
 | `vuln_member_ja_offsets` / `_ja_rows` / `_ja_weights` | member block | the vulnerabilities a damage cdf is a weighted sum of: block v < n_vulns is vulnerability v alone, aggregate blocks follow. A row is the member's row of `vuln_cdf`, or of `cond_cdf` for a conditional vulnerability; weights are normalised at build time |
 | `vuln_cdf` / `vuln_cdf_lengths` | (vulnerability, intensity bin id) | its damage cdf, over the whole damage axis, and its length as a cdf. Built once from the vulnerability pdfs (`build_cdf_table`). Indexed by the bin id itself: bin 0, which a dynamic footprint gives an intensity its intensity_bin_dict leaves without a bin, is no damage, as is a bin with no probability. `cond_cdf` is the same by source damage bin id |
 | `cond_cdf` / `cond_cdf_lengths` | (conditional vulnerability, source damage bin) | the same for the conditional vulnerabilities of coverage dependency |
 | `item_map_ja_id_ind` / `_ja_areaperil_ids` / `_ja_offsets` | footprint areaperil | the group areaperils that read it, as `item_map_ja_mixed_cdf_group_idxs` / `item_map_ja_mixed_cdf_group_areaperil_idxs` |
-| `mixed_cdf_group_areaperil_haz_arr_i` | group areaperil | per event: its areaperil's number in the event's footprint, from 1, the index into `haz_arr_ptr`; 0 when it has no hazard this event. Starts at 0 and is reset per event only where the previous event wrote, so the pages of areaperils no event reaches never become resident |
-| `mixed_cdf_group_areaperil_event_rp` | group areaperil | per event: the event's return period there (dynamic footprint) |
+| `item_map_ja_cell_leads` | item map entry | the offset, from its areaperil's first entry, of the first entry of its cell (same vulnerability and intensity adjustment) |
+| `areaperil_haz_arr_i` | footprint areaperil | per event: its number in the event's footprint, from 1, the index into `haz_arr_ptr` and the event's return periods; 0 when it has no hazard this event. Reset per event only where the previous event wrote |
+| `haz_group_areaperil_cells` | this event's group areaperils with hazard | per event: the cell of each, numbered from 0 in the order the event reaches them |
 | `mixed_cdf_group_event_tag` | mixed cdf group | per event: the event it was last reached in, so its items register once |
 
 ### Mixed CDF Cache
 
 One ring of cdfs (`mixed_cdf_cache`, `mixed_cdf_cache_tag`, `mixed_cdf_cache_nbins`), pre-allocated
 once before the event loop and cleared (by tag, not by rewriting) at the start of every event, since
-a cdf depends on the event's hazard. It holds the mixed cdf of each mixed cdf group an event reaches,
-an areaperil's own cdf being its size-1 group's. Nothing per intensity bin is cached across items: a
+a cdf depends on the event's hazard. It holds the mixed cdf of each blended group an event reaches,
+and the cdf of each of the event's cells, keyed after the groups (`n_mixed_cdf_groups + cell`). Nothing per intensity bin is cached across items: a
 sample's damage cdf comes from the table, into a per-item row buffer (above).
 
 The ring writes at a counter (`compute_info['mixed_cdf_cache_ctr']`) masked to its power-of-two size
-and records the counter in its group's tag. A group's entry is valid until the ring has taken as many
+and records the counter in its key's tag. A key's entry is valid until the ring has taken as many
 writes after it as it has slots; a miss recomputes and rewrites it. A blended group reads its
 areaperils' entries as it mixes them, before anything else is written, so even a single slot gives
 the right cdfs.
 
-**Size** (`mixed_cdf_cache_slots`): one slot per mixed cdf group, what one event can write, rounded up
-to a power of two. `--vuln-cache-size` (MB, default 200) caps it, rounded down.
+**Size** (`mixed_cdf_cache_slots`): one slot per mixed cdf group and per item map entry (the most
+cells an event can have), what one event can write, rounded up to a power of two. `--vuln-cache-size` (MB, default 200) caps it, rounded down.
 
 ## Core Functions (manager.py)
 
@@ -251,7 +257,7 @@ Main entry point. Loads all model data, sets up buffers, and runs the event loop
 Filters the event footprint to retain only areaperils that have associated items, and indexes
 their hazard intensity records (`haz_arr_ptr`). `run` passes it the footprint arrays' `[1:]` views,
 so downstream the event's areaperils are numbered from 1 and number 0, an empty slot, means no
-hazard (see `mixed_cdf_group_areaperil_haz_arr_i`).
+hazard (see `areaperil_haz_arr_i`).
 
 ### `reconstruct_coverages(...)`
 
@@ -268,7 +274,7 @@ group deduplication instead of per-event Numba Dict creation.
 ### `compute_event_losses(...)`
 
 Core loss computation. For each coverage and item:
-1. Retrieves hazard pdf via its group areaperil's `mixed_cdf_group_areaperil_haz_arr_i`.
+1. Retrieves hazard pdf via its group areaperil's areaperil, `areaperil_haz_arr_i`.
 2. Looks up or computes its mixed cdf group's effective damage cdf, through the mixed cdf cache.
 3. Computes mean loss statistics.
 4. Samples losses using correlated or uncorrelated random values.

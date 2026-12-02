@@ -76,7 +76,8 @@ ARRAY_FILES = [
     'mixed_cdf_group_items_ja_offsets',
     'mixed_cdf_group_items_ja_item_idxs',
     'mixed_cdf_group_areaperil_ja_offsets',
-    'mixed_cdf_group_areaperil_ja_cell_groups',
+    'mixed_cdf_group_is_direct',
+    'item_map_ja_cell_leads',
     'mixed_cdf_group_areaperil_ja_member_blocks',
     'mixed_cdf_group_areaperil_ja_areaperil_idxs',
     'blended_areaperil_ja_offsets',
@@ -677,14 +678,16 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
      blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids, blended_areaperil_ja_probabilities,
      blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
      blended_areaperil_placement_ja_areaperil_j, blended_areaperil_placement_schemes) = build_blended_areaperils(
-        items, blend, cell_blends=True)
+        items, blend)
     # per-areaperil structures are kept per mixed cdf group, not per item: a blended areaperil of K
     # areaperils read by L items of one vulnerability costs K entries, not K * L
     item_mixed_cdf_groups, mixed_cdf_groups, mixed_cdf_group_items_ja_offsets, mixed_cdf_group_items_ja_item_idxs = build_item_mixed_cdf_groups(
-        items, dynamic_footprint, blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids, blended_areaperil_placement_schemes)
-    (mixed_cdf_group_areaperil_ja_offsets, mixed_cdf_group_areaperil_ja_cell_groups, entry_areaperil_ids, entry_vuln_ids,
-     entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs) = build_mixed_cdf_group_areaperils(
-        mixed_cdf_groups, blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids, blended_areaperil_placement_schemes)
+        items, dynamic_footprint, blended_areaperil_placement_schemes)
+    # a group of an areaperil read directly: its cdf is that areaperil's own, shared with the blends reading it
+    mixed_cdf_group_is_direct = blended_areaperil_placement_schemes[mixed_cdf_groups['blended_areaperil_idx']] == -1
+    (mixed_cdf_group_areaperil_ja_offsets, entry_areaperil_ids, entry_vuln_ids,
+     entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs, item_map_ja_cell_leads) = build_mixed_cdf_group_areaperils(
+        mixed_cdf_groups, blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids)
     n_mixed_cdf_group_areaperils = int(mixed_cdf_group_areaperil_ja_offsets[-1])
     placements = build_placements(
         input_path, items, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
@@ -814,7 +817,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         'mixed_cdf_group_items_ja_offsets': mixed_cdf_group_items_ja_offsets,
         'mixed_cdf_group_items_ja_item_idxs': mixed_cdf_group_items_ja_item_idxs,
         'mixed_cdf_group_areaperil_ja_offsets': mixed_cdf_group_areaperil_ja_offsets,
-        'mixed_cdf_group_areaperil_ja_cell_groups': mixed_cdf_group_areaperil_ja_cell_groups,
+        'mixed_cdf_group_is_direct': mixed_cdf_group_is_direct,
+        'item_map_ja_cell_leads': item_map_ja_cell_leads,
         'mixed_cdf_group_areaperil_ja_member_blocks': mixed_cdf_group_areaperil_ja_member_blocks,
         'mixed_cdf_group_areaperil_ja_areaperil_idxs': mixed_cdf_group_areaperil_ja_areaperil_idxs,
         'blended_areaperil_ja_offsets': blended_areaperil_ja_offsets,
