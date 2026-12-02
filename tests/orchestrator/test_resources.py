@@ -454,3 +454,12 @@ def test_system_probe_busy_cpus_forgets_processes_that_are_gone():
     gone = 2 ** 22 + 12345
     assert probe.busy_cpus([os.getpid(), gone]) >= 0.0
     assert gone not in probe._procs and os.getpid() in probe._procs
+
+
+def test_process_descendants_skips_processes_older_than_their_parent(monkeypatch):
+    """A process started before its ppid's process is not its child: Windows reuses the pid of an exited parent."""
+    table = [(100, 1, 10.0), (200, 100, 5.0), (300, 100, 12.0), (400, 300, 13.0), (500, 200, 6.0)]
+    procs = [types.SimpleNamespace(pid=pid, info={'ppid': ppid, 'create_time': started}) for pid, ppid, started in table]
+    monkeypatch.setattr(resources.psutil, 'process_iter', lambda attrs: iter(procs))
+    found = resources.process_descendants([100])
+    assert sorted(proc.pid for proc in found[100]) == [300, 400]

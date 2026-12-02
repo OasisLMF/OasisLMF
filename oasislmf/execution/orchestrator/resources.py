@@ -180,24 +180,37 @@ class SystemProbe:
 def process_descendants(pids):
     """The descendants of each process of ``pids``, found from one snapshot of the process table.
 
+    A process counts as a child only if it started no earlier than its parent, as in ``psutil.Process.children``:
+    Windows keeps an exited parent's pid as the ppid of its children and reuses pids, so the ppid alone can name an
+    unrelated process as a descendant.
+
     Args:
         pids (Iterable[int]): process ids.
 
     Returns:
         dict[int, list[psutil.Process]]: by pid, every process descending from it.
     """
-    children = {}
-    for proc in psutil.process_iter(['ppid']):
+    children, started = {}, {}
+    for proc in psutil.process_iter(['ppid', 'create_time']):
+        started[proc.pid] = proc.info['create_time']
         children.setdefault(proc.info['ppid'], []).append(proc)
     result = {}
     for pid in pids:
         found, pending = [], [pid]
         while pending:
-            for child in children.get(pending.pop(), []):
+            parent = pending.pop()
+            for child in children.get(parent, []):
+                if child.pid == parent or not _started_after(child, started.get(parent)):
+                    continue
                 found.append(child)
                 pending.append(child.pid)
         result[pid] = found
     return result
+
+
+def _started_after(child, parent_started):
+    child_started = child.info['create_time']
+    return parent_started is None or child_started is None or child_started >= parent_started
 
 
 def private_memory(proc):

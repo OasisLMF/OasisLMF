@@ -126,7 +126,7 @@ def _terminate(popens, grace=KILL_GRACE):
     for proc in descendants:
         try:
             proc.terminate()
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
     deadline = time.monotonic() + grace
@@ -139,7 +139,7 @@ def _terminate(popens, grace=KILL_GRACE):
     for proc in alive:
         try:
             proc.kill()
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     psutil.wait_procs(alive, timeout=grace)
     for popen in direct:
