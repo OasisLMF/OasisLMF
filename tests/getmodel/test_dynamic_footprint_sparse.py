@@ -213,6 +213,40 @@ def test_a_lazy_footprint_loads_only_to_save(tmp_path, footprint_reads):
         assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
 
 
+@pytest.mark.parametrize('partition_hazard_case', [True, False])
+def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monkeypatch, partition_hazard_case):
+    """A lazy save reads the hazard case a few sections at a time, never holding it whole.
+
+    Read one section at a time here, with an areaperil in sections of different parts, it must still
+    write the same files as the save of a loaded footprint: rows in order, section offsets, and the
+    areaperils lying in several sections.
+    """
+    hazard_case = make_hazard_case([(section, areaperil_id, return_period, intensity)
+                                    for section, areaperil_ids in ((1, (100, 500)), (2, (200,)), (3, (300, 500)))
+                                    for areaperil_id in areaperil_ids
+                                    for return_period, intensity in ((20, 8), (10, 4))])
+    event_definition = make_event_definition([(1, section, 10, 20, 0.5, 15) for section in (1, 2, 3)])
+    storage, run_dir = build_model(tmp_path, event_definition=event_definition, hazard_case=hazard_case,
+                                   partition_hazard_case=partition_hazard_case)
+
+    with open_footprint(storage, run_dir) as footprint:
+        assert footprint.save_shared(str(tmp_path / 'from_memory'))
+    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_chunk_rows', 1)
+    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_first_sections', 1)
+    with open_footprint(storage, run_dir, lazy=True) as footprint:
+        assert footprint.save_shared(str(tmp_path / 'in_parts'))
+
+    names = sorted(path.name for path in (tmp_path / 'from_memory').iterdir())
+    assert names == sorted(path.name for path in (tmp_path / 'in_parts').iterdir())
+    for name in names:
+        if name.endswith('.npy'):
+            assert (tmp_path / 'from_memory' / name).read_bytes() == (tmp_path / 'in_parts' / name).read_bytes(), name
+    assert json.loads((tmp_path / 'from_memory' / 'manifest.json').read_text()) == \
+        json.loads((tmp_path / 'in_parts' / 'manifest.json').read_text())
+    assert np.load(tmp_path / 'in_parts' / 'confluence_areaperils.npy').tolist() == [500]
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_offsets.npy').tolist() == [0, 4, 6, 10]
+
+
 def test_opening_the_footprint_loads_its_sections(tmp_path, footprint_reads):
     """By default the sections load when the footprint is opened, so unusable model data is refused there.
 

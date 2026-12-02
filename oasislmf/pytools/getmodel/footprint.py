@@ -668,6 +668,10 @@ class FootprintParquetDynamic(Footprint):
 
     # partitions are opened one by one when the portfolio needs at most this share of them
     partition_read_max_share = 1 / 1000
+    # rows of the hazard case a lazy save_shared reads at once, which bounds its memory, and the
+    # sections of its first read, before it knows how many rows a section has
+    shared_save_chunk_rows = 10_000_000
+    shared_save_first_sections = 16
 
     def __init__(self, storage: BaseStorage, df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
                  areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False, event_ids=None) -> None:
@@ -893,20 +897,22 @@ class FootprintParquetDynamic(Footprint):
             return
 
         validate_hazard_case(df_hazard_case)
-        # in the order the footprint build walks it, so that no event has to sort it again
-        df_hazard_case = df_hazard_case.sort_values(['section_id', 'areaperil_id', 'return_period', 'intensity'],
-                                                    kind='stable')
+        df_hazard_case = sort_hazard_case(df_hazard_case)
         self.confluence_areaperils = confluence_areaperils(df_hazard_case)
         self.df_hazard_case = df_hazard_case.set_index('section_id')
 
     def save_shared(self, shared_dir):
-        """Save the loaded hazard case, and the event definition if partitioned, for other processes
-        to memory-map (see shared_dir).
+        """Save the hazard case, and the event definition if partitioned, for other processes to
+        memory-map (see shared_dir).
 
         Each column the footprint build uses (SHARED_HAZARD_CASE_COLUMNS, SHARED_EVENT_DEFINITION_COLUMNS)
-        is saved as its own .npy file in the order the footprint build walks it, with the
-        row offsets of each section and the areaperils lying in several sections. The manifest is written last, so a save that did not finish is
-        not used.
+        is saved as its own .npy file in the order the footprint build walks it, with the row offsets
+        of each section and the areaperils lying in several sections. The manifest is written last, so
+        a save that did not finish is not used.
+
+        A lazy footprint never holds the hazard case: it is read a few sections at a time
+        (``shared_save_chunk_rows``) and each part appended to the files, as the build walks it
+        section by section. A loaded one is saved from memory.
 
         Args:
             shared_dir (str): the directory to save into
@@ -916,42 +922,75 @@ class FootprintParquetDynamic(Footprint):
             the model data
         """
         if self.lazy:
-            self._load()
-        if self.df_hazard_case is None or (self.event_definition_partitioned and self.df_event_definition is None):
-            return False
-
-        tables = {'hazard_case': (self.df_hazard_case.reset_index(), SHARED_HAZARD_CASE_COLUMNS)}
-        if self.event_definition_partitioned:
-            tables['event_definition'] = (self.df_event_definition.reset_index(), SHARED_EVENT_DEFINITION_COLUMNS)
-        for name, (df, (required, optional)) in tables.items():
-            missing = [column for column in required if column not in df.columns]
-            columns = required + [column for column in optional if column in df.columns]
-            not_numeric = [column for column in columns if column in df.columns and df[column].dtype.kind not in 'biuf']
-            if missing or not_numeric:
-                logger.warning(f"dynamic footprint not shared between processes, each process reads the model data: "
-                               f"{name} column(s) missing {missing}, not numeric {not_numeric}")
+            partitions = self._section_partitions(event_defintion_filename)
+            self.event_definition_partitioned = partitions is not None
+            if self.event_definition_partitioned and not self._load_event_definitions(partitions):
                 return False
-            tables[name] = (df, columns)
+        elif self.df_hazard_case is None:
+            return False
+        if self.event_definition_partitioned and self.df_event_definition is None:
+            return False
 
         manifest_path = os.path.join(shared_dir, SHARED_MANIFEST)
         if os.path.exists(manifest_path):
             os.remove(manifest_path)
         os.makedirs(shared_dir, exist_ok=True)
 
-        for name, (df, columns) in tables.items():
+        manifest = {'event_definition_partitioned': self.event_definition_partitioned, 'columns': {}}
+        if self.event_definition_partitioned:
+            df_event_definition = self.df_event_definition.reset_index()
+            columns = shared_columns('event_definition', df_event_definition, SHARED_EVENT_DEFINITION_COLUMNS)
+            if columns is None:
+                return False
             for column in columns:
-                np.save(os.path.join(shared_dir, f'{name}.{column}.npy'), df[column].to_numpy())
-        section_id = tables['hazard_case'][0]['section_id'].to_numpy()
-        starts = np.flatnonzero(np.diff(section_id)) + 1
-        np.save(os.path.join(shared_dir, 'hazard_case_sections.npy'), section_id[np.concatenate(([0], starts))])
-        np.save(os.path.join(shared_dir, 'hazard_case_offsets.npy'),
-                np.concatenate(([0], starts, [len(section_id)])).astype(np.int64))
-        np.save(os.path.join(shared_dir, 'confluence_areaperils.npy'), self.confluence_areaperils)
+                np.save(os.path.join(shared_dir, f'event_definition.{column}.npy'), df_event_definition[column].to_numpy())
+            manifest['columns']['event_definition'] = columns
 
-        manifest = {'event_definition_partitioned': self.event_definition_partitioned,
-                    'columns': {name: columns for name, (df, columns) in tables.items()}}
+        writer = SharedHazardCaseWriter(shared_dir)
+        if self.lazy:
+            saved = self._stream_hazard_case(writer)
+        else:
+            saved = writer.write(self.df_hazard_case.reset_index())
+        if not saved or not writer.close():
+            return False
+        manifest['columns']['hazard_case'] = writer.columns
         with open(manifest_path, 'w') as f:
             json.dump(manifest, f)
+        return True
+
+    def _stream_hazard_case(self, writer):
+        """Read the portfolio's hazard case a few sections at a time, in section order, into ``writer``.
+
+        A part holds whole sections, so validating and sorting it is validating and sorting its rows
+        of the whole. Its number of sections aims at ``shared_save_chunk_rows`` rows, from the rows
+        per section read so far, and at most doubles from one part to the next.
+
+        Returns: (bool) False if the writer refused the columns
+        """
+        partitions = self._section_partitions(hazard_case_filename)
+        columns = self._columns(hazard_case_filename, SHARED_HAZARD_CASE_COLUMNS)
+        sections = sorted(int(section) for section in self.location_sections)
+        n_sections = self.shared_save_first_sections
+        n_read_sections = n_read_rows = 0
+        i = 0
+        while i < len(sections):
+            part = sections[i:i + n_sections]
+            i += len(part)
+            df_hazard_case = self._read_sections(hazard_case_filename, part, partitions, filters=self.areaperil_ids_filter,
+                                                 columns=columns)
+            n_read_sections += len(part)
+            n_read_rows += len(df_hazard_case)
+            n_sections = max(1, min(2 * n_sections, self.shared_save_chunk_rows * n_read_sections // max(n_read_rows, 1)))
+            if df_hazard_case.empty:
+                continue
+            validate_hazard_case(df_hazard_case)
+            if not writer.write(sort_hazard_case(df_hazard_case)):
+                return False
+            del df_hazard_case
+        if writer.n_rows == 0:
+            logger.warning(f"no section of this portfolio has hazard in {hazard_case_filename}, "
+                           f"so every loss will be zero")
+            return False
         return True
 
     def _load_shared(self):
@@ -1213,6 +1252,108 @@ def validate_hazard_case(df_hazard_case):
         bad = total <= 0
         if bad.any():
             refuse("probabilities adding up to 0 for their (section_id, areaperil_id, return_period)", bad)
+
+
+def sort_hazard_case(df_hazard_case):
+    """The hazard case in the order the footprint build walks it, so that no event has to sort it again."""
+    return df_hazard_case.sort_values(['section_id', 'areaperil_id', 'return_period', 'intensity'], kind='stable')
+
+
+def shared_columns(name, df, columns):
+    """The columns of ``df`` save_shared saves, or None, with a warning, if a required one is missing or one is not numeric.
+
+    Args:
+        name (str): the table, for the warning
+        df (pd.DataFrame): the table
+        columns (tuple[list, list]): the required and the optional columns, as SHARED_HAZARD_CASE_COLUMNS
+    """
+    required, optional = columns
+    missing = [column for column in required if column not in df.columns]
+    present = required + [column for column in optional if column in df.columns]
+    not_numeric = [column for column in present if column in df.columns and df[column].dtype.kind not in 'biuf']
+    if missing or not_numeric:
+        logger.warning(f"dynamic footprint not shared between processes, each process reads the model data: "
+                       f"{name} column(s) missing {missing}, not numeric {not_numeric}")
+        return None
+    return present
+
+
+class NpyAppender:
+    """A one-dimensional .npy file written a part at a time, its length set in its header when closed.
+
+    The header is reserved at its final size, the one ``np.save`` writes for a vector, so the data
+    starts at the same aligned offset and the file reads back with ``np.load``.
+    """
+    header_size = 128
+
+    def __init__(self, path, dtype):
+        self.dtype = np.dtype(dtype)
+        self.n = 0
+        self.file = open(path, 'wb')
+        self.file.write(b' ' * self.header_size)
+
+    def append(self, values):
+        np.ascontiguousarray(values, dtype=self.dtype).tofile(self.file)
+        self.n += len(values)
+
+    def close(self):
+        header = "{'descr': %r, 'fortran_order': False, 'shape': (%d,), }" % (np.lib.format.dtype_to_descr(self.dtype), self.n)
+        prefix = np.lib.format.magic(1, 0)
+        header_len = self.header_size - len(prefix) - 2
+        self.file.seek(0)
+        self.file.write(prefix + header_len.to_bytes(2, 'little') + header.ljust(header_len - 1).encode('latin1') + b'\n')
+        self.file.close()
+
+
+class SharedHazardCaseWriter:
+    """Save the hazard case for save_shared from parts holding whole sections, each sorted, in section order.
+
+    Writes each column, the start of each section and the areaperils lying in several sections,
+    the files ``_load_shared`` memory-maps. ``columns`` is set by the first part.
+    """
+
+    def __init__(self, shared_dir):
+        self.shared_dir = shared_dir
+        self.columns = None
+        self.appenders = {}
+        self.n_rows = 0
+        self.sections = []
+        self.offsets = []
+        self.section_areaperils = []
+
+    def write(self, df_hazard_case):
+        """Append a part; False if its columns cannot be shared."""
+        if self.columns is None:
+            self.columns = shared_columns('hazard_case', df_hazard_case, SHARED_HAZARD_CASE_COLUMNS)
+            if self.columns is None:
+                return False
+            self.appenders = {column: NpyAppender(os.path.join(self.shared_dir, f'hazard_case.{column}.npy'),
+                                                  df_hazard_case[column].dtype)
+                              for column in self.columns}
+        for column, appender in self.appenders.items():
+            appender.append(df_hazard_case[column].to_numpy())
+        section_id = df_hazard_case['section_id'].to_numpy()
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(section_id)) + 1))
+        self.sections.append(section_id[starts])
+        self.offsets.append(starts + self.n_rows)
+        # one areaperil per (section, areaperil) pair: those counted more than once lie in several sections
+        self.section_areaperils.append(
+            df_hazard_case[['areaperil_id', 'section_id']].drop_duplicates()['areaperil_id'].to_numpy(np.uint64))
+        self.n_rows += len(df_hazard_case)
+        return True
+
+    def close(self):
+        """Finish the files; False if nothing was written."""
+        for appender in self.appenders.values():
+            appender.close()
+        if self.n_rows == 0:
+            return False
+        np.save(os.path.join(self.shared_dir, 'hazard_case_sections.npy'), np.concatenate(self.sections))
+        np.save(os.path.join(self.shared_dir, 'hazard_case_offsets.npy'),
+                np.concatenate(self.offsets + [[self.n_rows]]).astype(np.int64))
+        areaperils, counts = np.unique(np.concatenate(self.section_areaperils), return_counts=True)
+        np.save(os.path.join(self.shared_dir, 'confluence_areaperils.npy'), areaperils[counts > 1])
+        return True
 
 
 def select_columns(df, columns):
