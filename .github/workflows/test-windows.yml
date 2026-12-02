@@ -113,7 +113,7 @@ jobs:
         timeout-minutes: 60
         shell: bash
         run: |
-          python -m pip install pytest hypothesis mock -r optional-package.in
+          python -m pip install pytest hypothesis mock -r optional-currency.in -r optional-spatial.in -r optional-plot.in
           python -m pytest -q -m "not requires_bash" \
             tests/orchestrator \
             tests/model_execution/test_resource_monitor.py \
