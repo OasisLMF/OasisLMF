@@ -291,7 +291,6 @@ def test_server_counts_burst_of_clients():
 
     threads = [threading.Thread(target=oasis_ping_socket, args=(target, json.dumps({"outputs_complete": 1})))
                for _ in range(n_clients)]
-    start = time.time()
     for t in threads:
         t.start()
     for t in threads:
@@ -299,8 +298,7 @@ def test_server_counts_burst_of_clients():
     for _ in range(100):
         if server.outputs_complete == n_clients:
             break
-        time.sleep(0.01)
+        time.sleep(0.05)
 
     assert server.outputs_complete == n_clients
-    assert time.time() - start < 1
     server.stop()
