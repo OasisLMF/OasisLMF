@@ -17,6 +17,7 @@ class KeyComputationStep(ComputationStep):
     def get_exposure_data_config(self):
         return {
             'location': self.oed_location_csv,
+            'account': self.oed_accounts_csv,
             'oed_schema_info': self.oed_schema_info if self.oed_schema_info is not None else self.settings.get('oed_version', None),
             'check_oed': self.check_oed,
             'use_field': True,
@@ -28,6 +29,12 @@ class KeyComputationStep(ComputationStep):
 
 class GenerateKeys(KeyComputationStep):
     """Generates keys from a model lookup, and write Oasis keys and keys error files.
+
+    The lookup runs on the portfolio's subject at risk: the location file for
+    location based portfolios (e.g. property), or the account file for account
+    only portfolios (e.g. cyber), which have no location file. In that case
+    ``oed_accounts_csv`` must be given, and the "loc. ID" / ``LocID`` below
+    identifies an account.
 
     The model lookup, which is normally independently implemented by the model
     supplier, should generate keys as dicts with the following format
@@ -64,7 +71,10 @@ class GenerateKeys(KeyComputationStep):
     step_params = [
         {'name': 'oasis_files_dir', 'is_path': True, 'pre_exist': False,
          'help': 'Path to the directory in which to generate the Oasis files'},
-        {'name': 'oed_location_csv', 'flag': '-x', 'is_path': True, 'pre_exist': True, 'help': 'Source location CSV file path'},
+        {'name': 'oed_location_csv', 'flag': '-x', 'is_path': True, 'pre_exist': True,
+         'help': 'Source location CSV file path (not needed for account only portfolios, e.g. cyber)'},
+        {'name': 'oed_accounts_csv', 'flag': '-y', 'is_path': True, 'pre_exist': True,
+         'help': 'Source accounts CSV file path (required for account only portfolios, e.g. cyber)'},
         {'name': 'oed_schema_info', 'help': 'Takes a version of OED schema to use in the form "v1.2.3" or a path to an OED schema json'},
         {'name': 'check_oed', 'type': str2bool, 'const': True, 'nargs': '?', 'default': True, 'help': 'if True check input oed files'},
         {'name': 'keys_data_path', 'flag': '-k', 'is_path': True, 'pre_exist': False, 'help': 'Generated keys CSV output path'},
@@ -75,7 +85,8 @@ class GenerateKeys(KeyComputationStep):
         {'name': 'lookup_module_path', 'flag': '-l', 'is_path': True, 'pre_exist': False, 'help': 'Model lookup module path'},
         {'name': 'lookup_complex_config_json', 'is_path': True, 'pre_exist': False, 'help': 'Complex lookup config JSON file path'},
         {'name': 'lookup_num_processes', 'type': int, 'default': -1, 'help': 'Number of workers in multiprocess pools'},
-        {'name': 'lookup_num_chunks', 'type': int, 'default': -1, 'help': 'Number of chunks to split the location file into for multiprocessing'},
+        {'name': 'lookup_num_chunks', 'type': int, 'default': -1,
+         'help': 'Number of chunks to split the location (or account only) exposure into for multiprocessing'},
         {'name': 'model_version_csv', 'flag': '-v', 'is_path': True, 'pre_exist': False, 'help': 'Model version CSV file path'},
         {'name': 'model_settings_json', 'flag': '-M', 'is_path': True, 'pre_exist': True, 'help': 'Model settings JSON file path'},
         {'name': 'user_data_dir', 'flag': '-D', 'is_path': True, 'pre_exist': False,
@@ -151,7 +162,10 @@ class GenerateKeysDeterministic(KeyComputationStep):
     step_params = [
         {'name': 'oasis_files_dir', 'is_path': True, 'pre_exist': False,
          'help': 'Path to the directory in which to generate the Oasis files'},
-        {'name': 'oed_location_csv', 'flag': '-x', 'is_path': True, 'pre_exist': True, 'help': 'Source location CSV file path'},
+        {'name': 'oed_location_csv', 'flag': '-x', 'is_path': True, 'pre_exist': True,
+         'help': 'Source location CSV file path (not needed for account only portfolios, e.g. cyber)'},
+        {'name': 'oed_accounts_csv', 'flag': '-y', 'is_path': True, 'pre_exist': True,
+         'help': 'Source accounts CSV file path (required for account only portfolios, e.g. cyber)'},
         {'name': 'oed_schema_info', 'help': 'Takes a version of OED schema to use in the form "v1.2.3" or a path to an OED schema json'},
         {'name': 'check_oed', 'type': str2bool, 'const': True, 'nargs': '?', 'default': True, 'help': 'if True check input oed files'},
         {'name': 'keys_data_path', 'flag': '-k', 'is_path': True, 'pre_exist': False, 'help': 'Generated keys CSV output path'},
