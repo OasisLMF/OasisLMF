@@ -1262,6 +1262,12 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
 
             def fct(locations):
                 locations = Lookup._align_column_case(locations, sorted(set().union(*(s['columns'] for s in strategy))))
+                # Keep each row's status and message from before the combine. A child that fails a row can
+                # set them (e.g. a merge's on_missing), but the next child gets another go at that row, so
+                # each child starts from the earlier steps' values, and only the last child's failure sticks.
+                prior = {col: f'_oasis_or_prior_{col}' for col in ('status', 'message') if col in locations.columns}
+                for col, prior_col in prior.items():
+                    locations[prior_col] = locations[col]
                 initial_columns = locations.columns
                 result = []
                 for i, child_strategy in enumerate(strategy):
@@ -1272,6 +1278,8 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                             logger.warning("combine: skipping step %s, missing columns %s",
                                            child_strategy.get('name', i), missing)
                         continue
+                    for col, prior_col in prior.items():
+                        locations[col] = locations[prior_col]
                     locations = child_strategy['function'](locations)
                     locations = Lookup.set_id_columns(locations, id_columns)
                     is_valid = (locations[id_columns] != OASIS_UNKNOWN_ID).any(axis=1)
@@ -1280,7 +1288,8 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                     if locations.empty:
                         break
                 result.append(locations)
-                return Lookup.set_id_columns(pd.concat(result, ignore_index=True), id_columns)
+                result = pd.concat(result, ignore_index=True).drop(columns=list(prior.values()))
+                return Lookup.set_id_columns(result, id_columns)
 
         elif logical_type.lower() == 'and':
             def fct(locations):

@@ -1926,6 +1926,34 @@ def test_merge_on_missing_not_a_read_option(monkeypatch, modelled_countries_path
                                                      + [OASIS_KEYS_STATUS["notmodelled"]["id"]])
 
 
+def test_merge_on_missing_in_or_combine_is_cleared_when_a_fallback_matches(tmp_path, modelled_countries_path):
+    """In an 'or' combine, the on_missing status a child sets on the rows it doesn't match must not stick
+    to them once a later child matches them; rows no child matches get the last child's on_missing."""
+    fallback_path = tmp_path / "fallback_countries.csv"
+    pd.DataFrame({"countrycode": ["US"], "area_peril_id": [3]}).to_csv(fallback_path, index=False)
+
+    def merge_step(path, message):
+        return {"type": "merge", "columns": ["countrycode"],
+                "parameters": {"file_path": str(path), "id_columns": ["area_peril_id"],
+                               "on_missing": {"status": "notmodelled", "message": message}}}
+
+    config = {"strategy": ["country", "vulnerability"], "step_definition": {
+        "country": {"type": "combine", "columns": ["countrycode"],
+                    "parameters": {"id_columns": ["area_peril_id"], "strategy": ["main", "fallback"]}},
+        "main": merge_step(modelled_countries_path, "not in main"),
+        "fallback": merge_step(fallback_path, "not in fallback"),
+        "vulnerability": {"type": "prepare", "columns": ["peril_id", "coverage_type"],
+                          "parameters": {"vulnerability_id": {"default": 1}}},
+    }}
+    locations = pd.DataFrame({"loc_id": [1, 2, 3, 4], "peril_id": ["WTC"] * 4, "coverage_type": [1] * 4,
+                              "countrycode": ["FR", "US", "DE", "JP"]})
+    keys = Lookup(config=config).process_locations(locations).sort_values("loc_id")
+    success, notmodelled = OASIS_KEYS_STATUS["success"]["id"], OASIS_KEYS_STATUS["notmodelled"]["id"]
+    assert keys["status"].tolist() == [success, success, success, notmodelled]
+    assert keys["message"].tolist() == ["", "", "", "not in fallback"]
+    assert keys["area_peril_id"].tolist() == [1, 3, 2, OASIS_UNKNOWN_ID]
+
+
 # --- sorted_lookup (#2284 item 6) ---------------------------------------------
 
 @pytest.fixture
