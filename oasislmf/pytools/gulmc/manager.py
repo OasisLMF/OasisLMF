@@ -1253,7 +1253,7 @@ def accumulate_condition_hermite(scaling_factor, table, vuln_member_ja_offsets, 
         for damage_bin_i in range(table.shape[2]):
             curve_buf[damage_bin_i] = 0.
         add_member_cdfs(curve_buf, 1., table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
-                        block, condition_ids[condition_i] - 1, table.shape[2])
+                        block, condition_ids[condition_i], table.shape[2])
         accumulate_hermite_coeffs_into(scaling_factor, curve_buf, damage_bins_interpolation, cdf_length(curve_buf, table.shape[2]),
                                        weight * probability, norm_inv_parameters['x_min'], norm_inv_parameters['inv_factor'],
                                        norm_inv_cdf, hermite_part, hermite_he_lo, hermite_he_hi)
@@ -1508,8 +1508,9 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
             if is_dependent:
                 # the dependent's condition is the source's sampled damage bin, read straight from
                 # the stack -- no ratio round-trip, so a source of any damage type works. Its cdf is
-                # the same on every areaperil, so it is looked up by the bin.
-                condition = parent_bins[sample_idx]
+                # the same on every areaperil, so it is looked up by the bin. The sampled bin is an
+                # index, from 0; the conditional table's conditions are source damage bin ids.
+                condition = parent_bins[sample_idx] + 1
                 lookup = condition
             else:
                 haz_start = areaperil_j_to_haz_start[areaperil_j]
@@ -1520,7 +1521,7 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                     # value is not searched: a value above it for rounding reasons must still give the
                     # last bin, Nhaz_bins - 1, not one past it.
                     haz_row += binary_search(haz_z_unif[sample_idx], haz_cdf_buf[haz_start:haz_start + Nhaz_bins], Nhaz_bins - 1)
-                condition = haz_bin_id_buf[haz_row] - 1
+                condition = haz_bin_id_buf[haz_row]
                 lookup = haz_row
             if damage_row_of[lookup, 0] != item_stamp:
                 # its damage cdf, built only if no other lookup of the item has the same (block, condition)
@@ -1658,7 +1659,7 @@ def _compute_event_losses_core(compute_info,
     damage_bins_interpolation = damage_bins['interpolation']  # one field view per call, not per item
     # continues from the previous call: the per-areaperil scratch persists across calls (see run)
     item_stamp = compute_info['item_stamp']
-    n_source_bins = cond_cdf.shape[1]
+    n_source_bins = source_bin_ids.shape[0]
     # the kept samples' two fields, the writer's codes and a source's bins
     kept_codes = kept_samples['code']
     kept_bins = kept_samples['bin']
@@ -2331,7 +2332,8 @@ def compute_event_losses(compute_info,
     haz_bin_id_buf = np.empty(haz_rows, dtype=np.int32)
     haz_cdf_buf = np.empty(haz_rows, dtype=oasis_float)
     # the item's damage cdfs, one row per (member block, condition) its samples reach, written when a
-    # sample first needs it: no more rows than its hazard rows, or a dependent's source damage bins
+    # sample first needs it: no more rows than its hazard rows, or a dependent's conditions, which
+    # it looks up by their id
     n_rows = max(haz_rows, cond_cdf.shape[1])
     row_cdf_buf = np.empty((n_rows, vuln_cdf.shape[2]), dtype=oasis_float)
     row_lengths = np.zeros(n_rows, dtype=np.int64)
@@ -2355,9 +2357,9 @@ def compute_event_losses(compute_info,
     # maps its location's placements to its own areaperil_j here
     areaperil_j_single = np.zeros(max(sample_size, 1), dtype=np.int32)
     areaperil_j_of_building = np.zeros(max(sample_size, 1), dtype=np.int32)
-    # a dependent's conditions are its source's damage bins, 1-based like intensity bin ids, and
-    # their distribution the source's damage pmf
-    n_source_bins = cond_cdf.shape[1]
+    # a dependent's conditions are its source's damage bin ids, from 1 (the table's condition 0 is
+    # no damage), and their distribution the source's damage pmf
+    n_source_bins = cond_cdf.shape[1] - 1
     source_bin_ids = np.arange(1, n_source_bins + 1).astype(np.int32)
     source_damage_pmf = np.empty(max(n_source_bins, 1), dtype=oasis_float)
 

@@ -788,6 +788,13 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     else:
         intensity_bin_peril_ids = np.empty(0, dtype=np.int32)
         intensity_bins = np.empty((0, 0), dtype=np.int32)
+    # no damage is a point mass on damage bin 1: an intensity the intensity_bin_dict leaves without a
+    # bin (intensity bin 0) has it, and so has a blended areaperil's share the event does not reach
+    if ((intensity_bins == 0).any() or (blend is not None and blend.table.shape[0] > 0)) and not (
+            damage_bins[0]['bin_from'] == 0. and damage_bins[0]['bin_to'] == 0.):
+        raise OasisException(
+            "this model can give no damage, which must then be damage bin 1 of the damage_bin_dict, a zero-damage "
+            f"bin [0, 0], but it is [{damage_bins[0]['bin_from']}, {damage_bins[0]['bin_to']}].")
 
     # --- pack everything into a dict -------------------------------------------
     # Only include arrays used at runtime (event loop). Build-time intermediaries

@@ -999,7 +999,7 @@ def doCdf(event_id, footprint,
     if n_records == 0:
         return
     num_damage_bins = vuln_cdf.shape[2]
-    num_intensity_bins = vuln_cdf.shape[1]
+    num_intensity_bins = vuln_cdf.shape[1] - 1  # the table's condition 0 is no damage
     haz_bin_ids = np.empty(num_intensity_bins, dtype=np.int32)
     haz_probs = np.empty(num_intensity_bins, dtype=oasis_float)
     haz_cdf = np.empty(num_intensity_bins, dtype=oasis_float)

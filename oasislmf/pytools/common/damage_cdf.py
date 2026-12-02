@@ -62,39 +62,39 @@ def build_cdf_table(pdf):
     """Turn damage pdfs into damage cdfs, one row per condition.
 
     ``pdf[v, d, c]`` is the probability of damage bin ``d`` for vulnerability ``v`` under condition
-    ``c``: an intensity bin for a vulnerability, a source damage bin for a conditional one. The table
-    is ``cdf[v, c, d]``, the damage axis last so a row is contiguous. A row is the running sum over
-    the whole damage axis, so it can be read at any bin; a condition with no probability at all is
-    no damage, a point mass on damage bin 0.
+    ``c + 1``: intensity bin id ``c + 1`` for a vulnerability, source damage bin id ``c + 1`` for a
+    conditional one. The table is ``cdf[v, c, d]``, the damage axis last so a row is contiguous, and
+    is indexed by the condition id itself: its condition 0 is no damage, which a dynamic footprint
+    gives an intensity its intensity_bin_dict leaves without a bin. A row is the running sum over
+    the whole damage axis, so it can be read at any bin; no damage, and a condition with no
+    probability at all, is a point mass on damage bin 0, which must be the zero-damage bin.
 
     The second array is each row's length as a cdf: up to the first bin that reaches 1 to float
     precision, less the bins it ends flat on. Sampling searches no further.
     """
     n_rows, n_damage_bins, n_conditions = pdf.shape
-    cdf = np.empty((n_rows, n_conditions, max(n_damage_bins, 1)), dtype=oasis_float)
-    lengths = np.ones((n_rows, n_conditions), dtype=np.int32)
+    cdf = np.ones((n_rows, n_conditions + 1, max(n_damage_bins, 1)), dtype=oasis_float)
+    lengths = np.ones((n_rows, n_conditions + 1), dtype=np.int32)
     for v in range(n_rows):
         for c in range(n_conditions):
             total = 0.
             for d in range(n_damage_bins):
                 total += pdf[v, d, c]
             if total <= 0.:
-                for d in range(n_damage_bins):
-                    cdf[v, c, d] = 1.
                 continue
             cumsum = 0.
             length = -1
             for d in range(n_damage_bins):
                 cumsum += pdf[v, d, c]
-                cdf[v, c, d] = cumsum
+                cdf[v, c + 1, d] = cumsum
                 if length < 0 and cumsum >= 0.999999940:
                     length = d
             if length < 0:
                 length = n_damage_bins - 1
-            last_prob = cdf[v, c, length]
-            while length > 0 and cdf[v, c, length - 1] == last_prob:
+            last_prob = cdf[v, c + 1, length]
+            while length > 0 and cdf[v, c + 1, length - 1] == last_prob:
                 length -= 1
-            lengths[v, c] = length + 1
+            lengths[v, c + 1] = length + 1
     return cdf, lengths
 
 
@@ -129,14 +129,14 @@ def convolve_damage_cdf(acc, table, table_lengths, vuln_member_ja_offsets, vuln_
 
     A condition is an intensity bin for a vulnerability (the distribution is the areaperil's hazard)
     or a source damage bin for a conditional one (the source's damage pmf). ``condition_ids`` are
-    1-based, as intensity bin ids are. The sum runs only as far as the longest cdf in it: past its
-    length every row has reached 1, so the result can end no later. Only that many entries of
-    ``acc`` are written.
+    the ids, intensity bin or source damage bin, which index ``table`` as they are (see
+    ``build_cdf_table``). The sum runs only as far as the longest cdf in it: past its length every
+    row has reached 1, so the result can end no later. Only that many entries of ``acc`` are written.
     """
     n_bins = 1
     for condition_i in range(n_conditions):
         if condition_probs[condition_i] > 0.:
-            condition = condition_ids[condition_i] - 1
+            condition = condition_ids[condition_i]
             for member in range(vuln_member_ja_offsets[block], vuln_member_ja_offsets[block + 1]):
                 n_bins = max(n_bins, table_lengths[vuln_member_ja_rows[member], condition])
     for damage_bin_i in range(n_bins):
@@ -145,7 +145,7 @@ def convolve_damage_cdf(acc, table, table_lengths, vuln_member_ja_offsets, vuln_
         probability = condition_probs[condition_i]
         if probability > 0.:
             add_member_cdfs(acc, probability, table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
-                            block, condition_ids[condition_i] - 1, n_bins)
+                            block, condition_ids[condition_i], n_bins)
     return cdf_length(acc, n_bins)
 
 

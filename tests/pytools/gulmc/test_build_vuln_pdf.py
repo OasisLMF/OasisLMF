@@ -22,7 +22,7 @@ def _make_vuln_array(*rows):
     return vuln_array
 
 
-def _aggregate_cdf(vuln_array, weights, intensity_bin=0):
+def _aggregate_cdf(vuln_array, weights, intensity_bin=1):
     """The damage cdf of one aggregate vulnerability whose members are every row of vuln_array."""
     n_vulns = vuln_array.shape[0]
     agg_data = np.zeros(len(weights), dtype=agg_vuln_idx_weight_dtype)
@@ -62,7 +62,7 @@ def test_weights_are_normalised_and_zero_weights_left_out():
     np.testing.assert_allclose(cdf, np.cumsum([0.75, 0.25, 0, 0]))
 
 
-@pytest.mark.parametrize("intensity_bin, expected_pdf", [(0, [0.75, 0.25, 0, 0]), (1, [0.6, 0.4, 0, 0])])
+@pytest.mark.parametrize("intensity_bin, expected_pdf", [(1, [0.75, 0.25, 0, 0]), (2, [0.6, 0.4, 0, 0])])
 def test_unweighted_fallback_handles_undefined_hazard_bins_independently(intensity_bin, expected_pdf):
     """Each hazard bin treats an all-zero vulnerability row as no loss."""
     vuln_array = np.array([
@@ -80,7 +80,7 @@ def test_an_intensity_bin_with_no_probability_is_no_damage():
     effective damageability would sample as the top damage bin.
     """
     cdf, lengths = build_cdf_table(_make_vuln_array([0.5, 0.5, 0, 0], [0, 0, 0, 0]))
-    np.testing.assert_allclose(cdf[1, 0], [1, 1, 1, 1])
-    assert lengths[1, 0] == 1
-    np.testing.assert_allclose(cdf[0, 0], [0.5, 1, 1, 1])
-    assert lengths[0, 0] == 2
+    np.testing.assert_allclose(cdf[1, 1], [1, 1, 1, 1])
+    assert lengths[1, 1] == 1
+    np.testing.assert_allclose(cdf[0, 1], [0.5, 1, 1, 1])
+    assert lengths[0, 1] == 2
