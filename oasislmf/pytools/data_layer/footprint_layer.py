@@ -25,9 +25,12 @@ PROCESSES_SUPPORTED = 100
 
 MODEL_LOG_PATH = str(os.getcwd()) + f"/{randint(1, 900)}_model_log.txt"
 
-# how long a client keeps trying to reach a server that is not (or no longer) listening
-REGISTER_TIMEOUT_SECONDS = 300
+# how long a client keeps trying to reach a server that is not (or not yet, or no longer) listening.
+# The server only listens once its footprint is loaded, so this also bounds how long the load can take.
+REGISTER_TIMEOUT_SECONDS = float(os.environ.get("OASIS_SERVEDATA_REGISTER_TIMEOUT", 300))
 REGISTER_RETRY_SECONDS = 0.1
+# how long a client waits for the server's reply to a request
+CLIENT_TIMEOUT_SECONDS = 10
 
 
 class FootprintServerError(Exception):
@@ -97,6 +100,11 @@ class FootprintLayer:
     def _define_socket(self) -> None:
         """Defines the self.socket attribute to the port and localhost.
 
+        The socket is bound here, so a port in use fails at once, but only listens once the footprint
+        is loaded (see listen). Until then a client's connect is refused and it keeps retrying (see
+        FootprintLayerClient.register), rather than being accepted into the backlog of a server that
+        cannot answer yet and timing out while it waits for a reply.
+
         Returns: None
         """
         logging.info(f"defining socket for TCP server: {datetime.datetime.now()}")
@@ -104,7 +112,6 @@ class FootprintLayer:
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_address = (TCP_IP, TCP_PORT)
         self.socket.bind(server_address)
-        self.socket.listen(PROCESSES_SUPPORTED)
 
     def _establish_shutdown_procedure(self) -> None:
         """Establishes the steps for shutdown, writing the pointer, and making sure that the pointer will be deleted
@@ -189,6 +196,8 @@ class FootprintLayer:
                                                                areaperil_ids=self._portfolio_areaperil_ids(),
                                                                section_merge=self.section_merge))
             self.file_data = footprint_obj
+            # only now can requests be answered, so only now accept connections (see _define_socket)
+            self.socket.listen(PROCESSES_SUPPORTED)
             logging.info(f"serving {type(footprint_obj).__name__} footprint: {datetime.datetime.now()}")
             while True:
                 connection, client_address = self.socket.accept()
@@ -265,7 +274,7 @@ class FootprintLayerClient:
         """
         current_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         current_socket.connect((TCP_IP, TCP_PORT))
-        current_socket.settimeout(10)
+        current_socket.settimeout(CLIENT_TIMEOUT_SECONDS)
         return current_socket
 
     @classmethod
@@ -279,7 +288,8 @@ class FootprintLayerClient:
             if time.monotonic() > deadline:
                 raise FootprintServerError(
                     f"no footprint server (servedata) listening on {TCP_IP}:{TCP_PORT} after {REGISTER_TIMEOUT_SECONDS}s; "
-                    f"if it was started, it has stopped: see its log, footprint_tcp_server.log")
+                    f"if it was started, it has stopped or is still loading the footprint: see its log, "
+                    f"footprint_tcp_server.log (set OASIS_SERVEDATA_REGISTER_TIMEOUT to wait longer)")
             time.sleep(REGISTER_RETRY_SECONDS)
 
         current_socket = cls._get_socket()

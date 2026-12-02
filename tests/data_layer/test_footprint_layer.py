@@ -1,5 +1,8 @@
 import pickle
 import socket
+import threading
+import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -117,14 +120,15 @@ def test_footprint_layer_init_sets_attributes(mock_socket_cls):
 
 
 @patch('oasislmf.pytools.data_layer.footprint_layer.socket.socket')
-def test_footprint_layer_init_binds_and_listens(mock_socket_cls):
+def test_footprint_layer_init_binds_but_does_not_listen_yet(mock_socket_cls):
+    """The server listens only once its footprint is loaded (see test_client_waits_for_a_slow_footprint_load)."""
     mock_sock = MagicMock()
     mock_socket_cls.return_value = mock_sock
 
     FootprintLayer(storage=MagicMock(), total_expected=1)
 
     mock_sock.bind.assert_called_once_with(('127.0.0.1', 8080))
-    mock_sock.listen.assert_called_once_with(100)
+    mock_sock.listen.assert_not_called()
 
 
 @patch('oasislmf.pytools.data_layer.footprint_layer.socket.socket')
@@ -266,3 +270,48 @@ def test_server_serves_the_areaperils_of_the_items(mock_socket_cls, tmp_path):
                           input_path=str(tmp_path / 'missing'))._portfolio_areaperil_ids() is None
     (tmp_path / 'items.csv').unlink()
     assert layer._portfolio_areaperil_ids() is None
+
+
+def test_client_waits_for_a_slow_footprint_load(monkeypatch):
+    """A client that registers while the server is still loading its footprint waits for the load,
+    rather than being accepted into the backlog and timing out on its first request (#2346 review).
+
+    The load takes several times the client's timeout for a reply.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((footprint_layer.TCP_IP, 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(footprint_layer, 'TCP_PORT', port)
+    monkeypatch.setattr(footprint_layer, 'CLIENT_TIMEOUT_SECONDS', 0.2)
+    monkeypatch.setattr(footprint_layer, 'REGISTER_RETRY_SECONDS', 0.01)
+
+    loading = threading.Event()
+
+    @contextmanager
+    def slow_load(*args, **kwargs):
+        loading.set()
+        time.sleep(1.0)
+        yield MagicMock(num_intensity_bins=7)
+
+    monkeypatch.setattr(footprint_layer.Footprint, 'load', slow_load)
+    server = FootprintLayer(storage=MagicMock(), total_expected=1, input_path=None)
+    errors = []
+
+    def listen():
+        try:
+            server.listen()
+        except Exception as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=listen, daemon=True)
+    thread.start()
+    try:
+        assert loading.wait(5)
+        FootprintLayerClient.register()
+        assert FootprintLayerClient.get_number_of_intensity_bins() == 7
+        FootprintLayerClient.unregister()
+        thread.join(timeout=10)
+    finally:
+        server.socket.close()
+    assert not errors, errors
+    assert not thread.is_alive(), "the server did not stop once its client unregistered"
