@@ -14,6 +14,7 @@ from oasislmf.utils.exceptions import OasisException, OasisExceptionNoKeys
 from oasislmf.utils.defaults import DAMAGE_GROUP_ID_COLS, HAZARD_GROUP_ID_COLS
 from oasislmf.utils.path import setcwd
 from oasislmf.manager import OasisManager
+from oasislmf.computation.generate.files import no_keys_error_message
 from .data.common import (
     MIN_MODEL_SETTINGS, MIN_RUN_SETTINGS, MIN_LOC, N2_LOC, MIN_ACC, MIN_INF, MIN_SCP, MIN_KEYS, MIN_KEYS_ERR,
     FAKE_IL_ITEMS_RETURN, GROUP_FIELDS_MODEL_SETTINGS, OLD_GROUP_FIELDS_MODEL_SETTINGS, CORRELATIONS_MODEL_SETTINGS,
@@ -877,3 +878,26 @@ class TestGenDummyOasisFiles(ComputationChecker):
                 self.manager.generate_dummy_oasis_files(**call_args)
         expected_err_msg = 'Number of supported coverage types is 1 to 4'
         self.assertIn(expected_err_msg, str(context.exception))
+
+
+def test_names_the_keys_errors_file_that_was_written():
+    msg = no_keys_error_message('/run/input/keys.parquet', '/run/input/keys-errors.parquet')
+    assert 'Check the `keys-errors.parquet` file' in msg
+    assert msg.endswith('File path: /run/input/keys-errors.parquet')
+
+
+def test_keys_errors_file_follows_keys_file_format_when_not_given():
+    """The errors file is written in the same format as the keys file (#2227)."""
+    msg = no_keys_error_message('/run/input/keys.parquet')
+    assert 'Check the `keys-errors.parquet` file' in msg
+    assert msg.endswith('Expected at: /run/input/keys-errors.parquet')
+
+    msg = no_keys_error_message('/run/input/keys.csv')
+    assert 'Check the `keys-errors.csv` file' in msg
+    assert msg.endswith('Expected at: /run/input/keys-errors.csv')
+
+
+def test_no_keys_file():
+    msg = no_keys_error_message(None)
+    assert msg.startswith('No successful lookup results found in the keys file')
+    assert msg.endswith('File path: Missing')
