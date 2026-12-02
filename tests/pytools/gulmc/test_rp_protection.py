@@ -193,6 +193,8 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
     compute_info['cursor'] = 0
     compute_info['coverage_i'] = 0
     compute_info['coverage_n'] = 1
+    # the cdf cache's counter starts past its one slot, so the groups' tags, all 0, read as expired (see run)
+    compute_info['mixed_cdf_cache_ctr'] = 2
 
     # --- coverages ---
     coverages = np.zeros(2, dtype=coverage_type)  # index 0 unused; 1 is our coverage
@@ -220,7 +222,7 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
     item_areaperil_ja_offsets = np.array([0, 1], dtype=oasis_int)
     item_areaperil_ja_cell_groups = np.zeros(1, dtype=np.int32)                  # its own areaperil's group
     item_areaperil_ja_member_blocks = np.zeros(1, dtype=np.int32)                # vulnerability 0, single
-    item_areaperil_haz_arr_i = np.zeros(1, dtype=oasis_int)                       # index into haz_arr_ptr
+    item_areaperil_haz_arr_i = np.ones(1, dtype=oasis_int)                        # areaperil 1 of haz_arr_ptr
     item_areaperil_event_rp = np.array([event_rp], dtype=np.int32)
     # a base areaperil: one placement, read by every sample
     blended_areaperil_ja_offsets = np.array([0, 1], dtype=oasis_int)
@@ -235,7 +237,7 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
     haz_pdf['intensity_bin_id'] = HAZ_BIN_ID
     haz_pdf['intensity'] = HAZ_INTENSITY
 
-    haz_arr_ptr = np.array([0, n_haz_records], dtype=np.int64)
+    haz_arr_ptr = np.array([0, 0, n_haz_records], dtype=np.int64)  # the event's areaperils numbered from 1
 
     # --- vulnerability array: shape (1, Ndamage_bins, Nintensity_bins) ---
     # All probability in damage bin 1 (index 1) → always max damage
@@ -333,7 +335,7 @@ def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment
         item_areaperil_ja_offsets, item_areaperil_ja_cell_groups, item_areaperil_ja_member_blocks,
         item_areaperil_haz_arr_i, item_areaperil_event_rp, *_haz_group_areaperils(item_areaperil_ja_offsets),
         blended_areaperil_ja_offsets, blended_areaperil_ja_probabilities,
-        np.full(item_mixed_cdf_groups.shape[0], -1, dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
+        np.zeros(item_mixed_cdf_groups.shape[0], dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
         np.zeros((0, 2, HERMITE_TERMS)), 1,
         sample_size, haz_pdf, haz_arr_ptr, *table_args, damage_bins,
         losses, vuln_adj,
@@ -539,6 +541,8 @@ def test_rp_protection_only_affects_protected_items():
     compute_info['cursor'] = 0
     compute_info['coverage_i'] = 0
     compute_info['coverage_n'] = 1
+    # the cdf cache's counter starts past its one slot, so the groups' tags, all 0, read as expired (see run)
+    compute_info['mixed_cdf_cache_ctr'] = 2
 
     coverages = np.zeros(2, dtype=coverage_type)
     coverages[COVERAGE_ID]['tiv'] = TIV
@@ -590,7 +594,7 @@ def test_rp_protection_only_affects_protected_items():
     item_areaperil_ja_offsets = np.array([0, 1, 2], dtype=oasis_int)
     item_areaperil_ja_cell_groups = np.arange(2, dtype=np.int32)
     item_areaperil_ja_member_blocks = np.zeros(2, dtype=np.int32)
-    item_areaperil_haz_arr_i = np.zeros(2, dtype=oasis_int)
+    item_areaperil_haz_arr_i = np.ones(2, dtype=oasis_int)  # both read areaperil 1
     # 12 < 25, so item 0 is protected; irrelevant for item 1, whose item_rp is 0
     item_areaperil_event_rp = np.full(2, EVENT_RP_BELOW, dtype=np.int32)
     blended_areaperil_ja_offsets = np.array([0, 1], dtype=oasis_int)
@@ -600,7 +604,7 @@ def test_rp_protection_only_affects_protected_items():
     haz_pdf[0]['probability'] = 1.0
     haz_pdf[0]['intensity_bin_id'] = HAZ_BIN_ID
     haz_pdf[0]['intensity'] = HAZ_INTENSITY
-    haz_arr_ptr = np.array([0, 1], dtype=np.int64)
+    haz_arr_ptr = np.array([0, 0, 1], dtype=np.int64)  # the event's areaperils numbered from 1
 
     vuln_array = np.zeros((1, Ndamage_bins, Nintensity_bins), dtype=oasis_float)
     vuln_array[0, 1, 0] = 1.0
@@ -659,7 +663,7 @@ def test_rp_protection_only_affects_protected_items():
         item_areaperil_ja_offsets, item_areaperil_ja_cell_groups, item_areaperil_ja_member_blocks,
         item_areaperil_haz_arr_i, item_areaperil_event_rp, *_haz_group_areaperils(item_areaperil_ja_offsets),
         blended_areaperil_ja_offsets, blended_areaperil_ja_probabilities,
-        np.full(item_mixed_cdf_groups.shape[0], -1, dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
+        np.zeros(item_mixed_cdf_groups.shape[0], dtype=np.int64), np.empty((1, Ndamage_bins), dtype=oasis_float), np.zeros(1, dtype=np.int32),
         np.zeros((0, 2, HERMITE_TERMS)), 1,
         sample_size, haz_pdf, haz_arr_ptr, *table_args, damage_bins,
         losses, vuln_adj,
