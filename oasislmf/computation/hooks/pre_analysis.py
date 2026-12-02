@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 def mixed_object_columns_as_text(df):
-    """Return df with object columns that mix text and other values (e.g. 1 and '12') cast to text.
+    """Return df with object or category columns that mix text and other values (e.g. 1 and '12')
+    cast to text.
 
     A pre-analysis hook can leave such columns behind, for example by renumbering some
     locations with ints while passing others through with their OED string values. CSV
@@ -40,7 +41,9 @@ def mixed_object_columns_as_text(df):
     mixed = []
     for column in df.columns:
         values = df[column]
-        if values.dtype != object:
+        if isinstance(values.dtype, pd.CategoricalDtype):
+            values = pd.Series(values.cat.categories, dtype=object)  # the categories are what parquet converts
+        elif values.dtype != object:
             continue
         is_text = values.dropna().map(lambda value: isinstance(value, str))
         if is_text.any() and not is_text.all():
@@ -49,7 +52,8 @@ def mixed_object_columns_as_text(df):
         return df, mixed
     df = df.copy(deep=False)
     for column in mixed:
-        df[column] = df[column].where(df[column].isna(), df[column].astype(str))
+        values = df[column].astype(object)  # a category column is saved as plain text, like a csv save
+        df[column] = values.where(values.isna(), values.astype(str))
     return df, mixed
 
 
