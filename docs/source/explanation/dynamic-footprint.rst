@@ -87,9 +87,10 @@ damage, rather than a bin of the vulnerability file.
 
 The table is checked when the model is loaded. One intensity of a peril listed twice with
 different bins is refused, as is an item whose peril the table does not list. gulmc holds the
-table as one entry per integer intensity from the lowest listed to the largest, so the file may
-span at most 100 000 intensities; a larger span is refused as most likely a stray row. A model that
-needs more sets the ``OASIS_MAX_INTENSITY_SPAN`` environment variable to a larger limit.
+table as one entry per integer intensity from the lowest listed to the largest, so a stray row far
+from the others makes it large. To catch that, set the ``OASIS_MAX_INTENSITY_SPAN`` environment
+variable to the most intensities the table may span; a larger span is then refused. It is unset
+(no limit) by default.
 
 Interpolating between return periods
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

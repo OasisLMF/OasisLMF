@@ -53,11 +53,12 @@ from ..common.data import null_index
 
 logger = logging.getLogger(__name__)
 
-# The most integer intensities, lowest to largest, an intensity_bin_dict.csv may span: the lookup
-# table has one column per intensity, so a larger span is most likely a stray row. A model that
-# needs more sets the OASIS_MAX_INTENSITY_SPAN environment variable.
+# Optional limit on how many integer intensities, lowest to largest, an intensity_bin_dict.csv may
+# span: the lookup table has one column per intensity, so a huge span is most likely a stray row.
+# Off by default (-1), so tables that loaded before still load; set the OASIS_MAX_INTENSITY_SPAN
+# environment variable to a positive integer to turn it on.
 MAX_INTENSITY_SPAN_ENV = 'OASIS_MAX_INTENSITY_SPAN'
-DEFAULT_MAX_INTENSITY_SPAN = 100_000
+DEFAULT_MAX_INTENSITY_SPAN = -1
 
 buff_size = PIPE_CAPACITY
 
@@ -224,8 +225,9 @@ def get_intensity_bin_dict(input_path):
     every integer intensity from 0 to its largest gives the same bins as when only those were
     supported (see #2165, #2239). Bin 0 means no damage (see gulmc's build_vuln_pdf).
 
-    The span, from the lowest intensity to the largest, is limited to ``OASIS_MAX_INTENSITY_SPAN``
-    intensities (100 000 by default).
+    If the environment variable ``OASIS_MAX_INTENSITY_SPAN`` is a positive integer, the span, from
+    the lowest intensity to the largest, is limited to that many intensities. It is unset (no
+    limit) by default; -1 or 0 also mean no limit.
 
     Args:
         input_path (str): the path pointing to the file
@@ -233,8 +235,8 @@ def get_intensity_bin_dict(input_path):
     Raises:
         FileNotFoundError: if there is no intensity_bin_dict.csv in ``input_path``.
         ValueError: if the file lists one intensity of a peril twice with different bins, if it
-            spans more intensities than ``OASIS_MAX_INTENSITY_SPAN``, or if that variable is not a
-            positive integer.
+            spans more intensities than a set ``OASIS_MAX_INTENSITY_SPAN``, or if that variable is not
+            an integer.
 
     Returns:
         Tuple[np.array[int32], np.array[int32, 2d], int]: intensity_bin_peril_ids, a 1-d array of
@@ -263,11 +265,9 @@ def get_intensity_bin_dict(input_path):
     try:
         max_span = int(max_span)
     except ValueError:
-        max_span = 0
-    if max_span <= 0:
-        raise ValueError(f"the environment variable {MAX_INTENSITY_SPAN_ENV} must be a positive integer, "
-                         f"not {os.environ[MAX_INTENSITY_SPAN_ENV]!r}")
-    if n_intensities > max_span:
+        raise ValueError(f"the environment variable {MAX_INTENSITY_SPAN_ENV} must be an integer (a positive limit, "
+                         f"or -1 for none), not {max_span!r}") from None
+    if 0 < max_span < n_intensities:
         raise ValueError(
             f"{os.path.join(input_path, 'intensity_bin_dict.csv')} spans intensities {intensity_min} to "
             f"{int(data[:, 1].max())}, {n_intensities} values, more than the {max_span} allowed: check for a "

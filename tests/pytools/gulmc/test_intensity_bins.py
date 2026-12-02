@@ -131,20 +131,31 @@ def test_a_table_need_not_start_at_0(tmp_path):
     assert bins_of(table, 'OSF', [-3, 0, 4, 5, 7, 10, 12]) == [1, 1, 1, 1, 1, 2, 2]
 
 
-def test_a_table_spanning_too_many_intensities_is_refused(tmp_path, monkeypatch):
-    """A stray row far from the others would make the table huge: refused, naming the variable that raises the limit."""
-    rows = [('OSF', 0, 1), ('OSF', 100_000, 2)]  # 100 001 intensities, one past the default limit
-    monkeypatch.delenv('OASIS_MAX_INTENSITY_SPAN', raising=False)
-    with pytest.raises(ValueError, match='OASIS_MAX_INTENSITY_SPAN'):
-        write_intensity_bin_dict(tmp_path, rows)
-    monkeypatch.setenv('OASIS_MAX_INTENSITY_SPAN', '100001')
+@pytest.mark.parametrize('value', [None, '-1', '0'])
+def test_a_wide_table_loads_when_no_span_limit_is_set(tmp_path, monkeypatch, value):
+    """No limit by default (or -1 / 0): a table that loaded before this check still loads."""
+    if value is None:
+        monkeypatch.delenv('OASIS_MAX_INTENSITY_SPAN', raising=False)
+    else:
+        monkeypatch.setenv('OASIS_MAX_INTENSITY_SPAN', value)
+    rows = [('OSF', 0, 1), ('OSF', 100_000, 2)]
     assert bins_of(write_intensity_bin_dict(tmp_path, rows), 'OSF', [99_999, 100_000]) == [1, 2]
 
 
-@pytest.mark.parametrize('value', ['1e6', '0', '-5'])
-def test_a_span_limit_that_is_not_a_positive_integer_is_refused(tmp_path, monkeypatch, value):
+def test_a_table_spanning_more_than_a_set_limit_is_refused(tmp_path, monkeypatch):
+    """With a limit set, a stray row far from the others is refused, naming the variable."""
+    rows = [('OSF', 0, 1), ('OSF', 100, 2)]  # 101 intensities
+    monkeypatch.setenv('OASIS_MAX_INTENSITY_SPAN', '100')
+    with pytest.raises(ValueError, match='OASIS_MAX_INTENSITY_SPAN'):
+        write_intensity_bin_dict(tmp_path, rows)
+    monkeypatch.setenv('OASIS_MAX_INTENSITY_SPAN', '101')
+    assert bins_of(write_intensity_bin_dict(tmp_path, rows), 'OSF', [99, 100]) == [1, 2]
+
+
+@pytest.mark.parametrize('value', ['1e6', 'abc', ''])
+def test_a_span_limit_that_is_not_an_integer_is_refused(tmp_path, monkeypatch, value):
     monkeypatch.setenv('OASIS_MAX_INTENSITY_SPAN', value)
-    with pytest.raises(ValueError, match='OASIS_MAX_INTENSITY_SPAN must be a positive integer'):
+    with pytest.raises(ValueError, match='OASIS_MAX_INTENSITY_SPAN must be an integer'):
         write_intensity_bin_dict(tmp_path, [('OSF', 0, 1)])
 
 
