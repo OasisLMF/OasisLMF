@@ -13,8 +13,11 @@ from oasislmf.pytools.common.input_files import read_event_rates
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 import oasislmf.pytools.elt.manager as elt_manager
 from oasislmf.pytools.elt.manager import main
+from oasislmf.pytools.elt import cli
+from oasislmf.pytools.plt.manager import main as plt_main
 from oasislmf.pytools.common.data import (oasis_int, oasis_float, quantile_interval_dtype)
 from oasislmf.utils.exceptions import OasisStreamException
+from tests.pytools.pltpy.test_pltpy import _make_occ_csr
 
 TESTS_ASSETS_DIR = Path(__file__).parent.parent.parent.joinpath("assets").joinpath("test_eltpy")
 
@@ -519,7 +522,6 @@ def test_melt_exclude_zero_loss_does_not_change_selt_or_qelt():
     (["--melt_exclude_zero_loss"], True),
 ])
 def test_cli_melt_exclude_zero_loss_flag(monkeypatch, argv, expected):
-    from oasislmf.pytools.elt import cli
     monkeypatch.setattr(sys, "argv", ["eltpy", "-m", "melt.csv"] + argv)
     with patch.object(cli.manager, "main") as mock_main:
         cli.main()
@@ -529,8 +531,6 @@ def test_cli_melt_exclude_zero_loss_flag(monkeypatch, argv, expected):
 def test_melt_exclude_zero_loss_keeps_same_rows_as_mplt():
     """With the option on, MELT has a row for exactly the (event, summary, sample type)
     combinations that pltpy writes to MPLT for the same stream, with the same losses."""
-    from oasislmf.pytools.plt.manager import main as plt_main
-    from tests.pytools.pltpy.test_pltpy import _make_occ_csr
 
     summaries = _ZERO_LOSS_SUMMARIES + [(3, 106, 1000.0, [(MEAN_IDX, 0.0), (1, -3.0), (2, 3.0)])]
     event_ids = sorted({s[0] for s in summaries})
