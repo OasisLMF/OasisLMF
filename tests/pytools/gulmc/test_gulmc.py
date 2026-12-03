@@ -2,6 +2,7 @@
 This file tests gulmc functionality
 """
 import filecmp
+import json
 import os
 import shutil
 from pathlib import Path
@@ -637,13 +638,36 @@ def test_dynamic_footprint_incomplete_save_is_not_used(tmp_path, monkeypatch):
     storage = get_storage_from_config_path(str(run_dir / 'model_storage.json'), str(run_dir / 'static'))
 
     with Footprint.load(storage, shared_dir=shared_dir) as footprint:
-        assert isinstance(footprint.shared_hazard['intensity'], np.memmap)
+        assert isinstance(footprint.hazard['intensity'], np.memmap)
         shared_event = footprint.get_event(1)
 
     (Path(shared_dir) / SHARED_MANIFEST).unlink()
     with Footprint.load(storage, shared_dir=shared_dir) as footprint:
         np.testing.assert_array_equal(footprint.get_event(1), shared_event)
-        assert footprint.shared_hazard is None and footprint.df_hazard_case is not None
+        assert not isinstance(footprint.hazard['intensity'], np.memmap) and footprint.df_hazard_case is not None
+
+
+def test_dynamic_footprint_saved_in_another_layout_is_not_used(tmp_path, monkeypatch):
+    """A save in an earlier layout, as a run directory built by an older version holds, is read from the model data.
+
+    Its files would be read with the wrong row order and index otherwise, giving wrong hazard rather than an error.
+    """
+    run_dir = tmp_path / 'run'
+    make_dynamic_test_model(run_dir, confluences=True, partitioned=True)
+    monkeypatch.chdir(run_dir)
+    create_gulmc_structure(str(run_dir), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+    shared_dir = dynamic_footprint_path(str(run_dir))
+    storage = get_storage_from_config_path(str(run_dir / 'model_storage.json'), str(run_dir / 'static'))
+    with Footprint.load(storage, shared_dir=shared_dir) as footprint:
+        shared_event = footprint.get_event(1)
+
+    manifest_path = Path(shared_dir) / SHARED_MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    del manifest['layout']
+    manifest_path.write_text(json.dumps(manifest))
+    with Footprint.load(storage, shared_dir=shared_dir) as footprint:
+        assert not isinstance(footprint.hazard['intensity'], np.memmap)
+        np.testing.assert_array_equal(footprint.get_event(1), shared_event)
 
 
 def test_dynamic_footprint_structures_build_from_a_relative_run_directory(tmp_path, monkeypatch):

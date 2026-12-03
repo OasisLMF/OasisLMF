@@ -218,8 +218,8 @@ def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monk
     """A lazy save reads the hazard case a few sections at a time, never holding it whole.
 
     Read one section at a time here, with an areaperil in sections of different parts, it must still
-    write the same files as the save of a loaded footprint: rows in order, section offsets, and the
-    areaperils lying in several sections.
+    write the same files as the save of a loaded footprint: rows in order, the (section, return period)
+    runs, and the areaperils lying in several sections.
     """
     hazard_case = make_hazard_case([(section, areaperil_id, return_period, intensity)
                                     for section, areaperil_ids in ((1, (100, 500)), (2, (200,)), (3, (300, 500)))
@@ -244,7 +244,10 @@ def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monk
     assert json.loads((tmp_path / 'from_memory' / 'manifest.json').read_text()) == \
         json.loads((tmp_path / 'in_parts' / 'manifest.json').read_text())
     assert np.load(tmp_path / 'in_parts' / 'confluence_areaperils.npy').tolist() == [500]
-    assert np.load(tmp_path / 'in_parts' / 'hazard_case_offsets.npy').tolist() == [0, 4, 6, 10]
+    # by section, then return period: each section's rows at 10, then at 20
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_sections.npy').tolist() == [1, 1, 2, 2, 3, 3]
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_return_periods.npy').tolist() == [10, 20, 10, 20, 10, 20]
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_offsets.npy').tolist() == [0, 2, 4, 5, 6, 8, 10]
 
 
 def test_opening_the_footprint_loads_its_sections(tmp_path, footprint_reads):
