@@ -16,9 +16,12 @@ In-process safety. The tools keep no state between calls in module globals (aalp
 at import, which a fresh interpreter does too), and their Numba kernels are pure functions, compiled once per
 process and cached on disk. What does leak is process-wide state:
 
-* logging: ``redirect_logging`` re-levels every handler of every logger, sets the ``oasislmf`` logger to INFO and
-  calls ``logging.shutdown()``; ``isolated_logging`` puts back the levels, handlers, propagation and
-  ``warnings.showwarning`` it found;
+* logging: a tool's ``main`` runs under ``redirect_logging`` (``pytools.utils.pytool_logging``), which captures
+  warnings, re-levels the handlers of the loggers that exist when it starts, adds its log file to the ``oasislmf``
+  and ``py.warnings`` loggers, and on exit restores the loggers it recorded on entry. Loggers created during the call
+  (by a module the tool imports for the first time) are not among those, nor is anything the tool itself changes;
+  ``isolated_logging`` records the root logger and every logger before the call and puts back their levels,
+  handlers, propagation and ``disabled`` flags, and ``warnings.showwarning``;
 * the working directory: set to the run directory for the call and restored afterwards, also on error.
 """
 import importlib
@@ -174,7 +177,11 @@ def _logging_state():
 
 @contextmanager
 def isolated_logging():
-    """Undo, on exit, whatever a ``redirect_logging``-decorated tool did to the logging configuration of the process."""
+    """Undo, on exit, whatever a ``redirect_logging``-decorated tool did to the logging configuration of the process.
+
+    Covers what ``pytool_logging``'s own restore does not: loggers created during the call, the root logger and
+    ``disabled`` flags; handlers added since entry are removed and closed.
+    """
     state, handler_levels, showwarning = _logging_state()
     try:
         yield
