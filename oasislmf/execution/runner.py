@@ -11,7 +11,7 @@ from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
 from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
-                   create_bash_outputs, genbash, genbash_params, has_platform_progress)
+                   create_bash_outputs, genbash, genbash_params, has_platform_progress, write_bash_script)
 from .orchestrator.kernel import command as orchestrator_command
 from .orchestrator.kernel import run_plan
 from .orchestrator.plan import Unsupported, plan_from_bash_params
@@ -307,7 +307,10 @@ def run(analysis_settings,
         plan = orchestrator_plan(params, filename)
 
     # Calls run_analysis + run_outputs in a single script
-    progress_totals = genbash(number_of_processes, analysis_settings, **genbash_args)
+    if params is None:
+        progress_totals = genbash(number_of_processes, analysis_settings, **genbash_args)
+    else:
+        progress_totals = write_bash_script(params)
     if plan is None and has_platform_progress(kwargs.get('analysis_pk')):
         oasis_ping({'analysis_pk': kwargs['analysis_pk'], **progress_totals})
     monitor = ResourceMonitor(

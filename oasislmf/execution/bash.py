@@ -3460,9 +3460,21 @@ def genbash(*args, **kwargs):
             ``gul_ready`` (from :func:`create_bash_analysis`), and ``outputs_total``, the number of
             output processes that report completion (from :func:`create_bash_outputs`).
     """
-    params = genbash_params(*args, **kwargs)
+    return write_bash_script(genbash_params(*args, **kwargs))
 
-    # remove the file if it already exists
+
+def write_bash_script(params):
+    """Write the script :func:`genbash` writes, from parameters :func:`genbash_params` has already computed.
+
+    For a caller that needs the parameters itself (the orchestrator plans from them), so that they are computed,
+    and their validation warnings logged, once.
+
+    Args:
+        params (dict): the :func:`genbash_params` dict; the script is written at ``params['filename']``.
+
+    Returns:
+        dict: The run's progress totals, as :func:`genbash` returns them.
+    """
     if os.path.exists(params['filename']):
         os.remove(params['filename'])
 

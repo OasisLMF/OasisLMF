@@ -525,23 +525,28 @@ class TestRunWithOrchestrator(TestCase):
         proc = mock.Mock(pid=1, returncode=0)
         proc.communicate.return_value = (b'bash output', None)
         with patch('oasislmf.execution.runner.genbash') as genbash, \
+                patch('oasislmf.execution.runner.write_bash_script') as write_script, \
                 patch('oasislmf.execution.runner.subprocess.Popen', return_value=proc) as popen, \
                 patch('oasislmf.execution.runner.run_plan', return_value='orchestrator output') as run_plan:
             runner.run(dict(settings or GUL_OUTPUT), filename=self.script, **kwargs)
+        self.write_script = write_script
         return genbash, popen, run_plan
 
     def test_option_off_runs_bash(self):
         genbash, popen, run_plan = self._run(number_of_processes=2)
         genbash.assert_called_once()
+        self.write_script.assert_not_called()
         self.assertEqual(['bash', self.script], popen.call_args.args[0])
         run_plan.assert_not_called()
 
     def test_option_on_runs_the_plan_and_still_writes_the_script(self):
         genbash, popen, run_plan = self._run(orchestrator=True, number_of_processes=2)
-        genbash.assert_called_once()
-        self.assertNotIn('orchestrator', genbash.call_args.kwargs)
+        genbash.assert_not_called()
+        self.write_script.assert_called_once()
         popen.assert_not_called()
         plan, params, mode, log_dir, script = run_plan.call_args.args
+        self.assertIs(params, self.write_script.call_args.args[0])
+        self.assertNotIn('orchestrator', params)
         self.assertEqual(('all', 'log', self.script), (mode, log_dir, script))
         self.assertEqual(2, plan.n_chunks)
         self.assertEqual([1, 2], plan.chunk_numbers)
@@ -549,6 +554,15 @@ class TestRunWithOrchestrator(TestCase):
         self.assertEqual(2, params['max_process_id'])
         self.assertIs(self.ResourceMonitor.return_value, run_plan.call_args.kwargs['monitor'])
         self.ensure_pytool_logs_complete.assert_called_once_with(os.path.join(self.tmp_dir.name, 'log'), None, None)
+
+    def test_option_on_logs_the_bash_params_warnings_once(self):
+        settings = {**GUL_OUTPUT, 'ri_inuring_priorities': [5]}
+        with patch.object(bash_module, 'create_bash_analysis', return_value=1), \
+                patch.object(bash_module, 'create_bash_outputs', return_value=1), \
+                patch('oasislmf.execution.runner.run_plan', return_value='orchestrator output'), \
+                self.assertLogs('oasislmf.execution.bash', level='WARNING') as logs:
+            runner.run(settings, filename=self.script, orchestrator=True, number_of_processes=2)
+        self.assertEqual(1, sum('ri_inuring_priorities requested outside' in line for line in logs.output))
 
     def test_unsupported_run_falls_back_to_bash_with_a_warning(self):
         with self.assertLogs('oasislmf.execution.runner', level='WARNING') as logs:
@@ -575,7 +589,7 @@ class TestRunWithOrchestrator(TestCase):
 
     def test_orchestrator_failure_surfaces_as_called_process_error(self):
         error = subprocess.CalledProcessError(1, ['oasislmf.execution.orchestrator.kernel.run_plan', 'all', self.script], output=b'FAILED')
-        with patch('oasislmf.execution.runner.genbash'), \
+        with patch('oasislmf.execution.runner.write_bash_script'), \
                 patch('oasislmf.execution.runner.run_plan', side_effect=error), \
                 self.assertRaises(subprocess.CalledProcessError) as ctx:
             runner.run(dict(GUL_OUTPUT), filename=self.script, orchestrator=True)
