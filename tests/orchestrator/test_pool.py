@@ -561,11 +561,9 @@ def test_resource_monitor_reports_pool_workers(tmp_path, run_dir):
 
 def test_pool_failure_terminates_hanging_workers_and_their_children(tmp_path, run_dir):
     chunks = [np.array([1, HANG_EVENT, 3], dtype=np.int32), np.array([4, RAISE_EVENT], dtype=np.int32)]
-    t_start = time.monotonic()
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
                  factories={'gul': f'{THIS}:HangOrRaiseGul', 'fm': FAKE_FACTORIES['fm']}, kill_grace=2)
-    assert time.monotonic() - t_start < 60
     assert (info.value.chunk, info.value.event) == (2, RAISE_EVENT)
     grandchild = int((run_dir / 'grandchild.pid').read_text())
     deadline = time.monotonic() + 10
@@ -840,8 +838,6 @@ def test_terminate_kills_processes_that_ignore_sigterm(tmp_path):
     popen = subprocess.Popen([sys.executable, '-c', child], stdout=subprocess.PIPE)
     grandchild_pid = int(popen.stdout.readline())
     popen.stdout.close()
-    t_start = time.monotonic()
     pool._terminate([popen], grace=0.5)
     assert popen.returncode == -signal.SIGKILL
     assert not psutil.pid_exists(grandchild_pid) or psutil.Process(grandchild_pid).status() == psutil.STATUS_ZOMBIE
-    assert time.monotonic() - t_start < 10

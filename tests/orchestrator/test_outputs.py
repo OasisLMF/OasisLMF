@@ -348,12 +348,24 @@ def test_pool_output_jobs_without_chunks(tmp_path, run_dir):
     assert (run_dir / 'output' / 'out.csv').read_text() == expected_selt(3, 1)
 
 
-class SlowSecondChunkGul(FakeGul):
-    """FakeGul that takes a while over the events of the second chunk, so that the other worker waits for it."""
+WORKER_WAITING_FILE = 'worker_waiting'
+SECOND_CHUNK_FIRST_EVENT = 6
+MARKER_TIMEOUT = 120
+
+
+class BlockedSecondChunkGul(FakeGul):
+    """FakeGul that starts the second chunk only once the policy has seen a worker waiting for it.
+
+    So whichever worker runs the second chunk, the other is waiting for the last chunk at some point. The wait is
+    bounded only so that a broken policy fails the test instead of hanging it.
+    """
 
     def process_event(self, event_id, out):
-        if event_id > 5:
-            time.sleep(0.3)
+        if event_id == SECOND_CHUNK_FIRST_EVENT:
+            marker = os.path.join(self.run_dir, WORKER_WAITING_FILE)
+            deadline = time.monotonic() + MARKER_TIMEOUT
+            while not os.path.exists(marker) and time.monotonic() < deadline:
+                time.sleep(0.05)
         super().process_event(event_id, out)
 
 
@@ -365,9 +377,10 @@ def test_pool_retired_waiting_worker_stops_before_the_last_chunk_and_jobs_still_
             waiting = [w.number for w in p.workers if w.waiting]
             worker = p.retire()
             retired.append((worker.number, worker.stopped, p.chunks_done, waiting))
+            (run_dir / WORKER_WAITING_FILE).touch()
 
-    factories = {**FAKE_FACTORIES, 'gul': f'{__name__}:SlowSecondChunkGul'}
-    chunks = [np.arange(1, 6, dtype=np.int32), np.arange(6, 11, dtype=np.int32)]
+    factories = {**FAKE_FACTORIES, 'gul': f'{__name__}:BlockedSecondChunkGul'}
+    chunks = [np.arange(1, SECOND_CHUNK_FIRST_EVENT, dtype=np.int32), np.arange(SECOND_CHUNK_FIRST_EVENT, 11, dtype=np.int32)]
     stats = run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2, factories=factories, policy=policy,
                      output_jobs=[job.to_dict() for job in SELT_JOBS])
     [(number, stopped, chunks_done, waiting)] = retired
