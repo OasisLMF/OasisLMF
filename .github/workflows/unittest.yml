@@ -84,17 +84,29 @@ jobs:
       # kernel_output_change dispatch input): the references are then made by this checkout's bash, so the
       # orchestrator is still compared with bash, of the same code. The label is read from the event payload, so
       # after adding or removing it push a commit or close and reopen the PR; "Re-run jobs" reuses the old labels.
+      # The base branch is the PR's base; for a push or dispatch on main or a stable branch, that branch itself (a
+      # stable branch is never compared with main's bash); for a dispatch on any other branch, main.
       - name: Pristine reference checkout for the orchestrator tests
         if: ${{ !contains(github.event.pull_request.labels.*.name, 'kernel-output-change') && !inputs.kernel_output_change }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          base="$BASE_REF"
+          if [ -z "$base" ]; then
+            case "$REF_NAME" in
+              main|stable*) base="$REF_NAME" ;;
+              *) base=main ;;
+            esac
+          fi
           ref_dir="$RUNNER_TEMP/oasislmf-ref"
-          git fetch --no-tags --depth=1 origin "${{ github.base_ref || 'main' }}"
+          git fetch --no-tags --depth=1 origin "$base"
           git worktree add --detach "$ref_dir" FETCH_HEAD
           python tests/orchestrator/tools/kernel_reference.py wrappers "$ref_dir-bin" --source "$ref_dir"
           echo "OASIS_ORCH_REF_SOURCE=$ref_dir" >> "$GITHUB_ENV"
           echo "OASIS_ORCH_REF_TOOLS=$ref_dir-bin" >> "$GITHUB_ENV"
           echo "OASIS_ORCH_REQUIRE_REF=1" >> "$GITHUB_ENV"
-          echo "::notice::Orchestrator references: bash of base branch ${{ github.base_ref || 'main' }} (pristine checkout)"
+          echo "::notice::Orchestrator references: bash of base branch $base (pristine checkout)"
 
       - name: Same-checkout references for the orchestrator tests (kernel-output-change)
         if: ${{ contains(github.event.pull_request.labels.*.name, 'kernel-output-change') || inputs.kernel_output_change }}
