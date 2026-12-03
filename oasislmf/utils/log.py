@@ -1,7 +1,9 @@
 __all__ = [
     'oasis_log',
     'read_log_config',
-    'set_rotating_logger'
+    'set_rotating_logger',
+    'TIMING_LOGGER_NAME',
+    'TimingLevelFilter',
 ]
 
 """
@@ -14,6 +16,27 @@ import time
 
 from functools import wraps
 from logging.handlers import RotatingFileHandler
+
+# The "COMPLETED: <function> in <n>s" lines oasis_log writes for calls taking over 10ms go to this
+# logger. Its level is fixed at INFO, so the timings are kept whatever level 'oasislmf' (or the root
+# logger) is set to; set this logger's own level to WARNING to silence them.
+TIMING_LOGGER_NAME = 'oasislmf.timing'
+logging.getLogger(TIMING_LOGGER_NAME).setLevel(logging.INFO)
+
+
+class TimingLevelFilter(logging.Filter):
+    """A handler filter that keeps records at ``level`` or above, plus the oasis_log timings.
+
+    Use it on a handler in place of ``handler.setLevel(level)`` to keep the run's timings in a log
+    written at WARNING or ERROR (e.g. the OasisPlatform task logs).
+    """
+
+    def __init__(self, level):
+        super().__init__()
+        self.level = level if isinstance(level, int) else logging.getLevelName(level)
+
+    def filter(self, record):
+        return record.levelno >= self.level or record.name == TIMING_LOGGER_NAME
 
 
 def getargspec(func):
@@ -122,9 +145,10 @@ def oasis_log(*args, **kwargs):
             result = func(*args, **kwargs)
             end = time.time()
 
-            # Only log timestamps on functions which took longer than 10ms
+            # Only log timestamps on functions which took longer than 10ms; those go to the timing
+            # logger, which is kept whatever level 'oasislmf' is set to
             if (end - start) > 0.01:
-                logger.info(
+                logging.getLogger(TIMING_LOGGER_NAME).info(
                     "COMPLETED: {}.{} in {}s".format(
                         caller_module_name, func_name, round(end - start, 2)))
             else:
