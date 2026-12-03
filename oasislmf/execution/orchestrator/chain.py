@@ -86,6 +86,10 @@ class ChainSpec:
         except KeyError:
             raise ValueError(f'unknown gul_engine {self.gul_engine!r}, expected one of {sorted(GUL_FACTORIES)}') from None
 
+    def chunk_paths(self, k):
+        """Every file the summary tree writes for chunk k (work and kat files), relative to the run directory."""
+        return [fill_chunk(template, k) for template in chunk_path_templates(self.summaries)]
+
     def to_dict(self):
         """Return the spec as a plain dict."""
         return asdict(self)
@@ -164,12 +168,15 @@ def spec_for_taps(spec, taps):
     return spec
 
 
+def import_string(path):
+    """Import and return the object a ``'package.module:attribute'`` string names."""
+    module_name, _, attr = path.partition(':')
+    return getattr(importlib.import_module(module_name), attr)
+
+
 def _resolve(factory):
     """Return ``factory``, importing it first when given as ``'package.module:attribute'``."""
-    if isinstance(factory, str):
-        module_name, _, attr = factory.partition(':')
-        return getattr(importlib.import_module(module_name), attr)
-    return factory
+    return import_string(factory) if isinstance(factory, str) else factory
 
 
 def default_factories():
@@ -540,8 +547,8 @@ class Chain:
                 reset()
 
     def chunk_paths(self, k):
-        """Every file the summary tree writes for chunk k, as paths relative to the run directory."""
-        return [fill_chunk(template, k) for template in chunk_path_templates(self.spec.summaries)]
+        """Every file the summary tree writes for chunk k, as paths relative to the run directory (``ChainSpec.chunk_paths``)."""
+        return self.spec.chunk_paths(k)
 
     def start_chunk(self, k):
         """Start chunk k: reset every stage, then open the chunk's files of the summary tree.

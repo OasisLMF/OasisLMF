@@ -19,8 +19,9 @@ Logs go where the script's would: the workers' stdout and stderr to ``<log_dir>/
 ``<log_dir>/orchestrator_worker_<n>_<pid>_<uuid>.log`` at ``log_level`` (``worker.py``), the pytools logs of the output
 jobs (``OASIS_PYTOOLS_LOG_DIR``) to ``<log_dir>``, and a run log, the counterpart of the script's stdout, to
 ``<log_dir>/orchestrator.log``. The workers' log files are not named after ``MONITORED_TOOLS``, so the runner's
-pytools-log completeness check does not apply to them; a worker that fails fails the run itself. A failure is appended to ``<log_dir>/stderror.err``, where the
-script's error trap writes, and raised as ``subprocess.CalledProcessError`` as a failed script is.
+pytools-log completeness check does not apply to them; a worker that fails fails the run itself. A failure is
+appended to ``<log_dir>/stderror.err``, where the script's error trap writes, and raised as
+``subprocess.CalledProcessError`` as a failed script is.
 
 bash's stderr guard (``stderr_guard`` in bash_params, off with ``kernel_disable_guard``) is mirrored with the pool
 executor: the workers' stderr (``orchestrator_worker_<n>.err``) is appended to ``stderror.err`` as the guarded
@@ -41,6 +42,7 @@ sends ``gul_ready`` and one ``outputs_complete`` per output job, as the script's
 """
 import fnmatch
 import glob
+import importlib
 import os
 import shutil
 import subprocess
@@ -49,19 +51,32 @@ import time
 from oasislmf.utils.defaults import SERVER_UPDATE_TIME
 from oasislmf.utils.ping import oasis_ping, platform_progress_configured
 
-from . import inline, pool
 from .chunks import read_events
 from .outputs import jobs_for_chunks
 from .progress import ProgressReporter
 from .resources import GB, ResourceManager
 
-EXECUTORS = {'pool': pool, 'inline': inline}
+EXECUTORS = {'inline': 'oasislmf.execution.orchestrator.inline', 'pool': 'oasislmf.execution.orchestrator.pool'}
 MODES = ('all', 'analysis', 'outputs')
 EVENTS_FILE = os.path.join('input', 'events.bin')
 RUN_LOG = 'orchestrator.log'
 STDERR_LOG = 'stderror.err'
 KEPT_OUTPUTS = ('*summary-info*', '*.json')
 RUN_PLAN = 'oasislmf.execution.orchestrator.kernel.run_plan'
+
+
+def get_executor(name):
+    """Import and return the executor module registered under ``name`` in ``EXECUTORS``; the others are not imported.
+
+    Args:
+        name (str): ``inline`` or ``pool``.
+
+    Returns:
+        module: a module exposing ``run_chunks``.
+    """
+    if name not in EXECUTORS:
+        raise ValueError(f'unknown executor {name!r}, expected one of {sorted(EXECUTORS)}')
+    return importlib.import_module(EXECUTORS[name])
 
 
 def command(mode, script):
@@ -220,8 +235,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
     """
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}, expected one of {MODES}')
-    if executor not in EXECUTORS:
-        raise ValueError(f'unknown executor {executor!r}, expected one of {sorted(EXECUTORS)}')
+    executor_module = get_executor(executor)
     run_dir = os.path.abspath(plan.spec.run_dir)
     log_dir = os.path.abspath(_resolve(run_dir, log_dir))
     empty_dir(log_dir)
@@ -276,7 +290,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
             options['progress'] = lambda done, _total: reporter.update(done)
             if platform:
                 options['milestone'] = reporter.milestone
-            stats = EXECUTORS[executor].run_chunks(plan.spec, chunks, log_dir, [], max(n_workers, 1), **options)
+            stats = executor_module.run_chunks(plan.spec, chunks, log_dir, [], max(n_workers, 1), **options)
     except Exception as exc:
         if stderr_guard:
             append_worker_stderr(log_dir)

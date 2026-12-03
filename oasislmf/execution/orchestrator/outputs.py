@@ -24,7 +24,6 @@ process and cached on disk. What does leak is process-wide state:
   handlers, propagation and ``disabled`` flags, and ``warnings.showwarning``;
 * the working directory: set to the run directory for the call and restored afterwards, also on error.
 """
-import importlib
 import logging
 import os
 import time
@@ -33,6 +32,7 @@ from contextlib import contextmanager
 
 from oasislmf.pytools.join_summary_info.manager import main as join_summary_info
 
+from .chain import import_string
 from .plan import OutputJob
 
 __all__ = ['JobError', 'as_job', 'job_label', 'job_outputs', 'job_inputs', 'check_independent', 'jobs_for_chunks',
@@ -201,11 +201,6 @@ def isolated_logging():
         warnings.showwarning = showwarning
 
 
-def _entry_point(job):
-    module_name, _, attr = job.entry_point.partition(':')
-    return getattr(importlib.import_module(module_name), attr)
-
-
 def run_job(job, run_dir, index=None):
     """Run one output job in the calling process.
 
@@ -228,7 +223,7 @@ def run_job(job, run_dir, index=None):
     t_start = time.perf_counter()
     cwd = os.getcwd()
     try:
-        main = _entry_point(job)
+        main = import_string(job.entry_point)
         os.chdir(run_dir)
         with isolated_logging():
             main(**job.kwargs)

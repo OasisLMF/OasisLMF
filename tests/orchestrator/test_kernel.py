@@ -172,7 +172,7 @@ class FakeExecutor:
 
 def run_fake(run_dir, monkeypatch, executor, params, mode='analysis', process_number=None):
     np.arange(1, 5, dtype=np.int32).tofile(run_dir / 'input' / 'events.bin')
-    monkeypatch.setitem(kernel.EXECUTORS, 'pool', executor)
+    monkeypatch.setattr(kernel, 'get_executor', lambda name: executor)
     params = {'work_dir': 'work/', 'work_kat_dir': 'work/kat/', 'output_dir': 'output/', **params}
     return kernel.run_plan(fake_plan(run_dir, process_number=process_number), params, mode, 'log', 'run_kernel.sh')
 
@@ -271,7 +271,7 @@ def test_run_plan_sizes_the_pool_with_the_resource_manager(run_dir, monkeypatch)
 def test_run_plan_fixed_pool_without_the_resource_manager(run_dir, monkeypatch):
     executor = FakeExecutor()
     np.arange(1, 5, dtype=np.int32).tofile(run_dir / 'input' / 'events.bin')
-    monkeypatch.setitem(kernel.EXECUTORS, 'pool', executor)
+    monkeypatch.setattr(kernel, 'get_executor', lambda name: executor)
     params = {'work_dir': 'work/', 'work_kat_dir': 'work/kat/', 'output_dir': 'output/'}
     text = kernel.run_plan(fake_plan(run_dir), params, 'all', 'log', 'run_kernel.sh', resource_manager=False)
     assert 'resource_manager' not in executor.options
@@ -291,7 +291,7 @@ class FakeStagePool:
 def test_run_plan_worker_logs_have_the_stage_records_at_the_log_level(run_dir, monkeypatch, log_level, info_logged):
     monkeypatch.delenv('OASIS_PYTEST_REDIRECT_LOGS', raising=False)
     monkeypatch.delenv('OASIS_PYTOOLS_LOG_LEVEL', raising=False)
-    monkeypatch.setitem(kernel.EXECUTORS, 'pool', FakeStagePool)
+    monkeypatch.setattr(kernel, 'get_executor', lambda name: FakeStagePool)
     np.arange(1, 31, dtype=np.int32).tofile(run_dir / 'input' / 'events.bin')
     params = {'work_dir': 'work/', 'work_kat_dir': 'work/kat/', 'output_dir': 'output/', 'log_level': log_level}
     kernel.run_plan(fake_plan(run_dir), params, 'analysis', 'log', 'run_kernel.sh', resource_manager=False)
@@ -317,7 +317,7 @@ def test_chunk_count():
 def test_run_plan_chunk_factor_splits_a_whole_run_finer(run_dir, monkeypatch):
     executor = FakeExecutor()
     np.arange(1, 31, dtype=np.int32).tofile(run_dir / 'input' / 'events.bin')
-    monkeypatch.setitem(kernel.EXECUTORS, 'pool', executor)
+    monkeypatch.setattr(kernel, 'get_executor', lambda name: executor)
     job = OutputJob('katpy', {'out': 'output/x.csv', 'files_in': ['work/kat/x_P1', 'work/kat/x_P2'], 'selt': True})
     plan = Plan(spec=make_spec(str(run_dir)), n_chunks=2, output_jobs=[job])
     params = {'work_dir': 'work/', 'work_kat_dir': 'work/kat/', 'output_dir': 'output/'}

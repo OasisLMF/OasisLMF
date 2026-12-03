@@ -18,7 +18,6 @@ A plan of one chunk of a distributed run (bash_params with a ``process_number``)
 ``oasislmf model generate-losses-chunk``, which lays out its work files as bash does.
 """
 import argparse
-import importlib
 import json
 import logging
 import os
@@ -33,31 +32,16 @@ from oasislmf.utils.data import get_json
 
 from .chain import TAPS, build_chain_spec
 from .chunks import make_chunks, read_events
+from .kernel import EXECUTORS, get_executor
 from .outputs import jobs_for_chunks
 from .plan import Unsupported, plan_from_bash_params
 from .resources import MB, ResourceManager
 
-EXECUTORS_PACKAGE = 'oasislmf.execution.orchestrator'
-EXECUTORS = {'inline': '.inline', 'pool': '.pool'}
 EVENTS_FILE = os.path.join('input', 'events.bin')
 RI_LAYERS_FILE = os.path.join('input', 'ri_layers.json')
 EXIT_UNSUPPORTED = 3
 
 logger = logging.getLogger(__name__)
-
-
-def get_executor(name):
-    """Import and return the executor module registered under ``name``.
-
-    Args:
-        name (str): ``inline`` or ``pool``.
-
-    Returns:
-        module: a module exposing ``run_chunks``.
-    """
-    if name not in EXECUTORS:
-        raise ValueError(f"unknown executor {name!r}, expected one of {sorted(EXECUTORS)}")
-    return importlib.import_module(EXECUTORS[name], package=EXECUTORS_PACKAGE)
 
 
 def parse_taps(text):

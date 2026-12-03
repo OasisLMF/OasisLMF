@@ -32,7 +32,7 @@ from oasislmf.pytools.getmodel.common import SECTION_MERGE_DEFAULT
 from oasislmf.utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES, EVE_NO_SHUFFLE, EVE_ROUND_ROBIN,
                                      EVE_STD_SHUFFLE)
 
-from .chain import CHUNK_KEY, ChainSpec, chunk_path_templates, fill_chunk
+from .chain import CHUNK_KEY, ChainSpec, fill_chunk
 from .chunks import make_chunks
 
 __all__ = ['Unsupported', 'OutputJob', 'Plan', 'plan_from_bash_params', 'render_chunk_commands', 'fill_chunk']
@@ -225,7 +225,7 @@ class Plan:
 
     def chunk_paths(self, k):
         """Every file chunk k writes (its work and kat files), relative to the run directory as bash names them."""
-        return [fill_chunk(template, k) for template in chunk_path_templates(self.spec.summaries)]
+        return self.spec.chunk_paths(k)
 
     def work_dirs(self):
         """The directories the chunks write into, sorted."""
