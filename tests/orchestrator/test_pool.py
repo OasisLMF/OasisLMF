@@ -17,7 +17,7 @@ import psutil
 import pytest
 
 from oasislmf.execution.orchestrator import cli, inline, pool
-from oasislmf.execution.orchestrator.chain import Chain
+from oasislmf.execution.orchestrator.chain import Chain, ChainSpec
 from oasislmf.execution.orchestrator.chunks import make_chunks
 from oasislmf.execution.orchestrator.worker import stage_name
 from oasislmf.execution.resource_monitor import ORCHESTRATOR_TOOL, ORCHESTRATOR_WORKER_MODULE, ResourceMonitor
@@ -342,6 +342,40 @@ def test_pool_worker_pythonpath_has_the_package_root_only_for_a_checkout(tmp_pat
     else:
         assert 'PYTHONPATH' not in worker_env
     assert worker_env['X'] == '1'
+
+
+LATE_READER = """
+import os, sys, time
+deadline = time.monotonic() + 600
+while not os.path.exists(os.environ['GO_FILE']) and time.monotonic() < deadline:
+    time.sleep(0.05)
+data = sys.stdin.buffer.read() if os.path.exists(os.environ['GO_FILE']) else b'no go'
+with open(os.environ['RECEIVED_FILE'] + '.tmp', 'wb') as f:
+    f.write(data)
+os.replace(os.environ['RECEIVED_FILE'] + '.tmp', os.environ['RECEIVED_FILE'])
+"""
+
+
+def test_pool_spawn_does_not_wait_for_the_worker_to_read_a_config_larger_than_the_pipe(tmp_path, run_dir, monkeypatch):
+    """The worker here reads stdin only once spawn has returned, and still gets the whole configuration."""
+    (tmp_path / 'late_reader.py').write_text(LATE_READER)
+    monkeypatch.setattr(pool, 'WORKER_MODULE', 'late_reader')
+    go_file, received_file = tmp_path / 'go', tmp_path / 'received'
+    env = {**os.environ, 'PYTHONPATH': str(tmp_path), 'GO_FILE': str(go_file), 'RECEIVED_FILE': str(received_file)}
+    spec = ChainSpec(run_dir=str(run_dir), gul={'pad': 'x' * 4_000_000})
+    p = pool.WorkerPool(spec, [[1]], str(tmp_path / 'out'), TAPS, env=env, log_dir=str(tmp_path / 'log'))
+    try:
+        with deadline():
+            worker = p.spawn()
+        go_file.touch()
+        poll_deadline = time.monotonic() + TIMEOUT
+        while not received_file.exists() and time.monotonic() < poll_deadline:
+            time.sleep(0.05)
+        config = json.loads(received_file.read_bytes())
+        assert config['worker'] == worker.number
+        assert config['spec']['gul'] == {'pad': 'x' * 4_000_000}
+    finally:
+        p.close()
 
 
 def test_pool_retiring_every_worker_with_chunks_left_is_an_error(tmp_path, run_dir):

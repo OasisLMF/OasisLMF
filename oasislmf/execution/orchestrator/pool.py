@@ -26,6 +26,7 @@ stderr guard (``oasis_exec_monitor.sh`` and the chunk script's last check) fails
 such lines: the workers' stderr files are checked every ``STDERR_POLL_INTERVAL`` seconds and once more at the end.
 """
 import collections
+import contextlib
 import dataclasses
 import json
 import logging
@@ -161,6 +162,21 @@ def _tail(path, n_lines=STDERR_TAIL_LINES):
     return '\n'.join(text.splitlines()[-n_lines:])
 
 
+def _write_config(stdin, payload):
+    """Write a worker's configuration to its stdin and close it; a worker that is gone is not an error here.
+
+    Run in a thread of its own: the worker reads stdin only after its imports, and a configuration larger than the pipe
+    buffer (4 KB on Windows) would otherwise block ``spawn`` until then.
+    """
+    try:
+        stdin.write(payload)
+    except (OSError, ValueError):
+        pass
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            stdin.close()
+
+
 @dataclasses.dataclass
 class Worker:
     """Orchestrator-side state of one worker process."""
@@ -187,6 +203,7 @@ class Worker:
     log_file: object = None
     err_file: object = None
     jobs_only: bool = False
+    config_writer: threading.Thread = None
 
 
 class WorkerPool:
@@ -364,11 +381,9 @@ class WorkerPool:
         worker = Worker(number=number, popen=popen, log_path=log_path, err_path=err_path, t_spawn=time.perf_counter(),
                         log_file=log_file, err_file=err_file, jobs_only=jobs_only)
         self.workers.append(worker)
-        try:
-            popen.stdin.write(json.dumps(config).encode())
-            popen.stdin.close()
-        except OSError:
-            pass
+        worker.config_writer = threading.Thread(target=_write_config, args=(popen.stdin, json.dumps(config).encode()),
+                                                name=f'pool-config-{number}', daemon=True)
+        worker.config_writer.start()
         return worker
 
     def retire(self, worker=None):
@@ -688,7 +703,9 @@ class WorkerPool:
         for worker in self.workers:
             if worker.conn is not None:
                 worker.conn.close()
-            if worker.popen.stdin is not None and not worker.popen.stdin.closed:
+            if worker.config_writer is not None:
+                worker.config_writer.join(timeout=self.kill_grace)
+            if worker.popen.stdin is not None and not worker.popen.stdin.closed and not (worker.config_writer and worker.config_writer.is_alive()):
                 worker.popen.stdin.close()
             worker.log_file.close()
             worker.err_file.close()
