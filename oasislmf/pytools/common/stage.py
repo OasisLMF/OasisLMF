@@ -105,9 +105,15 @@ class StreamSink:
         self.stream = stream
 
     def write(self, data):
-        """Write a numpy byte view to the stream in full.
+        """Write the raw bytes of ``data`` to the stream in full.
 
         Args:
-            data (np.ndarray): 1-D int8 array to write.
+            data: any object supporting the buffer protocol (numpy array of any dtype, memoryview, bytes), as
+                ``EventBlock.write`` takes.
+
+        Returns:
+            int: the number of bytes written.
         """
-        write_mv_to_stream(self.stream, data, data.shape[0])
+        src = EventBlock._as_bytes(data)
+        write_mv_to_stream(self.stream, src, src.shape[0])
+        return src.shape[0]

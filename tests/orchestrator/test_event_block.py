@@ -1,8 +1,10 @@
+import io
+
 import numpy as np
 import pytest
 
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
-from oasislmf.pytools.common.stage import EventBlock
+from oasislmf.pytools.common.stage import EventBlock, StreamSink
 
 
 def test_new_block_is_empty():
@@ -122,3 +124,33 @@ def test_block_view_round_trips_through_block():
     second = EventBlock()
     second.write(first.view())
     assert second.tobytes() == first.tobytes()
+
+
+class PartialWriter(io.RawIOBase):
+    """A raw stream that takes at most 3 bytes per write, as a raw pipe may."""
+
+    def __init__(self):
+        self.data = bytearray()
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        chunk = bytes(memoryview(b).cast('B')[:3])
+        self.data += chunk
+        return len(chunk)
+
+
+@pytest.mark.parametrize('data', [b'\x01\x02\xff\x00\x05', bytearray(b'\x01\x02\xff\x00\x05'), memoryview(b'\x01\x02\xff\x00\x05'),
+                                  np.frombuffer(b'\x01\x02\xff\x00\x05', dtype=np.int8)])
+def test_stream_sink_writes_buffer_protocol_objects(data):
+    stream = PartialWriter()
+    assert StreamSink(stream).write(data) == 5
+    assert bytes(stream.data) == b'\x01\x02\xff\x00\x05'
+
+
+def test_stream_sink_writes_and_counts_the_bytes_of_a_multi_byte_array_through_partial_writes():
+    values = np.arange(5, dtype=np.int32)
+    stream = PartialWriter()
+    assert StreamSink(stream).write(values) == values.nbytes
+    assert bytes(stream.data) == values.tobytes()
