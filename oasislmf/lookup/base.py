@@ -2,6 +2,7 @@ __all__ = [
     'AbstractBasicKeyLookup',
     'MultiprocLookupMixin',
     'OasisBaseLookup',
+    'alias_area_peril_id',
 ]
 
 
@@ -10,6 +11,7 @@ __all__ = [
 import abc
 import itertools
 import json
+import logging
 import os
 import types
 
@@ -20,7 +22,25 @@ from ..utils.exceptions import OasisException
 
 from oasis_data_manager.filestore.config import get_storage_from_config, LocalStorage
 
+logger = logging.getLogger(__name__)
+
 UNKNOWN_ID = -1
+
+
+def alias_area_peril_id(df):
+    """Accept ``areaperil_id`` as a lookup output column for ``area_peril_id``.
+
+    Dynamic footprint files such as ``hazard_case.parquet`` spell it ``areaperil_id``, so a
+    model can use that spelling in its lookup data too (#2216). If a lookup returns both,
+    ``area_peril_id`` is used and a warning is logged, as the lookup is probably misconfigured.
+    The keys file column (``AreaPerilID``) is unchanged.
+    """
+    if 'areaperil_id' in df.columns:
+        if 'area_peril_id' not in df.columns:
+            return df.rename(columns={'areaperil_id': 'area_peril_id'})
+        logger.warning("The lookup returned both area_peril_id and areaperil_id columns; using area_peril_id "
+                       "and ignoring areaperil_id. Check the lookup configuration, as only one should be set.")
+    return df
 
 
 ''' Basic abstract classes that facilitate the implementation of KeyLookupInterface
