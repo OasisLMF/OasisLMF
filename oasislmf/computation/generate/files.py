@@ -512,7 +512,7 @@ class GenerateFiles(ComputationStep):
         fm_summary_mapping['loc_id'] = fm_summary_mapping['loc_id'].astype(location_df['loc_id'].dtype)
         xref_descriptions_df = merge_oed_to_mapping(
             fm_summary_mapping,
-            location_df,
+            location_df.drop_duplicates(subset='loc_id'),
             ['loc_id'], {'LocGroup': '', 'ReinsTag': '', 'CountryCode': ''})
         xref_descriptions_df[['PortNumber', 'AccNumber', 'PolNumber']] = xref_descriptions_df[['PortNumber', 'AccNumber', 'PolNumber']].astype(str)
         xref_descriptions_df = merge_oed_to_mapping(

@@ -4,6 +4,7 @@ import os
 import io
 import logging
 import re
+import numpy as np
 import pandas as pd
 import responses
 
@@ -165,6 +166,23 @@ class TestGenFiles(ComputationChecker):
             self.assertEqual(ri_layers['1']['risk_level'], 'ACC')
             for fname in ('fm_programme.bin', 'fm_profile.bin', 'fm_policytc.bin', 'fm_xref.bin'):
                 self.assertTrue(os.path.getsize(os.path.join(file_gen_return['RI_1'], fname)) > 0)
+
+    def test_files__cyber_class_of_business__no_location_file__multi_layer_account__ri_programme_not_duplicated(self):
+        # Without a location file loc_id is per account, so a second layer on account 1
+        # repeats its loc_id. The RI xref must not repeat items, or fmpy counts their loss twice.
+        from oasislmf.pytools.common.data import fm_programme_dtype
+        with self.tmp_dir() as t_dir:
+            file_gen_return = self.manager.generate_files(
+                oed_accounts_csv=str(CYBER_RI_DATA.joinpath('account_layers.csv')),
+                oed_info_csv=str(CYBER_RI_DATA.joinpath('ri_info.csv')),
+                oed_scope_csv=str(CYBER_RI_DATA.joinpath('ri_scope.csv')),
+                keys_data_path=str(CYBER_RI_DATA.joinpath('keys.csv')),
+                keys_errors_path=str(CYBER_RI_DATA.joinpath('keys-errors.csv')),
+                oasis_files_dir=t_dir,
+            )
+
+            programme = pd.DataFrame(np.fromfile(os.path.join(file_gen_return['RI_1'], 'fm_programme.bin'), dtype=fm_programme_dtype))
+            self.assertFalse(programme.duplicated().any(), programme[programme.duplicated(keep=False)])
 
     def test_files__check_return__ri_args__given_output_dir(self):
         with self.tmp_dir() as t_dir:
