@@ -3355,7 +3355,7 @@ def genbash_params(
     socket_server_port=None,
     log_level=None
 ):
-    """The parameters ``genbash`` writes its script from, without writing anything.
+    """Compute the parameters ``genbash`` writes its script from, without writing anything.
 
     The orchestrator plans a run from this dict, so that it runs exactly what the script would.
 
@@ -3463,6 +3463,10 @@ def genbash(*args, **kwargs):
     return write_bash_script(genbash_params(*args, **kwargs))
 
 
+# genbash forwards *args and **kwargs to genbash_params: show its real signature to help() and the API docs.
+genbash.__signature__ = inspect.signature(genbash_params)
+
+
 def write_bash_script(params):
     """Write the script :func:`genbash` writes, from parameters :func:`genbash_params` has already computed.
 
@@ -3482,9 +3486,6 @@ def write_bash_script(params):
         gul_processes = create_bash_analysis(**params)
         outputs_total = create_bash_outputs(**params)
     return {'gul_processes': gul_processes, 'outputs_total': outputs_total}
-
-
-genbash.__signature__ = inspect.signature(genbash_params)
 
 
 def add_server_call(call, analysis_pk=None, socket_server_port=None):

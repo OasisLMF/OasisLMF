@@ -879,6 +879,7 @@ class GenerateLosses(GenerateLossesDir):
                     disable_resource_report=self.disable_resource_report,
                     log_level=self.logger.getEffectiveLevel(),
                 )
+                # Only when on: a supplier runner without **kwargs then never receives an argument it does not take.
                 if self.orchestrator:
                     run_args['orchestrator'] = True
                 if not accepts_arguments(model_runner_module.run, self.settings, **run_args):

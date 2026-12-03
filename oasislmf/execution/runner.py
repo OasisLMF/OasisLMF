@@ -39,6 +39,43 @@ def orchestrator_plan(params, script):
         return None
 
 
+def _run_kernel(plan, params, mode, log_dir, script, monitor, check_dir=None):
+    """Run one kernel step: the orchestrator's plan when there is one, else the bash script.
+
+    Args:
+        plan (Plan | None): the plan (``orchestrator_plan``), None to run the script.
+        params (dict): bash_params of the run.
+        mode (str): ``all``, ``analysis`` or ``outputs``.
+        log_dir (str): the step's log directory, relative to the run directory, for the orchestrator.
+        script (str): the script bash runs.
+        monitor (ResourceMonitor): started and stopped around the step.
+        check_dir (str, optional): the log directory checked for completeness next, named in a debug message.
+
+    Returns:
+        tuple[list[str], str]: the command the step is named by in errors, and its output (the script's stdout or
+        the orchestrator's run log).
+
+    Raises:
+        subprocess.CalledProcessError: the step failed.
+    """
+    if plan is not None:
+        text = run_plan(plan, params, mode, log_dir, script, monitor=monitor)
+        if check_dir is not None:
+            logging.debug("run_%s: orchestrator run finished, checking log completeness in %s", mode, check_dir)
+        return orchestrator_command(mode, script), text
+    cmd = ['bash', script]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    monitor.start(proc.pid)
+    stdout, _ = proc.communicate()
+    monitor.stop()
+    if check_dir is not None:
+        logging.debug("run_%s: bash script (pid=%s) exited with code %s, checking log completeness in %s",
+                      mode, proc.pid, proc.returncode, check_dir)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout)
+    return cmd, stdout.decode('utf-8')
+
+
 def _snapshot_log_dir(log_dir):
     """(path -> (size, mtime)) for every regular file under log_dir."""
     snapshot = {}
@@ -303,6 +340,7 @@ def run(analysis_settings,
     )
     plan = params = None
     if orchestrator:
+        # The planner needs the params too: compute them once (see write_bash_script).
         params = genbash_params(number_of_processes, analysis_settings, **genbash_args)
         plan = orchestrator_plan(params, filename)
 
@@ -318,18 +356,8 @@ def run(analysis_settings,
         poll_interval=resource_monitor_interval,
         enabled=not disable_resource_report,
     )
-    if plan is not None:
-        cmd = orchestrator_command('all', filename)
-        stdout = run_plan(plan, params, 'all', 'log', filename, monitor=monitor).encode('utf-8')
-    else:
-        cmd = ['bash', filename]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-        monitor.start(proc.pid)
-        stdout, _ = proc.communicate()
-        monitor.stop()
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout)
-    logging.info(stdout.decode('utf-8'))
+    cmd, text = _run_kernel(plan, params, 'all', 'log', filename, monitor)
+    logging.info(text)
     try:
         _ensure_pytool_logs_complete(
             os.path.join(os.path.dirname(os.path.abspath(filename)), 'log'),
@@ -339,7 +367,7 @@ def run(analysis_settings,
     except OasisException as e:
         # Callers such as GenerateLosses dump the run logs and call rerun() on CalledProcessError.
         raise subprocess.CalledProcessError(
-            1, cmd, output=stdout + f'\n[ERROR] {e}\n'.encode('utf-8')
+            1, cmd, output=(text + f'\n[ERROR] {e}\n').encode('utf-8')
         ) from e
 
 
@@ -430,25 +458,9 @@ def run_analysis(**params):
     monitor_dir = os.path.join(log_root, str(process_number)) if process_number else log_root
     monitor = ResourceMonitor(output_dir=monitor_dir, poll_interval=resource_monitor_interval, generate_report=False,
                               enabled=not disable_resource_report)
-    if plan is not None:
-        log_dir = os.path.join('log', str(process_number)) if process_number else 'log'
-        bash_trace = run_plan(plan, params, 'analysis', log_dir, params['filename'], monitor=monitor)
-        logging.debug("run_analysis: orchestrator run finished, checking log completeness in %s", monitor_dir)
-        check_start = time.time()
-    else:
-        proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE)
-        monitor.start(proc.pid)
-        stdout, _ = proc.communicate()
-        monitor.stop()
-        logging.debug("run_analysis: bash script (pid=%s) exited with code %s, checking log completeness in %s",
-                      proc.pid, proc.returncode, monitor_dir)
-        check_start = time.time()
-
-        # Check for bash errors
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, ['bash', params['filename']], output=stdout)
-
-        bash_trace = stdout.decode('utf-8')
+    log_dir = os.path.join('log', str(process_number)) if process_number else 'log'
+    _cmd, bash_trace = _run_kernel(plan, params, 'analysis', log_dir, params['filename'], monitor, check_dir=monitor_dir)
+    check_start = time.time()
     logging.info(bash_trace)
 
     # Check and wait for loggers to complete
@@ -490,24 +502,9 @@ def run_outputs(**params):
     monitor = ResourceMonitor(output_dir=os.path.join(log_root, 'out'), poll_interval=resource_monitor_interval,
                               log_root=log_root, enabled=not disable_resource_report)
     out_log_dir = os.path.join(log_root, 'out')
-    if plan is not None:
-        bash_trace = run_plan(plan, params, 'outputs', os.path.join('log', 'out'), params['filename'], monitor=monitor)
-        logging.debug("run_outputs: orchestrator run finished, checking log completeness in %s", out_log_dir)
-        check_start = time.time()
-    else:
-        proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE)
-        monitor.start(proc.pid)
-        stdout, _ = proc.communicate()
-        monitor.stop()
-        logging.debug("run_outputs: bash script (pid=%s) exited with code %s, checking log completeness in %s",
-                      proc.pid, proc.returncode, out_log_dir)
-        check_start = time.time()
-
-        # Check for bash errors
-        if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, ['bash', params['filename']], output=stdout)
-
-        bash_trace = stdout.decode('utf-8')
+    _cmd, bash_trace = _run_kernel(plan, params, 'outputs', os.path.join('log', 'out'), params['filename'], monitor,
+                                   check_dir=out_log_dir)
+    check_start = time.time()
     logging.info(bash_trace)
 
     # Check and wait for loggers to complete
