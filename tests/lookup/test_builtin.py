@@ -1826,3 +1826,25 @@ def test_transform_coordinates_then_interval_to_index_end_to_end(tmp_path):
     assert keys.loc[2, "status"] == OASIS_KEYS_STATUS["fail"]["id"]
     assert keys.loc[2, "message"] == ("area_peril_id has an unknown id: "
                                       "transform_coordinates failure: outside the area of use of EPSG:27700")
+
+
+def test_plain_numpy_nullable_and_plain_columns():
+    from oasislmf.lookup.builtin import plain_numpy
+    nullable = pd.Series([1, None, 3], dtype='Int64')
+    filled = plain_numpy(nullable, na_value=0)
+    assert filled.dtype == np.int64 and filled.tolist() == [1, 0, 3]
+    assert plain_numpy(pd.Series([True, False], dtype='boolean')).dtype == np.bool_
+    assert plain_numpy(pd.Series([1, 2], dtype='int32'), na_value=0).dtype == np.int32
+    with pytest.raises(ValueError):  # without na_value the column must be null-free
+        plain_numpy(nullable)
+
+
+@pytest.mark.parametrize('dtype', ['Int64', 'UInt64', 'int64'])
+def test_integer_keys_marks_nulls_and_out_of_range_invalid(dtype):
+    from oasislmf.lookup.builtin import integer_keys
+    values = [5, None, 2 ** 40] if dtype != 'int64' else [5, 7, 2 ** 40]
+    keys, valid = integer_keys(pd.Series(values, dtype=dtype), np.uint32)
+    assert keys.dtype == np.uint32
+    assert valid.tolist() == ([True, False, False] if dtype != 'int64' else [True, True, False])
+    assert keys[valid].tolist() == ([5] if dtype != 'int64' else [5, 7])
+    assert keys[~valid].tolist() == [0] * int((~valid).sum())
