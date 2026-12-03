@@ -1,18 +1,16 @@
 import glob
 import logging
 import os
-import shutil
 import subprocess
 import json
 import re
-import sys
 import time
 
 from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
 from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
-                   create_bash_outputs, genbash, has_platform_progress)
+                   create_bash_outputs, genbash, has_platform_progress, kernel_env, resolve_custom_gulcalc_cmd)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
 
@@ -207,19 +205,7 @@ def run(analysis_settings,
     # If `given_gulcalc_cmd` is set then always run as a complex model
     # and raise an exception when not found in PATH
     env = kernel_env()
-    if custom_gulcalc_cmd:
-        if not shutil.which(custom_gulcalc_cmd, path=env['PATH']):
-            raise OasisException(
-                'Run error: Custom Gulcalc command "{}" explicitly set but not found in path.'.format(custom_gulcalc_cmd)
-            )
-    # when not set then fallback to previous behaviour:
-    # Check if a custom binary `<supplier>_<model>_gulcalc` exists in PATH
-    else:
-        inferred_gulcalc_cmd = "{}_{}_gulcalc".format(
-            analysis_settings.get('model_supplier_id'),
-            analysis_settings.get('model_name_id'))
-        if shutil.which(inferred_gulcalc_cmd, path=env['PATH']):
-            custom_gulcalc_cmd = inferred_gulcalc_cmd
+    custom_gulcalc_cmd = resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings, path=env['PATH'])
 
     check_custom_gulcalc_can_read_inputs(
         'input', custom_gulcalc_cmd or (custom_get_getmodel_cmd and 'custom_get_getmodel_cmd'),
@@ -296,22 +282,6 @@ def run(analysis_settings,
         raise subprocess.CalledProcessError(
             1, ['bash', filename], output=stdout + f'\n[ERROR] {e}\n'.encode('utf-8')
         ) from e
-
-
-def kernel_env(environ=None):
-    """Environment for the kernel scripts: os.environ with the running Python's bin directory on PATH.
-
-    The kernel tools (evepy, gulmc, fmpy, oasis_exec_monitor.sh, ...) are installed next to the python running
-    oasislmf. Calling a venv's oasislmf by its full path without activating the venv left them off PATH, so every
-    command in run_kernel.sh failed and the run hung (#2285). The directory is only added if PATH doesn't
-    already contain it, so an activated environment runs exactly as before.
-    """
-    env = dict(os.environ if environ is None else environ)
-    bin_dir = os.path.dirname(sys.executable)
-    path_dirs = env.get('PATH', '').split(os.pathsep) if env.get('PATH') else []
-    if bin_dir and bin_dir not in path_dirs:
-        env['PATH'] = os.pathsep.join([bin_dir] + path_dirs)
-    return env
 
 
 # matches a trailing output redirect (e.g. `> /path/to/fifo` or `2>> log/err`)

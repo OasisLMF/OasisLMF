@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 from unittest.mock import patch
 
-from oasislmf.execution import runner
+from oasislmf.execution import bash, runner
 from oasislmf.execution.resource_monitor import ResourceMonitor
 from oasislmf.execution.bash import bash_params, get_complex_model_cmd
 from oasislmf.execution.runner import rerun
@@ -263,7 +263,7 @@ class TestCustomGulcalcCommand(TestCase):
         proc = mock.Mock(pid=1, returncode=0)
         proc.communicate.return_value = (b'', None)
         with TemporaryDirectory() as tmp_dir, \
-                mock.patch('oasislmf.execution.runner.shutil.which', return_value='/usr/bin/my_gulcalc'), \
+                mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'), \
                 mock.patch('oasislmf.execution.runner.check_custom_gulcalc_can_read_inputs'), \
                 mock.patch('oasislmf.execution.runner.genbash') as genbash, \
                 mock.patch('oasislmf.execution.runner.subprocess.Popen', return_value=proc), \
@@ -577,7 +577,7 @@ class TestKernelEnv(TestCase):
         self.tmp = TemporaryDirectory()
         self.bin_dir = os.path.join(self.tmp.name, 'venv', 'bin')
         os.makedirs(self.bin_dir)
-        patcher = mock.patch.object(runner.sys, 'executable', os.path.join(self.bin_dir, 'python'))
+        patcher = mock.patch.object(bash.sys, 'executable', os.path.join(self.bin_dir, 'python'))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.tmp.cleanup)
@@ -609,13 +609,27 @@ class TestKernelEnv(TestCase):
         result = subprocess.run(['bash', '-c', 'fake_kernel_tool'], env=env, capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), 'kernel tool ran')
 
+    def test_resolve_custom_gulcalc_cmd_finds_binary_next_to_python(self):
+        """The GUL binary is looked up on the PATH the kernel script gets, so one installed next to the
+        running python is found even when that directory isn't on PATH (#2285)."""
+        tool = os.path.join(self.bin_dir, 's_m_gulcalc')
+        with open(tool, 'w') as f:
+            f.write('#!/bin/sh\n')
+        os.chmod(tool, 0o755)
+        settings = {'model_supplier_id': 's', 'model_name_id': 'm'}
+        with mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
+            self.assertEqual(bash.resolve_custom_gulcalc_cmd(None, settings), 's_m_gulcalc')
+            self.assertEqual(bash.resolve_custom_gulcalc_cmd('s_m_gulcalc', settings), 's_m_gulcalc')
+            with self.assertRaises(OasisException):
+                bash.resolve_custom_gulcalc_cmd('missing_gulcalc', settings)
+
     def test_run_passes_kernel_env_to_script_and_gulcalc_lookup(self):
         proc = mock.Mock(pid=1, returncode=0)
         proc.communicate.return_value = (b'', None)
         with mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}), \
                 mock.patch('oasislmf.execution.runner.genbash'), \
                 mock.patch('oasislmf.execution.runner.ResourceMonitor'), \
-                mock.patch('oasislmf.execution.runner.shutil.which', return_value=None) as which, \
+                mock.patch('oasislmf.execution.bash.shutil.which', return_value=None) as which, \
                 mock.patch('oasislmf.execution.runner.subprocess.Popen', return_value=proc) as popen, \
                 mock.patch('oasislmf.execution.runner._ensure_pytool_logs_complete'):
             runner.run({'model_supplier_id': 's', 'model_name_id': 'm'},
