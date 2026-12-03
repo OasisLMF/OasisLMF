@@ -1,5 +1,6 @@
 import contextlib
 import csv
+import faulthandler
 import json
 import logging
 import os
@@ -56,6 +57,15 @@ class CrashingGul(FakeGul):
             sys.stderr.write('about to crash\n')
             sys.stderr.flush()
             os._exit(3)
+        super().process_event(event_id, out)
+
+
+class SegfaultGul(FakeGul):
+    """Crashes the worker process with a segmentation fault on CRASH_EVENT, as a native kernel can."""
+
+    def process_event(self, event_id, out):
+        if event_id == CRASH_EVENT:
+            faulthandler._sigsegv()
         super().process_event(event_id, out)
 
 
@@ -436,6 +446,18 @@ def test_pool_worker_crash_reports_chunk_exit_code_and_stderr(tmp_path, run_dir)
     assert info.value.returncode == 3
     assert 'about to crash' in info.value.stderr_tail
     assert 'about to crash' in str(info.value)
+    assert descendants() == []
+
+
+def test_pool_worker_segfault_leaves_a_python_traceback_in_its_stderr(tmp_path, run_dir):
+    chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
+    k = next(i for i, c in enumerate(chunks, 1) if CRASH_EVENT in c)
+    with pytest.raises(pool.WorkerError) as info:
+        run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
+                 factories={'gul': f'{THIS}:SegfaultGul', 'fm': FAKE_FACTORIES['fm']})
+    assert info.value.chunk == k
+    assert info.value.returncode != 0
+    assert 'in process_event' in info.value.stderr_tail
     assert descendants() == []
 
 

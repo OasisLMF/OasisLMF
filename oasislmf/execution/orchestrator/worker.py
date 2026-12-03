@@ -35,6 +35,7 @@ Protocol, every message a dict with a ``type``:
   memory back.
 """
 import contextlib
+import faulthandler
 import gc
 import json
 import logging
@@ -243,7 +244,12 @@ def serve(conn, config):
 
 
 def main():
-    """Read the configuration from stdin, set up logging, connect to the orchestrator and serve it."""
+    """Read the configuration from stdin, set up logging, connect to the orchestrator and serve it.
+
+    ``faulthandler`` is on, so that a crash in native code (a Numba kernel's segfault) leaves the Python traceback of
+    every thread in the worker's stderr, ``orchestrator_worker_<n>.err``, which the pool's error message ends with.
+    """
+    faulthandler.enable()
     lock_cache_saves()
     config = json.loads(sys.stdin.read())
     for path in config.get('sys_path', []):
