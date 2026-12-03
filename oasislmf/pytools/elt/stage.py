@@ -10,7 +10,8 @@ validation, the per-chunk output files and the event loop that drains the reader
 
 The reader, its Numba kernels and ``read_input_files`` stay in ``manager``, where tests and
 ``oasislmf.warmup`` patch them; this module looks them up through the ``manager`` module at
-call time so that those patches still apply.
+call time so that those patches still apply. ``manager`` imports this module, so it is imported
+here as a module (``elt_manager``), which works whichever of the two is imported first.
 """
 from contextlib import ExitStack
 from pathlib import Path
@@ -19,7 +20,7 @@ import numpy as np
 
 from oasislmf.pytools.common.data import write_ndarray_to_fmt_csv
 from oasislmf.pytools.common.event_stream import (STREAM_HEADER_SIZE, SUMMARY_STREAM_HEADER_SIZE, SUMMARY_STREAM_ID,
-                                                  bytes_to_stream_types)
+                                                  bytes_to_stream_types, init_streams_in, stream_header)
 from oasislmf.pytools.common.parquet import BufferedParquetWriter
 from oasislmf.pytools.elt import manager as elt_manager
 from oasislmf.pytools.elt.data import (MELT_dtype, MELT_fmt, MELT_headers, QELT_dtype, QELT_fmt, QELT_headers, SELT_dtype, SELT_fmt,
@@ -76,7 +77,7 @@ def check_output_paths(paths, output_format):
 class TableStage:
     """Shared body of ``EltStage`` and ``PltStage``: a summary stream reader writing table rows to per-chunk files.
 
-    Subclasses set ``out_types``, ``headers``, ``fmts`` and ``dtypes`` and implement ``_make_reader``.
+    Subclasses set ``out_types``, ``csv_headers``, ``fmts`` and ``dtypes`` and implement ``_make_reader``.
 
     The reader used for blocks (``reader``, built on first use, so the tool's stream path never builds
     it) keeps one state row (blocks hold no summary set id, which is in the stream header). That state
@@ -90,7 +91,7 @@ class TableStage:
     """
 
     out_types = ()
-    headers = {}
+    csv_headers = {}
     fmts = {}
     dtypes = {}
 
@@ -117,6 +118,38 @@ class TableStage:
         self._stack = None
         self._files = {}
         self._closed = False
+
+    @classmethod
+    def run_command(cls, run_dir, files_in, paths, output_format, noheader, logger):
+        """Run the tool over summary streams, as the ``eltpy`` and ``pltpy`` commands do.
+
+        Args:
+            run_dir (str | os.PathLike | None): run directory, see ``__init__``.
+            files_in (list[str] | None): summary stream files; None or ``["-"]`` reads stdin.
+            paths (dict): out_type -> output path, None for a table that is not produced.
+            output_format (str): 'bin', 'csv' or 'parquet'.
+            noheader (bool): do not write the csv header line.
+            logger (logging.Logger): the tool's logger.
+        """
+        check_output_paths(paths.values(), output_format)
+        if not all(path is not None for path in paths.values()):
+            logger.warning("No output files specified")
+
+        with ExitStack() as stack:
+            if files_in == ["-"]:
+                files_in = None  # init_streams checks for None to read from sys.stdin.buffer
+
+            streams_in, (stream_source_type, stream_agg_type, len_sample) = init_streams_in(files_in, stack)
+            stage = stack.enter_context(cls(
+                run_dir,
+                stream_header(stream_source_type, stream_agg_type, len_sample),
+                **{out_type: path is not None for out_type, path in paths.items()},
+                output_format=output_format,
+                noheader=noheader,
+            ))
+            stage.start_chunk({out_type: path for out_type, path in paths.items() if path is not None})
+            stage.process_streams(streams_in)
+            stage.finish_chunk()
 
     def _make_reader(self, n_files):
         """Return a new reader with ``n_files`` state rows (implemented by subclasses)."""
@@ -176,7 +209,7 @@ class TableStage:
                 else:
                     out_file = stack.enter_context(open(paths[out_type], 'w'))
                     if not self.noheader:
-                        out_file.write(','.join(self.headers[out_type]) + '\n')
+                        out_file.write(','.join(self.csv_headers[out_type]) + '\n')
                     files[out_type] = out_file
         except BaseException:
             stack.close()
@@ -225,13 +258,17 @@ class TableStage:
                     elif self.output_parquet:
                         out_file.write(data)
                     else:
-                        write_ndarray_to_fmt_csv(out_file, data, self.headers[out_type], self.fmts[out_type])
+                        write_ndarray_to_fmt_csv(out_file, data, self.csv_headers[out_type], self.fmts[out_type])
                 data_idx[0] = 0
 
     def finish_chunk(self):
         """Flush and close this chunk's output files."""
         if self._stack is None:
             raise ValueError("no chunk is open, call start_chunk first")
+        self._close_chunk()
+
+    def _close_chunk(self):
+        """Close this chunk's output files."""
         stack, self._stack, self._files = self._stack, None, {}
         stack.close()
 
@@ -241,13 +278,12 @@ class TableStage:
             return
         self._closed = True
         if self._stack is not None:
-            stack, self._stack, self._files = self._stack, None, {}
-            stack.close()
+            self._close_chunk()
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc, tb):
         self.close()
 
 
@@ -270,7 +306,7 @@ class EltStage(TableStage):
     """
 
     out_types = ("selt", "melt", "qelt")
-    headers = {"selt": SELT_headers, "melt": MELT_headers, "qelt": QELT_headers}
+    csv_headers = {"selt": SELT_headers, "melt": MELT_headers, "qelt": QELT_headers}
     fmts = {"selt": SELT_fmt, "melt": MELT_fmt, "qelt": QELT_fmt}
     dtypes = {"selt": SELT_dtype, "melt": MELT_dtype, "qelt": QELT_dtype}
 

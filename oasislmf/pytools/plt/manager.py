@@ -5,16 +5,14 @@ from math import sqrt
 
 import numpy as np
 import numba as nb
-from contextlib import ExitStack
 from pathlib import Path
 
 from oasislmf.pytools.common.data import (DEFAULT_BUFFER_SIZE, MEAN_TYPE_ANALYTICAL, MEAN_TYPE_SAMPLE, oasis_int, oasis_float,
                                           def_to_type_and_size)
-from oasislmf.pytools.common.event_stream import (MAX_LOSS_IDX, MEAN_IDX, NUMBER_OF_AFFECTED_RISK_IDX, EventReader, init_streams_in,
-                                                  mv_read, reservation_overflows, stream_header)
+from oasislmf.pytools.common.event_stream import (MAX_LOSS_IDX, MEAN_IDX, NUMBER_OF_AFFECTED_RISK_IDX, EventReader, mv_read,
+                                                  reservation_overflows)
 from oasislmf.pytools.common.input_files import (occ_range, occ_get_date, occ_max_records_per_event, read_occurrence, read_periods,
                                                  read_quantile)
-from oasislmf.pytools.elt.stage import check_output_paths
 from oasislmf.pytools.plt import stage as plt_stage
 from oasislmf.pytools.plt.data import MPLT_dtype, QPLT_dtype, SPLT_dtype
 from oasislmf.pytools.utils import redirect_logging
@@ -490,31 +488,7 @@ def run(
         output_format (str): Output format extension. Defaults to "csv".
     """
     paths = {"splt": splt_output_file, "mplt": mplt_output_file, "qplt": qplt_output_file}
-    check_output_paths(paths.values(), output_format)
-
-    if run_dir is None:
-        run_dir = './work'
-
-    if not all(path is not None for path in paths.values()):
-        logger.warning("No output files specified")
-
-    with ExitStack() as stack:
-        if files_in == ["-"]:
-            files_in = None  # init_streams checks for None to read from sys.stdin.buffer
-
-        streams_in, (stream_source_type, stream_agg_type, len_sample) = init_streams_in(files_in, stack)
-        stage = stack.enter_context(plt_stage.PltStage(
-            run_dir,
-            stream_header(stream_source_type, stream_agg_type, len_sample),
-            splt=splt_output_file is not None,
-            mplt=mplt_output_file is not None,
-            qplt=qplt_output_file is not None,
-            output_format=output_format,
-            noheader=noheader,
-        ))
-        stage.start_chunk({out_type: path for out_type, path in paths.items() if path is not None})
-        stage.process_streams(streams_in)
-        stage.finish_chunk()
+    plt_stage.PltStage.run_command(run_dir, files_in, paths, output_format, noheader, logger)
 
 
 @redirect_logging(exec_name='pltpy')

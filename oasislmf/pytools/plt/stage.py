@@ -11,7 +11,9 @@ The occurrence index is set up once per stage: ``read_occurrence`` memory-maps t
 memory otherwise.
 
 The reader, its Numba kernels and ``read_input_files`` stay in ``manager``, where tests patch
-them; this module looks them up through the ``manager`` module at call time.
+them; this module looks them up through the ``manager`` module at call time. ``manager`` imports
+this module, so it is imported here as a module (``plt_manager``), which works whichever of the
+two is imported first.
 """
 from oasislmf.pytools.elt.stage import TableStage
 from oasislmf.pytools.plt import manager as plt_manager
@@ -38,7 +40,7 @@ class PltStage(TableStage):
     """
 
     out_types = ("splt", "mplt", "qplt")
-    headers = {"splt": SPLT_headers, "mplt": MPLT_headers, "qplt": QPLT_headers}
+    csv_headers = {"splt": SPLT_headers, "mplt": MPLT_headers, "qplt": QPLT_headers}
     fmts = {"splt": SPLT_fmt, "mplt": MPLT_fmt, "qplt": QPLT_fmt}
     dtypes = {"splt": SPLT_dtype, "mplt": MPLT_dtype, "qplt": QPLT_dtype}
 
