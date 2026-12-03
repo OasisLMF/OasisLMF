@@ -678,8 +678,138 @@ def write_summed_specials(byte_mv, cursor, item_specials, nb_buildings, loss_cor
 
 @njit(cache=True, inline='always')
 def run_code(run_code_starts, codes, item_j, k):
-    """The code ``(building - 1) * S + sample`` of entry ``k`` of an item's run of samples."""
-    return codes[run_code_starts[item_j] + k] if run_code_starts[item_j] >= 0 else k
+    """The code ``(building - 1) * S + sample`` of entry ``k`` of an item's run of samples.
+
+    A run that lists its codes starts at ``run_code_starts[item_j]`` in ``codes``. One that holds
+    every code in order from ``c`` has ``-1 - c`` there instead: -1 for a run from the first
+    building, less for a run from a later one (a window of buildings, see gulmc).
+    """
+    start = run_code_starts[item_j]
+    return codes[start + k] if start >= 0 else -1 - start + k
+
+
+@njit(cache=True, fastmath=True)
+def cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                    item_cursor, item_values):
+    """Cap a coverage's sample losses at its TIV, in place, across its items at each code (see write_losses).
+
+    The runs are merged by code: at each code, the items that have it, the others as 0. The specials
+    are capped separately, once.
+    """
+    n_items = run_offsets.shape[0]
+    for item_j in range(n_items):
+        item_cursor[item_j] = 0
+    while True:
+        code = -1
+        for item_j in range(n_items):
+            if item_cursor[item_j] < run_lengths[item_j]:
+                item_code = run_code(run_code_starts, codes, item_j, item_cursor[item_j])
+                if code < 0 or item_code < code:
+                    code = item_code
+        if code < 0:
+            break
+        for item_j in range(n_items):
+            item_values[item_j] = 0.
+            if (item_cursor[item_j] < run_lengths[item_j]
+                    and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
+                item_values[item_j] = sample_losses[run_offsets[item_j] + item_cursor[item_j]]
+        apply_alloc_rule(item_values[:n_items], alloc_rule, tiv)
+        for item_j in range(n_items):
+            if (item_cursor[item_j] < run_lengths[item_j]
+                    and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
+                sample_losses[run_offsets[item_j] + item_cursor[item_j]] = item_values[item_j]
+                item_cursor[item_j] += 1
+
+
+@njit(cache=True, fastmath=True)
+def add_run(sample_acc, sample_size, sample_losses, run_offset, run_length, run_code_starts, codes, item_j):
+    """Add an item's run of sample losses into ``sample_acc``, per sample, in building order.
+
+    How an item summed at source gets its samples. A run is whole buildings, so a run holding
+    every code starts at a sample 1 whatever its first code.
+    """
+    if run_code_starts[item_j] < 0:
+        # every code in order: building after building, a contiguous add the compiler
+        # vectorises across the samples
+        # (a step of at least 1: with S = 0 the run is empty, but range refuses a 0 step)
+        for building_start in range(run_offset, run_offset + run_length, max(sample_size, 1)):
+            for sample_idx in range(sample_size):
+                sample_acc[sample_idx] += sample_losses[building_start + sample_idx]
+    else:
+        # the codes ascend, so the building is recomputed only when a code leaves it
+        building_code = 0
+        for k in range(run_length):
+            code = run_code(run_code_starts, codes, item_j, k)
+            if code - building_code >= sample_size:
+                building_code = (code // sample_size) * sample_size
+            sample_acc[code - building_code] += sample_losses[run_offset + k]
+
+
+@njit(cache=True, fastmath=True)
+def write_item(event_id, item_id, packed_item, item_specials, loss_correlation, sample_size, loss_threshold,
+               sample_losses, run_offset, run_length, run_code_starts, codes, item_j, sample_acc, byte_mv, cursor):
+    """Write one item of a coverage (see write_losses): its buildings separate, or summed, from ``sample_acc`` (add_run).
+
+    Returns:
+        int: updated cursor.
+    """
+    cursor = mv_write_item_header(byte_mv, cursor, event_id, item_id)
+    # Unpack the signed count into an unsigned bound and a flag. The raw value must never reach
+    # a range(), which would silently iterate zero times and drop the item's buildings.
+    nb_buildings = abs(packed_item)
+
+    if packed_item < 0:
+        # Every building's analytics, then every building's samples. A building's specials
+        # encode to local - NUM_SPECIAL_SIDX * (b - 1), so they ascend as b FALLS, and the
+        # samples ascend as b rises: the item comes out ascending end to end, which is what
+        # the loss stream requires and what lets a repeated sidx be caught by a comparison.
+        # The analytic values do not vary by building, so this only reorders writes.
+        for b in range(nb_buildings, 0, -1):
+            cursor = write_packed_building_specials(byte_mv, cursor, item_specials, b, sample_size)
+        if loss_threshold > 0:
+            # a sample the run does not list lost 0, below the threshold: only the run's count.
+            # The codes ascend, so the building is recomputed only when a code leaves it.
+            building_i = 0
+            building_code = 0
+            for k in range(run_length):
+                loss = sample_losses[run_offset + k]
+                if loss >= loss_threshold:
+                    code = run_code(run_code_starts, codes, item_j, k)
+                    if code - building_code >= sample_size:
+                        building_i = code // sample_size
+                        building_code = building_i * sample_size
+                    cursor = mv_write_sidx_loss(byte_mv, cursor,
+                                                encode_sidx(building_i + 1, code - building_code + 1, sample_size),
+                                                loss)
+        else:
+            # every sample is written: entry `code` of a run holding every code (an item kept
+            # separate is computed whole, never a window of its buildings), otherwise the run's
+            # entry for it or 0
+            every_code = run_code_starts[item_j] < 0
+            k = 0
+            for building_i in range(nb_buildings):
+                for sample_idx in range(sample_size):
+                    code = building_i * sample_size + sample_idx
+                    loss = 0.
+                    if every_code:
+                        if code < run_length:
+                            loss = sample_losses[run_offset + code]
+                    elif k < run_length and run_code(run_code_starts, codes, item_j, k) == code:
+                        loss = sample_losses[run_offset + k]
+                        k += 1
+                    if loss >= loss_threshold:
+                        cursor = mv_write_sidx_loss(byte_mv, cursor, encode_sidx(building_i + 1, sample_idx + 1, sample_size), loss)
+    else:
+        # summed at source: an ordinary unpacked item covering all its buildings, each sample
+        # the sum of its buildings', added in building order (add_run)
+        cursor = write_summed_specials(byte_mv, cursor, item_specials, nb_buildings, loss_correlation)
+        for sample_idx in range(1, sample_size + 1):
+            loss = sample_acc[sample_idx - 1]
+            if loss >= loss_threshold:
+                cursor = mv_write_sidx_loss(byte_mv, cursor, sample_idx, loss)
+
+    # one delimiter terminates the whole (multi-building) item
+    return mv_write_sidx_loss(byte_mv, cursor, 0, 0)  # item delimiter
 
 
 @njit(cache=True, fastmath=True)
@@ -690,8 +820,8 @@ def write_losses(event_id, sample_size, loss_threshold, losses, item_ids, n_buil
 
     Each item's sample losses are a run in ``sample_losses``, ordered by code ``(building - 1) *
     S + sample`` (0-based building and sample). An item computed for every sample has every code
-    0 .. N * S - 1, implicit (``run_code_starts`` -1). Any other lists its codes in ``codes``: a
-    code it does not list lost nothing. So an item of N buildings costs its run, not N * S, except
+    0 .. N * S - 1, implicit (``run_code_starts`` -1, see run_code). Any other lists its codes in
+    ``codes``: a code it does not list lost nothing. So an item of N buildings costs its run, not N * S, except
     where the stream itself needs every sample (kept separate with no loss threshold).
 
     A single item multiplexes its N buildings into the sample dimension via ``encode_sidx``:
@@ -743,7 +873,7 @@ def write_losses(event_id, sample_size, loss_threshold, losses, item_ids, n_buil
         run_offsets (numpy.array[int64]): per item, where its run starts in ``sample_losses``.
         run_lengths (numpy.array[int64]): per item, the length of its run.
         run_code_starts (numpy.array[int64]): per item, where its run's codes start in ``codes``,
-          or -1 when its run holds every code in order.
+          or -1 when its run holds every code in order (see run_code).
         codes (numpy.array[int64]): the codes of the runs that list theirs, ascending per run.
         item_cursor (numpy.array[int64]): scratch, one per item.
         item_values (numpy.array[oasis_float]): scratch, one per item.
@@ -758,109 +888,14 @@ def write_losses(event_id, sample_size, loss_threshold, losses, item_ids, n_buil
     if alloc_rule != 0:
         for special in (TIV_IDX, MAX_LOSS_IDX, MEAN_IDX):
             apply_alloc_rule(losses[special], alloc_rule, tiv)
-        # the runs merged by code: at each code, the items that have it, the others as 0
-        for item_j in range(n_items):
-            item_cursor[item_j] = 0
-        while True:
-            code = -1
-            for item_j in range(n_items):
-                if item_cursor[item_j] < run_lengths[item_j]:
-                    item_code = run_code(run_code_starts, codes, item_j, item_cursor[item_j])
-                    if code < 0 or item_code < code:
-                        code = item_code
-            if code < 0:
-                break
-            for item_j in range(n_items):
-                item_values[item_j] = 0.
-                if (item_cursor[item_j] < run_lengths[item_j]
-                        and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
-                    item_values[item_j] = sample_losses[run_offsets[item_j] + item_cursor[item_j]]
-            apply_alloc_rule(item_values[:n_items], alloc_rule, tiv)
-            for item_j in range(n_items):
-                if (item_cursor[item_j] < run_lengths[item_j]
-                        and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
-                    sample_losses[run_offsets[item_j] + item_cursor[item_j]] = item_values[item_j]
-                    item_cursor[item_j] += 1
-
+        cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                        item_cursor, item_values)
     for item_j in range(n_items):
-        cursor = mv_write_item_header(byte_mv, cursor, event_id, item_ids[item_j])
-        # Unpack the signed count into an unsigned bound and a flag. The raw value must never reach
-        # a range(), which would silently iterate zero times and drop the item's buildings.
-        packed_item = n_buildings[item_j]
-        nb_buildings = abs(packed_item)
-        keep_separate = packed_item < 0
-        run_offset = run_offsets[item_j]
-        run_length = run_lengths[item_j]
-
-        if keep_separate:
-            # Every building's analytics, then every building's samples. A building's specials
-            # encode to local - NUM_SPECIAL_SIDX * (b - 1), so they ascend as b FALLS, and the
-            # samples ascend as b rises: the item comes out ascending end to end, which is what
-            # the loss stream requires and what lets a repeated sidx be caught by a comparison.
-            # The analytic values do not vary by building, so this only reorders writes.
-            for b in range(nb_buildings, 0, -1):
-                cursor = write_packed_building_specials(byte_mv, cursor, losses[:, item_j], b,
-                                                        sample_size)
-            if loss_threshold > 0:
-                # a sample the run does not list lost 0, below the threshold: only the run's count.
-                # The codes ascend, so the building is recomputed only when a code leaves it.
-                building_i = 0
-                building_code = 0
-                for k in range(run_length):
-                    loss = sample_losses[run_offset + k]
-                    if loss >= loss_threshold:
-                        code = run_code(run_code_starts, codes, item_j, k)
-                        if code - building_code >= sample_size:
-                            building_i = code // sample_size
-                            building_code = building_i * sample_size
-                        cursor = mv_write_sidx_loss(byte_mv, cursor,
-                                                    encode_sidx(building_i + 1, code - building_code + 1, sample_size),
-                                                    loss)
-            else:
-                # every sample is written: entry `code` of a run holding every code, otherwise the
-                # run's entry for it or 0
-                every_code = run_code_starts[item_j] < 0
-                k = 0
-                for building_i in range(nb_buildings):
-                    for sample_idx in range(sample_size):
-                        code = building_i * sample_size + sample_idx
-                        loss = 0.
-                        if every_code:
-                            if code < run_length:
-                                loss = sample_losses[run_offset + code]
-                        elif k < run_length and run_code(run_code_starts, codes, item_j, k) == code:
-                            loss = sample_losses[run_offset + k]
-                            k += 1
-                        if loss >= loss_threshold:
-                            cursor = mv_write_sidx_loss(byte_mv, cursor, encode_sidx(building_i + 1, sample_idx + 1, sample_size), loss)
-        else:
-            # summed at source: an ordinary unpacked item covering all its buildings, each sample
-            # the sum of its buildings', added in building order
-            cursor = write_summed_specials(byte_mv, cursor, losses[:, item_j], nb_buildings,
-                                           loss_correlation[item_j])
-            for sample_idx in range(sample_size):
-                sample_acc[sample_idx] = 0.
-            if run_code_starts[item_j] < 0:
-                # every code in order: building after building, a contiguous add the compiler
-                # vectorises across the samples
-                # (a step of at least 1: with S = 0 the run is empty, but range refuses a 0 step)
-                for building_start in range(run_offset, run_offset + run_length, max(sample_size, 1)):
-                    for sample_idx in range(sample_size):
-                        sample_acc[sample_idx] += sample_losses[building_start + sample_idx]
-            else:
-                # the codes ascend, so the building is recomputed only when a code leaves it
-                building_code = 0
-                for k in range(run_length):
-                    code = run_code(run_code_starts, codes, item_j, k)
-                    if code - building_code >= sample_size:
-                        building_code = (code // sample_size) * sample_size
-                    sample_acc[code - building_code] += sample_losses[run_offset + k]
-            for sample_idx in range(1, sample_size + 1):
-                loss = sample_acc[sample_idx - 1]
-                if loss >= loss_threshold:
-                    cursor = mv_write_sidx_loss(byte_mv, cursor, sample_idx, loss)
-
-        # one delimiter terminates the whole (multi-building) item
-        cursor = mv_write_sidx_loss(byte_mv, cursor, 0, 0)  # item delimiter
-
+        if n_buildings[item_j] >= 0:
+            sample_acc[:sample_size] = 0.
+            add_run(sample_acc, sample_size, sample_losses, run_offsets[item_j], run_lengths[item_j],
+                    run_code_starts, codes, item_j)
+        cursor = write_item(event_id, item_ids[item_j], n_buildings[item_j], losses[:, item_j], loss_correlation[item_j],
+                            sample_size, loss_threshold, sample_losses, run_offsets[item_j], run_lengths[item_j],
+                            run_code_starts, codes, item_j, sample_acc, byte_mv, cursor)
     return cursor

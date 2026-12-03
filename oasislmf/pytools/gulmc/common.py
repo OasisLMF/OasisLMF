@@ -61,11 +61,14 @@ listed_item_dtype = np.dtype([('item_i', np.int64), ('location', np.int64), ('sa
                               ('haz_slot', np.int64), ('kept_start', np.int64), ('kept_end', np.int64),
                               ('source', np.int64)], align=True)
 # - placement location, kept across events: its run of slots (its distinct blended areaperils), the
-#   event it was last listed for, its list and the last code an item reaches, and the draw stamp and
-#   first draw run that found it last
+#   event it was last found in, its list and the last code an item reaches, the draw stamp and first
+#   draw run that found it last, and the last position of the event's coverages it has an item in and
+#   the count of those items
 location_info_dtype = np.dtype([('slot_start', np.int64), ('slot_end', np.int64), ('stamp', np.int64),
                                 ('list_start', np.int64), ('list_end', np.int64), ('code_end', np.int64),
-                                ('run_stamp', np.int64), ('run_first', np.int64)], align=True)
+                                ('run_stamp', np.int64), ('run_first', np.int64), ('last_position', np.int64),
+                                ('n_items', np.int64)],
+                               align=True)
 # - (location, blended areaperil) slot: its blend, the event it was last read in, and the group of an
 #   item reading it then, whose hazard list names the blend's areaperils with hazard
 location_slot_dtype = np.dtype([('blend', np.int64), ('stamp', np.int64), ('group', np.int64)], align=True)
@@ -148,6 +151,14 @@ gulmc_compute_info_type = nb.from_dtype(np.dtype([
     ('cursor', np.int64),
     ('coverage_i', oasis_int),  # last_processed_coverage_ids_idx
     ('coverage_n', oasis_int),
+    # The batch being computed: coverages [batch_start, coverage_end) and, of their batch_buildings
+    # buildings (counted from each location's first), those in [window_start, window_end). The whole
+    # event in one window, unless prepare_event_samples splits it to bound its memory.
+    ('batch_start', oasis_int),
+    ('coverage_end', oasis_int),
+    ('batch_buildings', np.int64),
+    ('window_start', np.int64),
+    ('window_end', np.int64),
     # Resume point WITHIN coverage_i, so a buffer flush need not fall on a coverage boundary:
     # item_j is the next item of that coverage to process, building_b how many of its buildings
     # have already been emitted (0 = none, so the item header is still to be written). Both are

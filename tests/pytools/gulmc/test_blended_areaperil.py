@@ -19,10 +19,12 @@ import pandas as pd
 import pytest
 
 from oasislmf.pytools.common.blended_areaperil import read_csv, validate
+from oasislmf.pytools.common.data import correlations_dtype
 from oasislmf.pytools.common.event_stream import MEAN_IDX, STD_DEV_IDX
 from oasislmf.pytools.getmodel.common import FootprintHeader
 from oasislmf.pytools.converters.bintocsv.manager import bintocsv
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
+from oasislmf.pytools.gulmc import manager as gulmc_manager
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
 from oasislmf.pytools.gulmc.structure import create_gulmc_structure
 from oasislmf.utils.exceptions import OasisException
@@ -90,11 +92,12 @@ def placed_on(items, areaperil_id):
     return [(i, c, areaperil_id if ap in (BLENDED, BLENDED_2) else ap, loc, b) for i, c, ap, loc, b in items]
 
 
-def gul_losses(run_dir, sample_size=SAMPLES, effective_damageability=False, **kwargs):
+def gul_losses(run_dir, sample_size=SAMPLES, effective_damageability=False, alloc_rule=0, loss_threshold=0., debug=0,
+               **kwargs):
     """Run gulmc on ``run_dir`` and return its losses indexed by (event_id, item_id, sidx)."""
     out = run_dir / 'gul.bin'
     run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
-              sample_size=sample_size, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2,
+              sample_size=sample_size, loss_threshold=loss_threshold, alloc_rule=alloc_rule, debug=debug, random_generator=2,
               ignore_correlation=False, effective_damageability=effective_damageability, **kwargs)
     return read_gul_stream(out)[2].set_index(['event_id', 'item_id', 'sidx'])['loss']
 
@@ -530,6 +533,80 @@ def test_a_location_must_place_all_its_items_by_one_scheme(tmp_path, second_weig
              blend_rows(list(zip(second_weights, (A, B))), blended_id=BLENDED_2, scheme=2, placement_ids=[10, 11])]
     with pytest.raises(OasisException, match='same placement scheme'):
         gul_losses(write_model(tmp_path / 'blended', items, blend))
+
+
+LISTED_A_LITTLE_AT_A_TIME = {
+    'summed': {},
+    'summed alloc 1': {'alloc_rule': 1},
+    'summed loss threshold': {'loss_threshold': 0.01},
+    'kept separate': {'separate': True},
+    'debug': {'debug': 1, 'separate': True},  # debug keeps every item's buildings separate
+    'location 3 from building 2, alloc 1': {'later_building': True, 'alloc_rule': 1},
+}
+
+
+@pytest.mark.parametrize('shared', ['none', 'damage', 'hazard'], ids=['groups per location', 'one damage group',
+                                                                      'one hazard group'])
+@pytest.mark.parametrize('variant', LISTED_A_LITTLE_AT_A_TIME.values(), ids=LISTED_A_LITTLE_AT_A_TIME.keys())
+def test_an_event_listed_a_little_at_a_time_loses_the_same(tmp_path, monkeypatch, shared, variant):
+    """An event whose sparse samples are listed in batches and windows writes the same stream as in one.
+
+    A budget of 1 byte makes every segment its own batch, listed a building at a time unless an item
+    must be computed whole: one writing its buildings separately, or one not starting at its
+    location's first building. Location 1 has a dependent coverage, which must stay with its source.
+    Each location has an item placed directly on a cell, of 2 buildings, drawn as full blocks; its
+    sparse items' buildings 3 to 5 are drawn as partial blocks, so a damage or hazard group shared by
+    every location lists the sparse items of an event in one batch.
+    """
+    separate = variant.get('separate', False)
+    later = variant.get('later_building', False)
+    run_options = {'alloc_rule': variant.get('alloc_rule', 0), 'loss_threshold': variant.get('loss_threshold', 0.),
+                   'debug': variant.get('debug', 0)}
+    building_3 = 2 if later else 1
+    items = [(1, 1, BLENDED, 1, 1), (2, 2, BLENDED, 1, 1), (3, 3, A, 1, 1),
+             (4, 4, BLENDED, 2, 1), (5, 5, BLENDED_2, 2, 1),
+             (6, 6, BLENDED, 3, building_3), (7, 7, B, 3, building_3)]
+    blend = [blend_rows([(3, A), (1, B)]), blend_rows([(3, B), (1, A)], blended_id=BLENDED_2)]
+    run_dir = with_conditional_dependency(write_model(tmp_path / 'model', items, blend, dependent_to_source={2: 1}), 2)
+    # the damage groups are per location (write_model), the hazard groups one (write_correlations)
+    if shared == 'damage':
+        model_items = pd.read_csv(run_dir / 'input' / 'items.csv')
+        model_items['group_id'] = 1
+        model_items.to_csv(run_dir / 'input' / 'items.csv', index=False)
+    if shared != 'hazard':
+        correlations = np.fromfile(run_dir / 'input' / 'correlations.bin', dtype=correlations_dtype)
+        correlations['hazard_group_id'] = [location for _, _, _, location, _ in items]
+        correlations.tofile(run_dir / 'input' / 'correlations.bin')
+        pd.DataFrame({k: correlations[k] for k in correlations.dtype.names}).to_csv(run_dir / 'input' / 'correlations.csv',
+                                                                                    index=False)
+    sign = -1 if separate else 1
+    set_coverage_buildings(run_dir / 'input', [sign * n for n in [5, 5, 2, 5, 5, 5, 2]],
+                           item_to_coverage=[1, 2, 3, 4, 5, 6, 7])
+
+    gul_losses(run_dir, **run_options)
+    in_one = (run_dir / 'gul.bin').read_bytes()
+
+    prepare = gulmc_manager.prepare_event_samples
+    batches = {}  # per event, its batches with sparse items
+    windowed = False
+
+    def counted(compute_info, coverages, coverage_ids, compute_depth, coverage_source_id, items_event_data, *args):
+        nonlocal windowed
+        result = prepare(compute_info, coverages, coverage_ids, compute_depth, coverage_source_id, items_event_data, *args)
+        windowed = windowed or compute_info['window_start'] > 0
+        for position in range(compute_info['batch_start'], compute_info['coverage_end']):
+            coverage = coverages[coverage_ids[position]]
+            if (items_event_data[coverage['start_items']: coverage['start_items'] + coverage['cur_items']]['listed'] >= 0).any():
+                batches.setdefault(int(compute_info['event_id']), set()).add(int(compute_info['batch_start']))
+        return result
+
+    monkeypatch.setattr(gulmc_manager, 'prepare_event_samples', counted)
+    monkeypatch.setattr(gulmc_manager, 'SAMPLE_BATCH_BYTES', 1)
+    gul_losses(run_dir, **run_options)
+    assert (run_dir / 'gul.bin').read_bytes() == in_one
+    split = any(len(event_batches) > 1 for event_batches in batches.values())
+    assert split == (shared == 'none'), "a location, and an rng group with partial blocks, is listed in one batch"
+    assert windowed != separate, "summed items are listed in windows of buildings, separate ones whole"
 
 
 def test_every_blended_item_needs_its_location(tmp_path):

@@ -31,8 +31,9 @@ from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STR
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.gul.common import MAX_LOSS_IDX, CHANCE_OF_LOSS_IDX, TIV_IDX, STD_DEV_IDX, MEAN_IDX, NUM_IDX
-from oasislmf.pytools.gul.core import (compute_mean_loss, get_gul, accumulate_hermite_coeffs_into, loss_correlation, HERMITE_TERMS)
-from oasislmf.pytools.gul.manager import write_losses, adjust_byte_mv_size
+from oasislmf.pytools.gul.core import (apply_alloc_rule, compute_mean_loss, get_gul, accumulate_hermite_coeffs_into, loss_correlation,
+                                       HERMITE_TERMS)
+from oasislmf.pytools.gul.manager import add_run, adjust_byte_mv_size, cap_sample_runs, write_item
 from oasislmf.pytools.gul.random import (generate_correlated_hash_vector, generate_hash,
                                          generate_hash_hazard, fill_norm_row, get_corr_rval_norm,
                                          get_random_generator, to_norm_space,
@@ -575,6 +576,9 @@ def run(run_dir,
         areaperil_j_to_Nhaz_bins = np.empty(max_areaperils_per_item, dtype=np.int64)
         areaperil_j_to_member_block = np.empty(max_areaperils_per_item, dtype=np.int32)
 
+        # per item summed at source, its samples added up over its buildings (see the core): a row per
+        # item of the coverage, or of the batch when it is computed a window of buildings at a time
+        item_sums = np.empty((max_items_per_coverage, max(sample_size, 1)), dtype=np.float64)
         # prepare_event_samples' arrays, kept across events and grown to the largest
         sample_workspace = new_sample_workspace(1024) if list_item_samples else None
         # its per-location tables and scratch
@@ -757,26 +761,6 @@ def run(run_dir,
                         to_norm_space(damage_eps_ij, norm_inv_parameters['x_min'], norm_inv_parameters['inv_factor'],
                                       norm_inv_cdf)
 
-                if list_item_samples:
-                    sample_workspace, event_sample_losses_size = prepare_event_samples(
-                        compute_info, coverages, compute, compute_depth, coverage_source_id,
-                        items_event_data, items, item_mixed_cdf_groups,
-                        haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
-                        mixed_cdf_group_areaperil_ja_offsets,
-                        blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets,
-                        blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements,
-                        placement_item_ind, placement_item_locations, placement_item_code_starts,
-                        placement_location_ja_offsets, placement_location_ja_placements,
-                        placement_location_ja_code_offsets, placement_location_ja_codes,
-                        sample_size, vuln_seeds, vuln_rndms_base, rng_index,
-                        haz_seeds, haz_rndms_base, hazard_rng_index, event_tag, location_state, sample_workspace)
-                    listed_samples = sample_workspace.listed_samples
-                    sample_values = sample_workspace.sample_values
-                    kept_samples = sample_workspace.kept_samples
-                    listed_items = sample_workspace.listed_items
-                    if event_sample_losses_size > sample_losses.shape[0]:
-                        sample_losses = np.zeros(event_sample_losses_size, dtype=oasis_float)
-
                 # Invalidate the cdf cache for the new event without touching mixed_cdf_cache_tag, whose
                 # size is the number of mixed cdf groups of the portfolio: a cached cdf is valid only while
                 # mixed_cdf_cache_ctr - tag <= n_mixed_cdf_slots, so advancing the counter by that many
@@ -790,117 +774,150 @@ def run(run_dir,
                     if needs_hermite:
                         mixed_cdf_hermite = np.zeros((n_cdf_keys, 2, HERMITE_TERMS), dtype=np.float64)
 
-                processing_done = False
                 logger.info(f"event {event_ids[0]} STARTED")
-                while not processing_done:
-                    resume_point_before = int(compute_info['coverage_i'])
-                    try:
-                        processing_done = compute_event_losses(
-                            compute_info,
-                            coverages,
-                            compute,
-                            items_event_data,
-                            items,
-                            item_mixed_cdf_groups,
-                            mixed_cdf_group_areaperil_ja_offsets,
-                            mixed_cdf_group_is_direct,
-                            mixed_cdf_group_areaperil_ja_member_blocks,
-                            mixed_cdf_group_areaperil_ja_areaperil_idxs,
-                            areaperil_haz_arr_i,
-                            fp_event_rps,
-                            haz_group_areaperils,
-                            haz_group_areaperil_cells,
-                            mixed_cdf_group_haz_start,
-                            mixed_cdf_group_haz_end,
-                            blended_areaperil_ja_offsets,
-                            blended_areaperil_ja_probabilities,
-                            mixed_cdf_cache_tag,
-                            mixed_cdf_cache,
-                            mixed_cdf_cache_nbins,
-                            mixed_cdf_hermite,
-                            max_areaperils_per_item,
-                            sample_size,
-                            haz_pdf,
-                            fp_haz_arr_ptr,
-                            vuln_cdf,
-                            vuln_cdf_lengths,
-                            cond_cdf,
-                            cond_cdf_lengths,
-                            vuln_member_ja_offsets,
-                            vuln_member_ja_rows,
-                            vuln_member_ja_weights,
-                            damage_bins,
-                            losses,
-                            vuln_adj,
-                            haz_eps_ij,
-                            damage_eps_ij,
-                            norm_inv_parameters,
-                            norm_inv_cdf,
-                            norm_cdf,
-                            vuln_z_unif,
-                            haz_z_unif,
-                            byte_mv,
-                            dynamic_footprint,
-                            intensity_bin_peril_ids,
-                            intensity_bins,
-                            sample_losses,
-                            loss_correlation_by_item,
-                            hermite_coeffs,
-                            vuln_rndms_base,
-                            haz_rndms_base,
-                            vuln_rndms_norm,
-                            vuln_rndms_norm_done,
-                            haz_rndms_norm,
-                            haz_rndms_norm_done,
-                            vuln_seeds,
-                            haz_seeds,
-                            vuln_draw_scratch,
-                            haz_draw_scratch,
-                            perm_scratch,
-                            listed_samples,
-                            sample_values,
-                            kept_samples,
-                            listed_items,
-                            blended_areaperil_placement_ja_offsets,
-                            blended_areaperil_placement_ja_areaperil_j,
-                            bin_slot,
-                            areaperil_j_live,
-                            areaperil_j_stamp,
-                            areaperil_j_to_haz_start,
-                            areaperil_j_to_Nhaz_bins,
-                            areaperil_j_to_member_block,
-                            coverage_has_dependents,
-                            compute_depth,
-                            source_damage_bin_stack,
-                            source_eff_damage_cdf_stack,
-                            source_eff_damage_cdf_len_stack,
-                        )
-                    except Exception:
-                        data = {
-                            "event_id": event_ids[0]
-                        }
-                        with open("event_error.json", "w") as f:
-                            json.dump(data, f, default=str)
+                if list_item_samples:
+                    event_plan = plan_event_locations(
+                        compute_info, coverages, compute, items_event_data, items, item_mixed_cdf_groups,
+                        haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
+                        mixed_cdf_group_areaperil_ja_offsets,
+                        blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets,
+                        blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements,
+                        placement_item_ind, placement_item_locations, placement_item_code_starts,
+                        placement_location_ja_offsets, placement_location_ja_placements,
+                        placement_location_ja_code_offsets, placement_location_ja_codes,
+                        sample_size, rng_index, hazard_rng_index, event_tag, location_state)
+                # the event's coverages in batches, each in windows of buildings: one of each, unless
+                # its sparse samples take more memory than a batch aims at (see plan_batch)
+                while True:
+                    if list_item_samples:
+                        sample_workspace, event_sample_losses_size, sum_rows = prepare_event_samples(
+                            compute_info, coverages, compute, compute_depth, coverage_source_id, items_event_data,
+                            event_plan, placement_item_ind, placement_item_locations, placement_item_code_starts,
+                            sample_size, vuln_seeds, vuln_rndms_base, rng_index, haz_seeds, haz_rndms_base,
+                            hazard_rng_index, location_state, sample_workspace, SAMPLE_BATCH_BYTES)
+                        listed_samples = sample_workspace.listed_samples
+                        sample_values = sample_workspace.sample_values
+                        kept_samples = sample_workspace.kept_samples
+                        listed_items = sample_workspace.listed_items
+                        if event_sample_losses_size > sample_losses.shape[0]:
+                            sample_losses = np.zeros(event_sample_losses_size, dtype=oasis_float)
+                        if sum_rows > item_sums.shape[0]:
+                            item_sums = np.empty((sum_rows, item_sums.shape[1]), dtype=item_sums.dtype)
 
-                        logger.error(f"event id={event_ids[0]} failed in summary")
-                        raise
-                    # A call that asks to be resumed must have advanced the resume point. It
-                    # only stops because the buffer is full, and the buffer is empty on entry, so
-                    # if it stops at the same place it will keep stopping there -- an infinite
-                    # loop with no error. Note it is the RESUME POINT that has to move, not the
-                    # cursor: a resume that restarts an item re-emits the same blocks forever and
-                    # writes plenty while never finishing. The sizing in reconstruct_coverages
-                    # makes this unreachable today; the check turns a future violation of that
-                    # into a failure rather than a hang.
-                    if not processing_done and int(compute_info['coverage_i']) <= resume_point_before:
-                        raise RuntimeError(
-                            f"gulmc made no progress on event {compute_info['event_id']}: it asked "
-                            f"to resume at coverage {int(compute_info['coverage_i'])}, no further "
-                            f"on than the {resume_point_before} it started from, having written "
-                            f"{compute_info['cursor']} bytes into a {byte_mv.shape[0]} byte "
-                            f"buffer, which must hold the largest coverage whole.")
-                    # write the losses to the output stream
-                    write_mv_to_stream(stream_out, byte_mv, compute_info['cursor'])
+                    processing_done = False
+                    while not processing_done:
+                        resume_point_before = int(compute_info['coverage_i'])
+                        try:
+                            processing_done = compute_event_losses(
+                                compute_info,
+                                coverages,
+                                compute,
+                                items_event_data,
+                                items,
+                                item_mixed_cdf_groups,
+                                mixed_cdf_group_areaperil_ja_offsets,
+                                mixed_cdf_group_is_direct,
+                                mixed_cdf_group_areaperil_ja_member_blocks,
+                                mixed_cdf_group_areaperil_ja_areaperil_idxs,
+                                areaperil_haz_arr_i,
+                                fp_event_rps,
+                                haz_group_areaperils,
+                                haz_group_areaperil_cells,
+                                mixed_cdf_group_haz_start,
+                                mixed_cdf_group_haz_end,
+                                blended_areaperil_ja_offsets,
+                                blended_areaperil_ja_probabilities,
+                                mixed_cdf_cache_tag,
+                                mixed_cdf_cache,
+                                mixed_cdf_cache_nbins,
+                                mixed_cdf_hermite,
+                                max_areaperils_per_item,
+                                sample_size,
+                                haz_pdf,
+                                fp_haz_arr_ptr,
+                                vuln_cdf,
+                                vuln_cdf_lengths,
+                                cond_cdf,
+                                cond_cdf_lengths,
+                                vuln_member_ja_offsets,
+                                vuln_member_ja_rows,
+                                vuln_member_ja_weights,
+                                damage_bins,
+                                losses,
+                                vuln_adj,
+                                haz_eps_ij,
+                                damage_eps_ij,
+                                norm_inv_parameters,
+                                norm_inv_cdf,
+                                norm_cdf,
+                                vuln_z_unif,
+                                haz_z_unif,
+                                byte_mv,
+                                dynamic_footprint,
+                                intensity_bin_peril_ids,
+                                intensity_bins,
+                                sample_losses,
+                                loss_correlation_by_item,
+                                hermite_coeffs,
+                                vuln_rndms_base,
+                                haz_rndms_base,
+                                vuln_rndms_norm,
+                                vuln_rndms_norm_done,
+                                haz_rndms_norm,
+                                haz_rndms_norm_done,
+                                vuln_seeds,
+                                haz_seeds,
+                                vuln_draw_scratch,
+                                haz_draw_scratch,
+                                perm_scratch,
+                                listed_samples,
+                                sample_values,
+                                kept_samples,
+                                listed_items,
+                                blended_areaperil_placement_ja_offsets,
+                                blended_areaperil_placement_ja_areaperil_j,
+                                bin_slot,
+                                areaperil_j_live,
+                                areaperil_j_stamp,
+                                areaperil_j_to_haz_start,
+                                areaperil_j_to_Nhaz_bins,
+                                areaperil_j_to_member_block,
+                                coverage_has_dependents,
+                                compute_depth,
+                                source_damage_bin_stack,
+                                source_eff_damage_cdf_stack,
+                                source_eff_damage_cdf_len_stack,
+                                item_sums,
+                            )
+                        except Exception:
+                            data = {
+                                "event_id": event_ids[0]
+                            }
+                            with open("event_error.json", "w") as f:
+                                json.dump(data, f, default=str)
+
+                            logger.error(f"event id={event_ids[0]} failed in summary")
+                            raise
+                        # A call that asks to be resumed must have advanced the resume point. It
+                        # only stops because the buffer is full, and the buffer is empty on entry, so
+                        # if it stops at the same place it will keep stopping there -- an infinite
+                        # loop with no error. Note it is the RESUME POINT that has to move, not the
+                        # cursor: a resume that restarts an item re-emits the same blocks forever and
+                        # writes plenty while never finishing. The sizing in reconstruct_coverages
+                        # makes this unreachable today; the check turns a future violation of that
+                        # into a failure rather than a hang.
+                        if not processing_done and int(compute_info['coverage_i']) <= resume_point_before:
+                            raise RuntimeError(
+                                f"gulmc made no progress on event {compute_info['event_id']}: it asked "
+                                f"to resume at coverage {int(compute_info['coverage_i'])}, no further "
+                                f"on than the {resume_point_before} it started from, having written "
+                                f"{compute_info['cursor']} bytes into a {byte_mv.shape[0]} byte "
+                                f"buffer, which must hold the largest coverage whole.")
+                        # write the losses to the output stream
+                        write_mv_to_stream(stream_out, byte_mv, compute_info['cursor'])
+                    if (compute_info['coverage_i'] >= compute_info['coverage_n']
+                            and compute_info['window_end'] >= compute_info['batch_buildings']):
+                        break
 
                 logger.info(f"event {event_ids[0]} DONE")
 
@@ -1660,7 +1677,7 @@ def _compute_event_losses_core(compute_info,
                                run_code_starts,
                                item_cursor,
                                item_values,
-                               sample_acc):
+                               item_sums):
     """Body of compute_event_losses, compiled without the numba runtime (``_nrt=False``).
 
     Without the runtime numba emits no NRT incref/decref at all, which removes the per-item
@@ -1688,10 +1705,22 @@ def _compute_event_losses_core(compute_info,
 
     # we process at least one full coverage at a time, so when we write to stream, we write the whole buffer
     compute_info['cursor'] = 0
+    # The batch's window of buildings (see plan_batch). Each window computes its buildings and adds the
+    # summed items' samples to their item_sums row; the last writes. With several windows a
+    # coverage's rows outlive it, one per item of the batch, else they are reused.
+    window_start = compute_info['window_start']
+    window_end = compute_info['window_end']
+    first_window = window_start == 0
+    last_window = window_end >= compute_info['batch_buildings']
+    several_windows = not (first_window and last_window)
+    sums_base = 0
+    if several_windows:
+        for position in range(compute_info['batch_start'], compute_info['coverage_i']):
+            sums_base += coverages[coverage_ids[position]]['cur_items']
 
     # loop through all the coverages that remain to be computed. `compute` is in DFS order — a
     # root (compute_depth == 0) is followed by its subtree — so a source precedes its dependents.
-    for coverage_i in range(compute_info['coverage_i'], compute_info['coverage_n']):
+    for coverage_i in range(compute_info['coverage_i'], compute_info['coverage_end']):
         coverage_id = coverage_ids[coverage_i]
         coverage = coverages[coverage_id]
         depth = compute_depth[coverage_i]
@@ -1708,7 +1737,7 @@ def _compute_event_losses_core(compute_info,
         # Bailing here can land inside a dependency subtree, which is sound: a flush only writes
         # bytes out, and the stacks a dependent reads (source_damage_bin_stack,
         # source_eff_damage_cdf_stack) are caller-owned and outlive the call.
-        if compute_info['cursor'] + Nitems * compute_info['max_bytes_per_item'] > byte_mv.shape[0]:
+        if last_window and compute_info['cursor'] + Nitems * compute_info['max_bytes_per_item'] > byte_mv.shape[0]:
             compute_info['item_stamp'] = item_stamp
             return False
 
@@ -1957,10 +1986,14 @@ def _compute_event_losses_core(compute_info,
                         # its source's kept samples, ascending like its own, with their damage bins
                         source_k = listed_items[listed_items[listed]['source']]['kept_start']
                         source_end = listed_items[listed_items[listed]['source']]['kept_end']
-                else:
-                    run_lengths[item_j] = n_buildings * sample_size
-                building_i = 0
-                while (sample_k < sample_end) if sparse else (building_i < n_buildings):
+                # any other item's runs are its buildings in the window, every code from the first's
+                first_building = min(n_buildings, window_start)
+                building_end = min(n_buildings, window_end)
+                building_i = first_building
+                if not sparse:
+                    run_lengths[item_j] = (building_end - first_building) * sample_size
+                    run_code_starts[item_j] = -1 - first_building * sample_size
+                while (sample_k < sample_end) if sparse else (building_i < building_end):
                     # a base row is in uniform space unless a correlated item's group row is taken below
                     vuln_is_norm = False
                     haz_is_norm = False
@@ -2038,7 +2071,7 @@ def _compute_event_losses_core(compute_info,
                             haz_base = haz_draw_scratch
                         # this building's slice of the bin stack, same (b - 1) * S + (s - 1) encoding as a
                         # packed sidx: building b of a dependent is driven by building b of its source
-                        out_start = run_offset + building_i * sample_size
+                        out_start = run_offset + (building_i - first_building) * sample_size
                         bin_off = building_i * sample_size
                         if store_source_bin:
                             src_bin_out = source_damage_bin_stack[depth, item_j, bin_off: bin_off + sample_size]
@@ -2090,28 +2123,31 @@ def _compute_event_losses_core(compute_info,
 
             run_offset += run_lengths[item_j]
 
-        # write the losses to the output memoryview. A zero-TIV coverage (an uninsured dependency
-        # source) yields zero losses and is written like any other — not special-cased.
-        compute_info['cursor'] = write_losses(
-            compute_info['event_id'],
-            sample_size,
-            compute_info['loss_threshold'],
-            losses[:, :Nitems],
-            items_event_data[coverage['start_items']: coverage['start_items'] + Nitems]['item_id'],
-            items_event_data[coverage['start_items']: coverage['start_items'] + Nitems]['packed_buildings'],
-            loss_correlation_by_item[:Nitems],
-            compute_info['alloc_rule'],
-            tiv,
-            sample_losses,
-            run_offsets[:Nitems],
-            run_lengths[:Nitems],
-            run_code_starts[:Nitems],
-            kept_codes,
-            item_cursor,
-            item_values,
-            sample_acc,
-            byte_mv,
-            compute_info['cursor'])
+        # Cap the window's samples, add the summed items' to their sums, and in the last window write
+        # the coverage. A zero-TIV coverage (an uninsured dependency source) yields zero losses and is
+        # written like any other -- not special-cased.
+        coverage_items = items_event_data[coverage['start_items']: coverage['start_items'] + Nitems]
+        if compute_info['alloc_rule'] != 0:
+            cap_sample_runs(compute_info['alloc_rule'], tiv, sample_losses, run_offsets[:Nitems], run_lengths[:Nitems],
+                            run_code_starts[:Nitems], kept_codes, item_cursor, item_values)
+        for item_j in range(Nitems):
+            if coverage_items[item_j]['packed_buildings'] >= 0:
+                if first_window:
+                    item_sums[sums_base + item_j, :] = 0.
+                add_run(item_sums[sums_base + item_j], sample_size, sample_losses, run_offsets[item_j], run_lengths[item_j],
+                        run_code_starts, kept_codes, item_j)
+        if last_window:
+            if compute_info['alloc_rule'] != 0:
+                for special in (TIV_IDX, MAX_LOSS_IDX, MEAN_IDX):
+                    apply_alloc_rule(losses[special, :Nitems], compute_info['alloc_rule'], tiv)
+            for item_j in range(Nitems):
+                compute_info['cursor'] = write_item(
+                    compute_info['event_id'], coverage_items[item_j]['item_id'], coverage_items[item_j]['packed_buildings'],
+                    losses[:, item_j], loss_correlation_by_item[item_j], sample_size, compute_info['loss_threshold'],
+                    sample_losses, run_offsets[item_j], run_lengths[item_j], run_code_starts, kept_codes, item_j,
+                    item_sums[sums_base + item_j], byte_mv, compute_info['cursor'])
+        if several_windows:
+            sums_base += Nitems
 
         # register that another `coverage_id` has been processed
         compute_info['coverage_i'] += 1
@@ -2198,7 +2234,8 @@ def compute_event_losses(compute_info,
                          compute_depth,
                          source_damage_bin_stack,
                          source_eff_damage_cdf_stack,
-                         source_eff_damage_cdf_len_stack):
+                         source_eff_damage_cdf_len_stack,
+                         item_sums):
     """Compute ground-up losses for all coverages in a single event.
 
     Iterates over coverages and their items. Each item reports the effective damage cdf of its
@@ -2329,6 +2366,9 @@ def compute_event_losses(compute_info,
           cdfs, the effective-damageability counterpart of the sampled bins.
         source_eff_damage_cdf_len_stack (np.array[int64]): valid length of each entry of
           ``source_eff_damage_cdf_stack``.
+        item_sums (np.array[float64]): (rows, S): per item summed at source, its samples added up over
+          its buildings, a row per item of the batch's coverages when the batch has several windows
+          (kept from one to the next), otherwise per item of the coverage.
         listed_samples (np.array[listed_sample_dtype]): the blended locations' listed samples (code and
           placement), ascending per location; a sparse item's run is ``[sample_start, sample_end)``
           of its ``listed_items`` record.
@@ -2412,7 +2452,6 @@ def compute_event_losses(compute_info,
     run_code_starts = np.empty(max_items, dtype=np.int64)
     item_cursor = np.empty(max_items, dtype=np.int64)
     item_values = np.empty(max_items, dtype=oasis_float)
-    sample_acc = np.empty(max(sample_size, 1), dtype=np.float64)
 
     return _compute_event_losses_core(compute_info,
                                       coverages,
@@ -2519,7 +2558,7 @@ def compute_event_losses(compute_info,
                                       run_code_starts,
                                       item_cursor,
                                       item_values,
-                                      sample_acc)
+                                      item_sums)
 
 
 @nb.njit(cache=True, fastmath=True)
@@ -2975,6 +3014,17 @@ def reconstruct_coverages(compute_info,
 
     compute_info['coverage_i'] = 0
     compute_info['coverage_n'] = compute_i
+    # the event as one batch in one window, unless prepare_event_samples splits it
+    batch_buildings = 0
+    for position in range(compute_i):
+        coverage = coverages[compute[position]]
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
+            batch_buildings = max(batch_buildings, abs(items_event_data[item_i]['packed_buildings']))
+    compute_info['batch_start'] = 0
+    compute_info['coverage_end'] = compute_i
+    compute_info['batch_buildings'] = batch_buildings
+    compute_info['window_start'] = 0
+    compute_info['window_end'] = batch_buildings
 
     # The buffer has to hold one whole coverage, since a coverage is emitted whole, but not a
     # whole dependency subtree: a flush may fall between the coverages of a subtree.
@@ -3020,6 +3070,15 @@ if __name__ == '__main__':
 
 RADIX_MAX_BITS = 16  # the widest radix digit: a histogram of 65536 counts
 
+# a batch's memory (see plan_batch) per sample loss (compute_event_losses' sample_losses), per summed
+# sample (item_sums), per kept sample (kept_samples, sample_values) and per listed sample
+# (listed_samples and its two sort buffers), and what a batch aims at
+LOSS_SAMPLE_BYTES = np.dtype(oasis_float).itemsize
+SUM_SAMPLE_BYTES = np.dtype(np.float64).itemsize
+KEPT_SAMPLE_BYTES = kept_sample_dtype.itemsize + sample_value_dtype.itemsize
+LISTED_SAMPLE_BYTES = listed_sample_dtype.itemsize + np.dtype(np.int64).itemsize + np.dtype(np.int32).itemsize
+SAMPLE_BATCH_BYTES = 1 << 30
+
 # prepare_event_samples' arrays, kept across events and grown to the largest (see
 # new_sample_workspace): the record arrays of listed_sample_dtype, sample_value_dtype,
 # kept_sample_dtype and listed_item_dtype, and the radix sort's scratch
@@ -3031,6 +3090,15 @@ SampleWorkspace = namedtuple('SampleWorkspace', ['listed_samples', 'sample_value
 # placement item's slot, and the event's locations
 LocationState = namedtuple('LocationState', ['location_info', 'location_slots', 'placement_item_slots',
                                              'event_locations'])
+
+# an event's blended locations and where their samples can lose (see plan_event_locations): the
+# locations by last position, each a run of placement_offsets over its placements with hazard (their
+# placement_location_ja positions, into placement_ids and code_offsets, which index codes); per
+# position, the last position a batch reaching it must include, its items' buildings and whether one
+# must be computed whole; per rng group, the buildings drawn as full blocks
+EventPlan = namedtuple('EventPlan', ['locations', 'last_positions', 'placement_offsets', 'placements', 'placement_ids',
+                                     'code_offsets', 'codes', 'position_reach', 'position_buildings', 'position_whole',
+                                     'vuln_full', 'haz_full'])
 
 
 @nb.njit(cache=True)
@@ -3103,127 +3171,156 @@ def sort_codes(codes, payload, start, end, max_code, code_buf, payload_buf, coun
 
 
 @nb.njit(cache=True)
-def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, coverage_source_id,
-                          items_event_data, items, item_mixed_cdf_groups,
-                          haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
-                          mixed_cdf_group_areaperil_ja_offsets,
-                          blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets,
-                          blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements,
-                          placement_item_ind, placement_item_locations, placement_item_code_starts,
-                          placement_location_ja_offsets, placement_location_ja_placements,
-                          placement_location_ja_code_offsets, placement_location_ja_codes,
-                          sample_size, vuln_seeds, vuln_rndms_base, n_vuln_rng,
-                          haz_seeds, haz_rndms_base, n_haz_rng, event_tag, location_state, workspace):
-    """List the samples of the event's blended locations that can lose, with their base random values.
+def first_code_at_least(codes, start, end, code):
+    """The first position in ``codes[start:end]`` (ascending) holding ``code`` or more, ``end`` if none.
+
+    A binary search comparing as int64, as the codes are stored in the narrowest unsigned type.
+    """
+    while start < end:
+        middle = (start + end) // 2
+        if np.int64(codes[middle]) < code:
+            start = middle + 1
+        else:
+            end = middle
+    return start
+
+
+@nb.njit(cache=True)
+def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data, items, item_mixed_cdf_groups,
+                         haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
+                         mixed_cdf_group_areaperil_ja_offsets,
+                         blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets,
+                         blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements,
+                         placement_item_ind, placement_item_locations, placement_item_code_starts,
+                         placement_location_ja_offsets, placement_location_ja_placements,
+                         placement_location_ja_code_offsets, placement_location_ja_codes,
+                         sample_size, n_vuln_rng, n_haz_rng, event_tag, location_state):
+    """Find, once per event, its blended locations and where their samples can lose (an ``EventPlan``).
 
     An item whose blended areaperil has several placements usually has most of its samples on
-    areaperils with no hazard this event, which lose nothing. Such an item is made sparse
-    (listed in ``listed_items``): only those samples are computed. Placement is per location,
-    shared by its items (its coverages and perils), so the samples are listed once per location:
-    those standing on a placement where one of the blends its items read has hazard. They are
-    found from the footprint rather than by visiting every sample: the group areaperils with hazard
-    this event (``haz_group_areaperils``), the placements that read them
-    (``blended_areaperil_ja_placements``), then the location's samples standing there (its inverted
-    placements). A debug run, which writes every sample's random values, lists every sample.
+    areaperils with no hazard this event, which lose nothing. Such an item is made sparse: its
+    ``listed`` is set (0 here, its row of ``listed_items`` once its batch is listed), and only those
+    samples are computed. Placement is per location, shared by its items (its coverages and
+    perils), so they are found once per location: the placements where one of the blends its items
+    read has hazard, each once. They come from the footprint rather than from every sample: the
+    group areaperils with hazard this event (``haz_group_areaperils``), the placements that read
+    them (``blended_areaperil_ja_placements``), then the location's own (its inverted placements),
+    whose samples are a range of ``placement_location_ja_codes``. A debug run, which writes every
+    sample's random values, takes every placement of the location.
 
-    A sparse item's run is its building range of its location's list (its ``listed_items``
-    ``sample_start``, ``sample_end``); the core keeps the samples live for the item itself, on its own areaperil and
-    after its protection, and writes them from ``kept_start`` (see compute_event_losses). A
-    sample's base random values are its rng group's, per building (see ``draw_location_samples``),
-    so every item of the group reads the same ones.
-
-    Returns:
-        tuple: the workspace (a ``SampleWorkspace``), grown if this event needed more, which the
-        caller keeps for the next; and the most sample losses one coverage of the event holds, its
-        sparse items' runs and N * S for each of its other items.
+    Per location, kept in ``location_info``: its last position, the last code an item reaches, and
+    its items. Per position, how a batch is cut there (see plan_batch). Per rng group, the
+    buildings drawn as full blocks: from the whole event, so a group's draws do not depend on how
+    it is batched.
     """
     location_info = location_state.location_info
     location_slots = location_state.location_slots
     placement_item_slots = location_state.placement_item_slots
-    event_locations = location_state.event_locations
-    # the workspace's arrays, replaced below when an event needs more room
-    listed_samples = workspace.listed_samples
-    sample_values = workspace.sample_values
-    kept_samples = workspace.kept_samples
-    listed_items = workspace.listed_items
-    sort_code_buf = workspace.sort_code_buf
-    sort_placement_buf = workspace.sort_placement_buf
+    locations = location_state.event_locations
     debug = compute_info['debug'] == 1
-    # per rng group, the buildings 1..n drawn as full blocks
+    n_positions = compute_info['coverage_n']
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
     haz_full = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
-    do_coverage_dependency = compute_info['do_coverage_dependency'] == 1
+    # per rng group, the last position of a sparse item drawing partial blocks from it
+    vuln_last = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
+    haz_last = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
+    position_reach = np.empty(n_positions, dtype=np.int64)
+    position_buildings = np.zeros(n_positions, dtype=np.int64)
+    position_whole = np.zeros(n_positions, dtype=np.bool_)
 
-    # The sparse items, their locations and, per location, the blends its items read this event,
-    # each with one of its groups: any, a blend's areaperils having hazard whatever the vulnerability.
-    n_listed = 0
-    n_event_locations = 0
-    for position in range(compute_info['coverage_n']):
-        coverage_id = coverage_ids[position]
-        coverage = coverages[coverage_id]
-        coverage_is_dependent = do_coverage_dependency and compute_depth[position] > 0
-        for item_j in range(coverage['cur_items']):
-            item_i = coverage['start_items'] + item_j
+    # the items: per location, its last position, last code and items, and the blends they read (its
+    # slots), each with one of its groups: any, a blend's areaperils having hazard whatever the vulnerability
+    n_locations = 0
+    for position in range(n_positions):
+        coverage = coverages[coverage_ids[position]]
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
             item_idx = items_event_data[item_i]['item_idx']
             n_buildings = abs(items_event_data[item_i]['packed_buildings'])
+            rng = items_event_data[item_i]['rng_index']
+            haz_rng = items_event_data[item_i]['hazard_rng_index']
+            # an item writing its buildings separately is one block of the stream, so never windowed
+            position_whole[position] |= items_event_data[item_i]['packed_buildings'] < 0
             blend = items[item_idx]['blended_areaperil_idx']
             if blended_areaperil_placement_ja_offsets[blend + 1] - blended_areaperil_placement_ja_offsets[blend] <= 1:
-                rng = items_event_data[item_i]['rng_index']
-                haz_rng = items_event_data[item_i]['hazard_rng_index']
                 vuln_full[rng] = max(vuln_full[rng], n_buildings)
                 if haz_rng >= 0:
                     haz_full[haz_rng] = max(haz_full[haz_rng], n_buildings)
+                position_buildings[position] = max(position_buildings[position], n_buildings)
                 continue
+            items_event_data[item_i]['listed'] = 0
             rank = id_index_get_idx(placement_item_ind, item_idx)
             location = placement_item_locations[rank]
             code_start = placement_item_code_starts[rank]
             if location_info[location]['stamp'] != event_tag:
                 location_info[location]['stamp'] = event_tag
                 location_info[location]['code_end'] = 0
-                event_locations[n_event_locations] = location
-                n_event_locations += 1
+                location_info[location]['n_items'] = 0
+                locations[n_locations] = location
+                n_locations += 1
+            location_info[location]['last_position'] = position  # positions ascend: the last wins
             location_info[location]['code_end'] = max(location_info[location]['code_end'],
                                                       code_start + n_buildings * sample_size)
+            location_info[location]['n_items'] += 1
+            position_buildings[position] = max(position_buildings[position], code_start // sample_size + n_buildings)
+            # windows count buildings from the location's first, an item's draws from its own first:
+            # they agree only for an item starting there
+            position_whole[position] |= code_start != 0
             slot = placement_item_slots[rank]
             if location_slots[slot]['stamp'] != event_tag:
                 location_slots[slot]['stamp'] = event_tag
                 location_slots[slot]['group'] = item_mixed_cdf_groups[item_idx]
-            if n_listed == listed_items.shape[0]:
-                listed_items = _resized(listed_items, n_listed, 2 * n_listed)
-            items_event_data[item_i]['listed'] = n_listed
-            listed_items[n_listed]['item_i'] = item_i
-            listed_items[n_listed]['location'] = location
-            listed_items[n_listed]['code_start'] = code_start
-            listed_items[n_listed]['source'] = -1
-            if coverage_is_dependent and items_event_data[item_i]['source_item_j'] >= 0:
-                # its source, listed earlier in this DFS order, being sparse too (same areaperil)
-                listed_items[n_listed]['source'] = items_event_data[coverages[coverage_source_id[coverage_id]]['start_items']
-                                                                    + items_event_data[item_i]['source_item_j']]['listed']
-            n_listed += 1
+    # The last position a batch reaching a position must include: its sparse items' locations
+    # complete, a location's samples being listed as one, and their rng groups if they draw partial
+    # blocks (buildings past the group's full ones), drawn as one set over the group's samples.
+    for position in range(n_positions):
+        coverage = coverages[coverage_ids[position]]
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
+            if items_event_data[item_i]['listed'] >= 0:
+                n_buildings = abs(items_event_data[item_i]['packed_buildings'])
+                rng = items_event_data[item_i]['rng_index']
+                haz_rng = items_event_data[item_i]['hazard_rng_index']
+                if n_buildings > vuln_full[rng]:
+                    vuln_last[rng] = position
+                if haz_rng >= 0 and n_buildings > haz_full[haz_rng]:
+                    haz_last[haz_rng] = position
+    for position in range(n_positions):
+        position_reach[position] = position
+        coverage = coverages[coverage_ids[position]]
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
+            if items_event_data[item_i]['listed'] >= 0:
+                n_buildings = abs(items_event_data[item_i]['packed_buildings'])
+                rng = items_event_data[item_i]['rng_index']
+                haz_rng = items_event_data[item_i]['hazard_rng_index']
+                location = placement_item_locations[id_index_get_idx(placement_item_ind, items_event_data[item_i]['item_idx'])]
+                reach = location_info[location]['last_position']
+                if n_buildings > vuln_full[rng]:
+                    reach = max(reach, vuln_last[rng])
+                if haz_rng >= 0 and n_buildings > haz_full[haz_rng]:
+                    reach = max(reach, haz_last[haz_rng])
+                position_reach[position] = max(position_reach[position], reach)
 
-    # Each location's list: its samples on a placement where one of those blends has hazard,
-    # ascending and once each (two blends with hazard on one placement give its samples twice).
-    n_codes = 0
-    for location_i in range(n_event_locations):
-        location = event_locations[location_i]
-        list_start = n_codes
+    # the locations by last position: those complete in a range of positions are a range of them
+    last_positions = np.empty(n_locations, dtype=np.int64)
+    for location_i in range(n_locations):
+        last_positions[location_i] = location_info[locations[location_i]]['last_position']
+    order = np.argsort(last_positions, kind='mergesort')
+    locations = locations[:n_locations][order]
+    last_positions = last_positions[order]
+
+    # per location, its placements where its samples can lose, ascending and once each
+    placement_offsets = np.zeros(n_locations + 1, dtype=np.int64)
+    placements = np.empty(max(16, n_locations), dtype=np.int64)  # placement_location_ja positions
+    n_placements = 0
+    for location_i in range(n_locations):
+        location = locations[location_i]
         location_start = placement_location_ja_offsets[location]
         location_end = placement_location_ja_offsets[location + 1]
         if debug:
-            # every sample up to the last building an item reaches, unplaced (-1) unless one stands
-            n_samples = location_info[location]['code_end']
-            listed_samples = _reserved(listed_samples, n_codes, n_codes + n_samples)
-            for k in range(n_samples):
-                listed_samples[n_codes + k]['code'] = k
-                listed_samples[n_codes + k]['placement'] = -1
+            placements = _reserved(placements, n_placements, n_placements + location_end - location_start)
             for d in range(location_start, location_end):
-                for c in range(placement_location_ja_code_offsets[d], placement_location_ja_code_offsets[d + 1]):
-                    code = np.int64(placement_location_ja_codes[c])
-                    if code < n_samples:
-                        listed_samples[n_codes + code]['placement'] = placement_location_ja_placements[d]
-            n_codes += n_samples
+                placements[n_placements] = d
+                n_placements += 1
         else:
-            max_code = 0
             for slot in range(location_info[location]['slot_start'], location_info[location]['slot_end']):
                 if location_slots[slot]['stamp'] != event_tag:
                     continue  # no item of the event reads this blend here
@@ -3237,28 +3334,256 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
                         placement = blended_areaperil_ja_placements[pos]
                         d = location_start + np.searchsorted(placement_location_ja_placements[location_start:location_end],
                                                              placement)
-                        if d == location_end or placement_location_ja_placements[d] != placement:
-                            continue  # none of the location's samples stand there
-                        c_start = placement_location_ja_code_offsets[d]
-                        c_end = placement_location_ja_code_offsets[d + 1]
-                        listed_samples = _reserved(listed_samples, n_codes, n_codes + c_end - c_start)
-                        for c in range(c_start, c_end):
-                            listed_samples[n_codes]['code'] = np.int64(placement_location_ja_codes[c])
-                            listed_samples[n_codes]['placement'] = placement
-                            n_codes += 1
-                        max_code = max(max_code, np.int64(placement_location_ja_codes[c_end - 1]))
+                        if d < location_end and placement_location_ja_placements[d] == placement:
+                            placements = _reserved(placements, n_placements, n_placements + 1)
+                            placements[n_placements] = d
+                            n_placements += 1
+            # once each: two blends with hazard on one placement find it twice
+            placements[placement_offsets[location_i]:n_placements].sort()
+            n_distinct = placement_offsets[location_i]
+            for k in range(placement_offsets[location_i], n_placements):
+                if n_distinct == placement_offsets[location_i] or placements[k] != placements[n_distinct - 1]:
+                    placements[n_distinct] = placements[k]
+                    n_distinct += 1
+            n_placements = n_distinct
+        placement_offsets[location_i + 1] = n_placements
+
+    return EventPlan(locations=locations, last_positions=last_positions, placement_offsets=placement_offsets,
+                     placements=placements[:n_placements], placement_ids=placement_location_ja_placements,
+                     code_offsets=placement_location_ja_code_offsets, codes=placement_location_ja_codes,
+                     position_reach=position_reach, position_buildings=position_buildings,
+                     position_whole=position_whole, vuln_full=vuln_full, haz_full=haz_full)
+
+
+@nb.njit(cache=True)
+def placement_window(plan, k, code_lo, code_hi):
+    """The range of ``plan.codes`` of the ``k``-th placement of the plan with a code in [code_lo, code_hi)."""
+    d = plan.placements[k]
+    c_start = first_code_at_least(plan.codes, plan.code_offsets[d], plan.code_offsets[d + 1], code_lo)
+    return c_start, first_code_at_least(plan.codes, c_start, plan.code_offsets[d + 1], code_hi)
+
+
+@nb.njit(cache=True)
+def location_window_samples(plan, location_i, code_lo, code_hi, code_end, debug):
+    """The count of a location's samples that can lose with a code in [code_lo, code_hi) (every one in a debug run)."""
+    if debug:
+        return min(code_hi, code_end) - min(code_lo, code_end)
+    n_samples = 0
+    for k in range(plan.placement_offsets[location_i], plan.placement_offsets[location_i + 1]):
+        c_start, c_end = placement_window(plan, k, code_lo, code_hi)
+        n_samples += c_end - c_start
+    return n_samples
+
+
+@nb.njit(cache=True)
+def window_bytes(plan, coverages, coverage_ids, items_event_data, location_info, start, end,
+                 window_start, window_end, sample_size, debug):
+    """The bytes the coverages at positions [start, end) take, computed for buildings [window_start, window_end).
+
+    Counted, not bounded: a location's listed samples, which each of its items can keep and hold a
+    loss for; every sample of an item of one placement, which it computes whole; and a row of sums
+    per item.
+    """
+    size = 0
+    for position in range(start, end):
+        coverage = coverages[coverage_ids[position]]
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
+            size += sample_size * SUM_SAMPLE_BYTES
+            if items_event_data[item_i]['listed'] < 0:
+                n_buildings = abs(items_event_data[item_i]['packed_buildings'])
+                size += (min(n_buildings, window_end) - min(n_buildings, window_start)) * sample_size * LOSS_SAMPLE_BYTES
+    # the locations complete in [start, end)
+    for location_i in range(np.searchsorted(plan.last_positions, start), np.searchsorted(plan.last_positions, end)):
+        location = plan.locations[location_i]
+        n_samples = location_window_samples(plan, location_i, window_start * sample_size, window_end * sample_size,
+                                            location_info[location]['code_end'], debug)
+        size += n_samples * (LISTED_SAMPLE_BYTES + location_info[location]['n_items'] * (KEPT_SAMPLE_BYTES + LOSS_SAMPLE_BYTES))
+    return size
+
+
+@nb.njit(cache=True)
+def next_window_end(plan, coverages, coverage_ids, items_event_data, location_info, start, end,
+                    window_start, n_buildings, sample_size, debug, batch_bytes):
+    """The end of the widest window of buildings from ``window_start`` that positions [start, end) fit in ``batch_bytes``.
+
+    At least one building, at most ``n_buildings``. A bisection, a window's bytes growing with it.
+    """
+    fits = window_start + 1
+    most = n_buildings
+    while fits < most:
+        middle = (fits + most + 1) // 2
+        if window_bytes(plan, coverages, coverage_ids, items_event_data, location_info, start, end,
+                        window_start, middle, sample_size, debug) <= batch_bytes:
+            fits = middle
+        else:
+            most = middle - 1
+    return fits
+
+
+@nb.njit(cache=True)
+def plan_batch(compute_info, plan, coverages, coverage_ids, compute_depth, items_event_data, location_info,
+               sample_size, batch_bytes):
+    """Choose the next batch of the event's coverages, from ``coverage_i``, and its first window of buildings.
+
+    A batch is whole segments: coverages ending where the locations and rng groups of their sparse
+    items are complete (see plan_event_locations) and no dependency tree is open, as a dependent
+    reads its source's samples. Segments are added while the batch takes no more than
+    ``batch_bytes`` (see window_bytes), at least one. A first segment beyond it is computed a window
+    of buildings at a time, as many as fit, unless one of its items must be computed whole.
+
+    The samples are listed per batch and window, as an event at many samples can take beyond memory
+    listed at once, and give the same losses and draws as one listing would.
+
+    Sets ``batch_start``, ``coverage_end``, ``batch_buildings`` and the window.
+    """
+    debug = compute_info['debug'] == 1
+    n_positions = compute_info['coverage_n']
+    batch_start = compute_info['coverage_i']
+    position = batch_start
+    batch_size = 0
+    batch_buildings = 0
+    windowed = False
+    while position < n_positions:
+        segment_end = position
+        reach = position  # the last position the segment must include
+        whole = False
+        n_buildings = 0
+        while True:
+            reach = max(reach, plan.position_reach[segment_end])
+            whole = whole or plan.position_whole[segment_end]
+            n_buildings = max(n_buildings, plan.position_buildings[segment_end])
+            segment_end += 1
+            if segment_end >= n_positions or (segment_end > reach and compute_depth[segment_end] == 0):
+                break
+        segment_size = window_bytes(plan, coverages, coverage_ids, items_event_data, location_info,
+                                    position, segment_end, 0, n_buildings, sample_size, debug)
+        if position > batch_start and batch_size + segment_size > batch_bytes:
+            break
+        batch_size += segment_size
+        batch_buildings = max(batch_buildings, n_buildings)
+        position = segment_end
+        if segment_size > batch_bytes:
+            # the batch is this segment alone
+            windowed = not whole
+            break
+    compute_info['batch_start'] = batch_start
+    compute_info['coverage_end'] = position
+    compute_info['batch_buildings'] = batch_buildings
+    compute_info['window_start'] = 0
+    compute_info['window_end'] = (next_window_end(plan, coverages, coverage_ids, items_event_data, location_info,
+                                                  batch_start, position, 0, batch_buildings, sample_size, debug, batch_bytes)
+                                  if windowed else batch_buildings)
+
+
+@nb.njit(cache=True)
+def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, coverage_source_id, items_event_data,
+                          plan, placement_item_ind, placement_item_locations, placement_item_code_starts,
+                          sample_size, vuln_seeds, vuln_rndms_base, n_vuln_rng, haz_seeds, haz_rndms_base, n_haz_rng,
+                          location_state, workspace, batch_bytes):
+    """List the samples of the event's sparse items for the next batch or window (see plan_batch), with their base random values.
+
+    A location's list is its samples in the window on its placements in ``plan``, ascending. A
+    sparse item's run is its building range of its location's list (its ``listed_items``
+    ``sample_start``, ``sample_end``); the core keeps the samples live for the item itself, on its
+    own areaperil and after its protection, and writes them from ``kept_start`` (see
+    compute_event_losses). A sample's base random values are its rng group's, per building (see
+    ``draw_location_samples``), so every item of the group reads the same ones.
+
+    Returns:
+        tuple: the workspace (a ``SampleWorkspace``), grown if this event needed more, which the
+        caller keeps for the next; the most sample losses one coverage of the batch holds, its
+        sparse items' runs and its other items' buildings in the window times S; and the rows of
+        sums the batch needs, one per item when it has several windows, else 0.
+    """
+    location_info = location_state.location_info
+    # the workspace's arrays, replaced below when an event needs more room
+    listed_samples = workspace.listed_samples
+    sample_values = workspace.sample_values
+    kept_samples = workspace.kept_samples
+    listed_items = workspace.listed_items
+    sort_code_buf = workspace.sort_code_buf
+    sort_placement_buf = workspace.sort_placement_buf
+    debug = compute_info['debug'] == 1
+    do_coverage_dependency = compute_info['do_coverage_dependency'] == 1
+
+    if compute_info['window_end'] < compute_info['batch_buildings']:
+        # the batch's next window
+        compute_info['coverage_i'] = compute_info['batch_start']
+        compute_info['window_start'] = compute_info['window_end']
+        compute_info['window_end'] = next_window_end(plan, coverages, coverage_ids, items_event_data, location_info,
+                                                     compute_info['batch_start'], compute_info['coverage_end'],
+                                                     compute_info['window_start'], compute_info['batch_buildings'],
+                                                     sample_size, debug, batch_bytes)
+    else:
+        plan_batch(compute_info, plan, coverages, coverage_ids, compute_depth, items_event_data, location_info,
+                   sample_size, batch_bytes)
+    batch_start = compute_info['batch_start']
+    batch_end = compute_info['coverage_end']
+    window_start = compute_info['window_start']
+    window_end = compute_info['window_end']
+    code_lo = window_start * sample_size
+    code_hi = window_end * sample_size
+
+    # The batch's sparse items.
+    n_listed = 0
+    for position in range(batch_start, batch_end):
+        coverage_id = coverage_ids[position]
+        coverage = coverages[coverage_id]
+        coverage_is_dependent = do_coverage_dependency and compute_depth[position] > 0
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
+            if items_event_data[item_i]['listed'] < 0:
+                continue
+            rank = id_index_get_idx(placement_item_ind, items_event_data[item_i]['item_idx'])
+            if n_listed == listed_items.shape[0]:
+                listed_items = _resized(listed_items, n_listed, 2 * n_listed)
+            items_event_data[item_i]['listed'] = n_listed
+            listed_items[n_listed]['item_i'] = item_i
+            listed_items[n_listed]['location'] = placement_item_locations[rank]
+            listed_items[n_listed]['code_start'] = placement_item_code_starts[rank]
+            listed_items[n_listed]['source'] = -1
+            if coverage_is_dependent and items_event_data[item_i]['source_item_j'] >= 0:
+                # its source, listed earlier in this DFS order, being sparse too (same areaperil)
+                listed_items[n_listed]['source'] = items_event_data[coverages[coverage_source_id[coverage_id]]['start_items']
+                                                                    + items_event_data[item_i]['source_item_j']]['listed']
+            n_listed += 1
+
+    # Each of the batch's locations' list: its samples in the window on its placements, ascending (a
+    # sample stands on one placement, so once each); in a debug run every sample of the window up to
+    # the last building an item reaches, unplaced (-1) unless one stands.
+    n_codes = 0
+    for location_i in range(np.searchsorted(plan.last_positions, batch_start),
+                            np.searchsorted(plan.last_positions, batch_end)):
+        location = plan.locations[location_i]
+        list_start = n_codes
+        n_samples = location_window_samples(plan, location_i, code_lo, code_hi, location_info[location]['code_end'], debug)
+        listed_samples = _reserved(listed_samples, n_codes, n_codes + n_samples)
+        first_code = min(code_lo, location_info[location]['code_end'])
+        if debug:
+            for k in range(n_samples):
+                listed_samples[n_codes + k]['code'] = first_code + k
+                listed_samples[n_codes + k]['placement'] = -1
+        max_code = 0
+        for k in range(plan.placement_offsets[location_i], plan.placement_offsets[location_i + 1]):
+            c_start, c_end = placement_window(plan, k, code_lo, code_hi)
+            placement = plan.placement_ids[plan.placements[k]]
+            for c in range(c_start, c_end):
+                code = np.int64(plan.codes[c])
+                if debug:
+                    if code < first_code + n_samples:  # past the last building an item reaches
+                        listed_samples[list_start + code - first_code]['placement'] = placement
+                else:
+                    listed_samples[n_codes]['code'] = code
+                    listed_samples[n_codes]['placement'] = placement
+                    n_codes += 1
+                max_code = max(max_code, code)
+        if debug:
+            n_codes += n_samples
+        else:
             if sort_code_buf.shape[0] < listed_samples.shape[0]:
                 sort_code_buf = np.empty(listed_samples.shape[0], dtype=np.int64)
                 sort_placement_buf = np.empty(listed_samples.shape[0], dtype=np.int32)
             sort_codes(listed_samples['code'], listed_samples['placement'], list_start, n_codes, max_code,
                        sort_code_buf, sort_placement_buf, workspace.sort_counts)
-            n_distinct = list_start
-            for k in range(list_start, n_codes):
-                if k == list_start or listed_samples[k]['code'] != listed_samples[n_distinct - 1]['code']:
-                    listed_samples[n_distinct]['code'] = listed_samples[k]['code']
-                    listed_samples[n_distinct]['placement'] = listed_samples[k]['placement']
-                    n_distinct += 1
-            n_codes = n_distinct
         location_info[location]['list_start'] = list_start
         location_info[location]['list_end'] = n_codes
 
@@ -3277,31 +3602,35 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
         listed_items[k]['kept_start'] = n_kept
         n_kept += listed_items[k]['sample_end'] - listed_items[k]['sample_start']
 
-    # the most sample losses one coverage holds (see compute_event_losses' sample_losses)
+    # the most sample losses one coverage holds (see compute_event_losses' sample_losses): a sparse
+    # item's run, any other's buildings in the window; and the batch's items
     max_coverage_samples = 1
-    for position in range(compute_info['coverage_n']):
+    n_batch_items = 0
+    for position in range(batch_start, batch_end):
         coverage = coverages[coverage_ids[position]]
+        n_batch_items += coverage['cur_items']
         coverage_samples = 0
-        for item_j in range(coverage['cur_items']):
-            item_i = coverage['start_items'] + item_j
+        for item_i in range(coverage['start_items'], coverage['start_items'] + coverage['cur_items']):
             listed = items_event_data[item_i]['listed']
             if listed >= 0:
                 coverage_samples += listed_items[listed]['sample_end'] - listed_items[listed]['sample_start']
             else:
-                coverage_samples += abs(items_event_data[item_i]['packed_buildings']) * sample_size
+                n_buildings = abs(items_event_data[item_i]['packed_buildings'])
+                coverage_samples += (min(n_buildings, window_end) - min(n_buildings, window_start)) * sample_size
         max_coverage_samples = max(max_coverage_samples, coverage_samples)
+    several_windows = not (window_start == 0 and window_end >= compute_info['batch_buildings'])
 
     # the draw slots, one per position of a draw run, are no more than the runs (see draw_location_samples)
     if kept_samples.shape[0] < n_kept:
         kept_samples = np.empty(2 * n_kept, dtype=kept_samples.dtype)
         sample_values = np.empty(2 * n_kept, dtype=sample_values.dtype)
     draw_location_samples(listed_codes, items_event_data, listed_items, n_listed, False, sample_values['vuln'],
-                          n_vuln_rng, vuln_seeds, vuln_rndms_base, vuln_full, sample_size, location_info, compute_info)
+                          n_vuln_rng, vuln_seeds, vuln_rndms_base, plan.vuln_full, sample_size, location_info, compute_info)
     draw_location_samples(listed_codes, items_event_data, listed_items, n_listed, True, sample_values['haz'],
-                          n_haz_rng, haz_seeds, haz_rndms_base, haz_full, sample_size, location_info, compute_info)
+                          n_haz_rng, haz_seeds, haz_rndms_base, plan.haz_full, sample_size, location_info, compute_info)
     return (SampleWorkspace(listed_samples, sample_values, kept_samples, listed_items, sort_code_buf, sort_placement_buf,
                             workspace.sort_counts),
-            max_coverage_samples)
+            max_coverage_samples, n_batch_items if several_windows else 0)
 
 
 def new_sample_workspace(capacity):
