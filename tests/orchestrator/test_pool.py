@@ -676,6 +676,20 @@ class ExitedPopen:
     def poll(self):
         return self.returncode
 
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class ResetConnection:
+    """A connection whose peer has gone: sending raises as a send to a worker that has just died does."""
+    closed = False
+
+    def send(self, message):
+        raise ConnectionResetError(104, 'Connection reset by peer')
+
+    def close(self):
+        self.closed = True
+
 
 @contextlib.contextmanager
 def bare_pool(tmp_path, run_dir, *workers, **options):
@@ -760,6 +774,20 @@ def test_pool_check_exits(tmp_path, run_dir, returncode, stopped, killed, error)
         else:
             with pytest.raises(pool.WorkerError, match=error):
                 p._check_exits()
+
+
+@pytest.mark.parametrize('pending, chunk', [(True, 1), (False, None)])
+def test_pool_send_to_a_dead_worker_is_a_worker_error(tmp_path, run_dir, pending, chunk):
+    (tmp_path / 'dead.err').write_text('Fatal Python error: Segmentation fault\n')
+    worker = pool.Worker(number=0, popen=ExitedPopen(-11), log_path='', err_path=str(tmp_path / 'dead.err'), t_spawn=0.0,
+                         conn=ResetConnection())
+    with bare_pool(tmp_path, run_dir, worker) as p:
+        if not pending:
+            p.pending.clear()
+        with pytest.raises(pool.WorkerError, match='pool worker 0 .* closed its connection') as info:
+            p._dispatch(worker)
+    assert (info.value.worker, info.value.chunk, info.value.returncode) == (0, chunk, -11)
+    assert 'Segmentation fault' in info.value.stderr_tail and worker.conn.closed
 
 
 def test_pool_unexpected_message_is_a_worker_error(tmp_path, run_dir):

@@ -458,6 +458,22 @@ class WorkerPool:
         worker.conn = conn
         worker.pid = hello.get('pid')
 
+    def _connection_lost(self, worker):
+        """The ``WorkerError`` for a worker whose connection broke, once it has had ``kill_grace`` seconds to exit."""
+        try:
+            worker.popen.wait(timeout=self.kill_grace)
+        except subprocess.TimeoutExpired:
+            pass
+        return self._fail(worker, 'closed its connection')
+
+    def _send(self, worker, message):
+        """Send ``message`` to ``worker``; a worker that has just died fails the run with its number and stderr."""
+        try:
+            worker.conn.send(message)
+        except OSError:
+            worker.conn.close()
+            raise self._connection_lost(worker)
+
     def _dispatch(self, worker):
         """Answer a ``ready``: the next chunk; once every chunk is done the next output job; else ``stop``.
 
@@ -468,7 +484,7 @@ class WorkerPool:
         if not worker.retire and self.pending and not worker.jobs_only:
             k = self.pending.popleft()
             worker.chunk = k
-            worker.conn.send({'type': 'chunk', 'chunk': k, 'events': self.chunks[k - 1]})
+            self._send(worker, {'type': 'chunk', 'chunk': k, 'events': self.chunks[k - 1]})
             return
         if not worker.retire and self.pending_jobs:
             if not self.chunks_done:
@@ -478,9 +494,9 @@ class WorkerPool:
             if self.t_jobs_start is None:
                 self.t_jobs_start = time.perf_counter()
             worker.job = i
-            worker.conn.send({'type': 'job', 'job': i, **self.output_jobs[i].to_dict()})
+            self._send(worker, {'type': 'job', 'job': i, **self.output_jobs[i].to_dict()})
             return
-        worker.conn.send({'type': 'stop'})
+        self._send(worker, {'type': 'stop'})
         worker.stopped = True
         worker.t_stop = time.perf_counter()
 
@@ -636,11 +652,7 @@ class WorkerPool:
                         conn.close()
                         if worker.stopped:
                             continue
-                        try:
-                            worker.popen.wait(timeout=self.kill_grace)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        raise self._fail(worker, 'closed its connection')
+                        raise self._connection_lost(worker)
                     self._handle(worker, message)
                     if self.policy is not None:
                         self.policy(self)
