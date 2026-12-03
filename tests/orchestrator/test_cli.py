@@ -1,6 +1,8 @@
 import copy
 import json
 import os
+import subprocess
+import sys
 import types
 
 import numpy as np
@@ -8,23 +10,16 @@ import pytest
 
 from oasislmf.execution import bash
 from oasislmf.execution.orchestrator import chain as chain_module
-from oasislmf.execution.orchestrator import cli
+from oasislmf.execution.orchestrator import cli, inline, pool
 from oasislmf.execution.orchestrator.chunks import make_chunks
 from oasislmf.execution.orchestrator.plan import plan_from_bash_params
 from oasislmf.execution.orchestrator.resources import MB, ResourceManager
 from oasislmf.utils.defaults import EVE_NO_SHUFFLE
 
-from .test_chain import TREE_FACTORIES
+from .fakes import FACTORIES, TAPS, TREE_FACTORIES, check_fake_outputs
 
-from .test_inline import PIWIND_ARGS
-
-
-@pytest.fixture
-def run_dir(tmp_path):
-    path = tmp_path / 'run'
-    (path / 'input').mkdir(parents=True)
-    np.arange(1, 31, dtype=np.int32).tofile(path / 'input' / 'events.bin')
-    return path
+PIWIND_ARGS = ['--random-generator=2', '--model-df-engine=oasis_data_manager.df_reader.reader.OasisPandasReader',
+               '--vuln-cache-size', '200', '-S10', '-L0', '-a1', '--ri-layers', '1']
 
 
 @pytest.fixture
@@ -106,7 +101,7 @@ def recorded_runs(monkeypatch):
     return calls
 
 
-def test_plan_option_builds_spec_and_chunks_from_bash_params(tmp_path, run_dir, recorded_runs):
+def test_plan_option_builds_spec_and_chunks_from_bash_params(run_dir, recorded_runs):
     params_file = write_bash_params(run_dir, event_shuffle=EVE_NO_SHUFFLE)
     stale = run_dir / 'work' / 'gul_S1_summary_palt' / 'P9.bin'
     stale.parent.mkdir(parents=True)
@@ -152,7 +147,7 @@ def test_plan_option_refuses_a_chunk_of_a_distributed_run(run_dir, recorded_runs
     assert recorded_runs == []
 
 
-def test_analysis_settings_option(tmp_path, run_dir, recorded_runs):
+def test_analysis_settings_option(run_dir, recorded_runs):
     settings = {**PLAN_SETTINGS, 'ri_output': True, 'ri_summaries': [{'id': 1, 'ord_output': {'elt_moment': True}}]}
     (run_dir / 'analysis_settings.json').write_text(json.dumps(settings))
     (run_dir / 'input' / 'ri_layers.json').write_text(json.dumps({'1': {}, '2': {}}))
@@ -163,7 +158,7 @@ def test_analysis_settings_option(tmp_path, run_dir, recorded_runs):
     assert len(call['chunks']) == 2
 
 
-def test_plan_option_rejects_both_sources_and_tap_without_out_dir(run_dir, recorded_runs, capsys):
+def test_plan_option_rejects_both_sources_and_tap_without_out_dir(run_dir, recorded_runs):
     params_file = write_bash_params(run_dir)
     with pytest.raises(SystemExit):
         cli.main(['--plan', str(params_file), '--analysis-settings', str(params_file)])
@@ -172,7 +167,7 @@ def test_plan_option_rejects_both_sources_and_tap_without_out_dir(run_dir, recor
     assert recorded_runs == []
 
 
-def test_plan_option_inline_with_fake_stages(tmp_path, run_dir, monkeypatch):
+def test_plan_option_inline_with_fake_stages(run_dir, monkeypatch):
     monkeypatch.setattr(chain_module, 'default_factories', lambda: dict(TREE_FACTORIES))
     params_file = write_bash_params(run_dir, n_chunks=3)
     cli.main(['--plan', str(params_file), '--run-dir', str(run_dir), '--chunks', '2', '--no-output-jobs'])
@@ -186,7 +181,7 @@ def test_plan_option_inline_with_fake_stages(tmp_path, run_dir, monkeypatch):
         assert palt == b'SUM\x01' + gul
 
 
-def test_plan_option_passes_output_jobs_for_the_chunk_count(tmp_path, run_dir, recorded_runs):
+def test_plan_option_passes_output_jobs_for_the_chunk_count(run_dir, recorded_runs):
     params_file = write_bash_params(run_dir, n_chunks=4)
     plan = plan_from_bash_params(json.loads(params_file.read_text()), run_dir=str(run_dir))
     cli.main(['--plan', str(params_file), '--run-dir', str(run_dir)])
@@ -219,3 +214,106 @@ def test_rejects_bad_values(tmp_path, run_dir, recorded, capsys, argv, error):
         run_main(run_dir, tmp_path, *argv)
     assert recorded == []
     assert error in capsys.readouterr().err
+
+
+def test_cli_args_to_spec_piwind():
+    args = cli.build_parser().parse_args(['--run-dir', '/run', '--chunks', '12', '--out-dir', 'o', *PIWIND_ARGS])
+    spec = cli.spec_from_args(args)
+    assert spec.run_dir == os.path.abspath('/run')
+    assert spec.gul == {
+        'sample_size': 10, 'loss_threshold': 0.0, 'alloc_rule': 1, 'debug': 0, 'random_generator': 2,
+        'ignore_file_type': [], 'peril_filter': [], 'data_server': False, 'ignore_correlation': False,
+        'ignore_haz_correlation': False, 'effective_damageability': False, 'max_cached_vuln_cdf_size_MB': 200,
+        'model_df_engine': 'oasis_data_manager.df_reader.reader.OasisPandasReader', 'dynamic_footprint': False,
+        'section_merge': 'max',
+    }
+    fm_common = {'low_memory': False, 'sort_output': False, 'storage_method': 'sparse'}
+    assert spec.fm == [
+        {'allocation_rule': 2, 'static_path': 'input', 'name': 'il', 'feeds_next': 'gross', **fm_common},
+        {'allocation_rule': 3, 'static_path': os.path.join('input', 'RI_1'), 'name': 'ri', 'feeds_next': None, **fm_common},
+    ]
+    assert cli.resolve_taps(args) == TAPS
+    assert cli.resolve_taps(cli.build_parser().parse_args(['--plan', 'p.json'])) == []
+    assert cli.resolve_taps(cli.build_parser().parse_args([])) == ['gul', 'il']
+    assert cli.resolve_taps(cli.build_parser().parse_args(['--ri-layers', '2'])) == ['gul', 'il', 'ri']
+    assert args.executor == 'inline'
+    assert args.chunks == 12
+
+
+def test_cli_args_to_spec_options():
+    args = cli.build_parser().parse_args([
+        '--run-dir', 'rel', '--out-dir', 'o', '--taps', 'gul, il', '--il-alloc-rule', '1', '--ri-layers', '3', '--ri-alloc-rule', '2',
+        '--ignore-file-type', 'bin', 'parquet', '--peril-filter', 'WTC', 'WSS', '--effective-damageability', '--ignore-correlation',
+        '--ignore-haz-correlation', '--data-server', '--dynamic-footprint', '-d', '1', '--sort-output', '--low-memory',
+        '--storage-method', 'dense',
+    ])
+    spec = cli.spec_from_args(args)
+    assert spec.run_dir == os.path.abspath('rel')
+    assert args.taps == ['gul', 'il']
+    assert spec.gul['ignore_file_type'] == ['bin', 'parquet']
+    assert spec.gul['peril_filter'] == ['WTC', 'WSS']
+    assert spec.gul['debug'] == 1
+    for flag in ('effective_damageability', 'ignore_correlation', 'ignore_haz_correlation', 'data_server', 'dynamic_footprint'):
+        assert spec.gul[flag] is True
+    assert [(s['allocation_rule'], s['static_path'], s['feeds_next']) for s in spec.fm] == [
+        (1, 'input', 'gross'), (2, os.path.join('input', 'RI_1'), 'net'), (2, os.path.join('input', 'RI_2'), 'net'),
+        (2, os.path.join('input', 'RI_3'), None)]
+    assert all(s['sort_output'] and s['low_memory'] and s['storage_method'] == 'dense' for s in spec.fm)
+    assert cli.spec_from_args(args).to_json() == spec.to_json()
+
+
+def test_cli_rejects_bad_taps_and_ri_without_layers():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(['--out-dir', 'o', '--taps', 'gul,xx'])
+    with pytest.raises(SystemExit):
+        cli.main(['--out-dir', 'o', '--taps', 'ri'])
+
+
+def test_cli_get_executor():
+    assert cli.get_executor('inline') is inline
+    assert cli.get_executor('pool') is pool
+    with pytest.raises(ValueError):
+        cli.get_executor('threads')
+
+
+def test_cli_main_inline_with_fake_stages(tmp_path, run_dir, monkeypatch):
+    monkeypatch.setattr(chain_module, 'default_factories', lambda: dict(FACTORIES))
+    out_dir = tmp_path / 'out'
+    stats_json = tmp_path / 'stats.json'
+    stats = cli.main(['--executor', 'inline', '--run-dir', str(run_dir), '--chunks', '3', '--workers', '2', '--out-dir', str(out_dir),
+                      '--taps', 'gul,il,ri', '--stats-json', str(stats_json), *PIWIND_ARGS])
+    check_fake_outputs(out_dir, make_chunks(np.arange(1, 31, dtype=np.int32), 3))
+    assert json.loads(stats_json.read_text())['events'] == stats['events'] == 30
+
+
+def test_cli_main_default_taps_without_ri_layers(tmp_path, run_dir, monkeypatch):
+    monkeypatch.setattr(chain_module, 'default_factories', lambda: dict(FACTORIES))
+    out_dir = tmp_path / 'out'
+    no_ri_args = [a for a in PIWIND_ARGS if a not in ('--ri-layers', '1')]
+    cli.main(['--executor', 'inline', '--run-dir', str(run_dir), '--chunks', '2', '--out-dir', str(out_dir), *no_ri_args])
+    check_fake_outputs(out_dir, make_chunks(np.arange(1, 31, dtype=np.int32), 2), taps=['gul', 'il'])
+
+
+def test_cli_does_not_import_unselected_executors():
+    code = ("import sys; from oasislmf.execution.orchestrator import cli; cli.get_executor('inline'); "
+            "assert not {'oasislmf.execution.orchestrator.pool'} & set(sys.modules)")
+    subprocess.run([sys.executable, '-c', code], check=True)
+
+
+def test_cli_chunk_order(tmp_path, run_dir, monkeypatch, capsys):
+    assert cli.resolve_chunk_order(None, 4) is None
+    assert cli.resolve_chunk_order(cli.parse_chunk_order('reverse'), 4) == [4, 3, 2, 1]
+    assert cli.resolve_chunk_order(cli.parse_chunk_order('2,1,3'), 3) == [2, 1, 3]
+    shuffled = cli.resolve_chunk_order(cli.parse_chunk_order('shuffle:7'), 6)
+    assert sorted(shuffled) == [1, 2, 3, 4, 5, 6] and shuffled == cli.resolve_chunk_order('shuffle:7', 6)
+
+    monkeypatch.setattr(chain_module, 'default_factories', lambda: dict(FACTORIES))
+    stats = cli.main(['--run-dir', str(run_dir), '--chunks', '3', '--out-dir', str(tmp_path / 'out'), '--chunk-order', 'reverse',
+                      *PIWIND_ARGS])
+    assert [c['chunk'] for c in stats['chunks']] == [3, 2, 1]
+    check_fake_outputs(tmp_path / 'out', make_chunks(np.arange(1, 31, dtype=np.int32), 3))
+
+    for argv in (['--chunk-order', '1,2'], ['--chunk-order', 'reverse', '--executor', 'pool'], ['--chunk-order', 'shuffle:x']):
+        with pytest.raises(SystemExit):
+            cli.main(['--run-dir', str(run_dir), '--chunks', '3', '--out-dir', str(tmp_path / 'bad'), *PIWIND_ARGS, *argv])
+    capsys.readouterr()

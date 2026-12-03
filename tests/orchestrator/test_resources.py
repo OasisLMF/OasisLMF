@@ -15,8 +15,7 @@ from oasislmf.execution.orchestrator import pool, resources
 from oasislmf.execution.orchestrator.chunks import make_chunks
 from oasislmf.execution.orchestrator.resources import (GB, MB, ResourceManager, SystemProbe, cgroup_memory, default_margin)
 
-from .test_chain import make_spec
-from .test_pool import FAKE_FACTORIES, TAPS, check_fake_outputs, descendants, run_pool
+from .fakes import FAKE_FACTORIES, TAPS, check_fake_outputs, descendants, make_spec, run_pool
 
 WORKER = GB // 2
 
@@ -372,13 +371,6 @@ def test_system_probe_reads_this_machine():
 
 
 # --- on a real pool, fake stages ------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def run_dir(tmp_path):
-    path = tmp_path / 'run'
-    (path / 'input').mkdir(parents=True)
-    return path
 
 
 class PressureProbe(FakeProbe):

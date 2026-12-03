@@ -1,14 +1,13 @@
 """Phase 4: kernel steps run by the orchestrator through ``execution/runner.py``, against bash on the same run.
 
-Unit tests of the pieces (the progress reporter, ``kernel.run_plan``'s side effects and errors) use fake stages;
-the executors' chunk subsets and progress messages are tested in ``test_pool.py``. The end-to-end tests run the full
-kernel of the test fixture with the runner, orchestrator on and off, as ``generate-losses`` does, and as the
-platform's chunked steps do.
+Unit tests of the pieces (``kernel.run_plan``'s side effects and errors) use fake stages; the executors' chunk
+subsets and progress messages are tested in ``test_pool.py``, the progress reporter in ``test_progress.py``. The
+end-to-end tests run the full kernel of the test fixture with the runner, orchestrator on and off, as
+``generate-losses`` does, and as the platform's chunked steps do.
 """
 import contextlib
 import functools
 import json
-import logging
 import os
 import shutil
 import subprocess
@@ -21,88 +20,15 @@ from oasislmf.execution.bash import bash_params
 from oasislmf.execution.orchestrator import kernel, pool
 from oasislmf.execution.orchestrator.chunks import make_chunks, read_events
 from oasislmf.execution.orchestrator.plan import OutputJob, Plan, plan_from_bash_params
-from oasislmf.execution.orchestrator.progress import ProgressReporter
 from oasislmf.execution.orchestrator.resources import ResourceManager
 from oasislmf.pytools.common.data import items_dtype
 from tests.orchestrator.tools.compare_outputs import compare_outputs_rows, compare_trees_bytes, list_files
 from tests.orchestrator.tools.kernel_reference import link_dir
 
-from .test_chain import make_spec
-from .test_pool import FAKE_FACTORIES, THIS, descendants
+from .fakes import FAKE_FACTORIES, FAKES, descendants, make_spec
 
 K = 2
 SUMMARY_INFO = '*summary-info*'
-
-
-@pytest.fixture
-def run_dir(tmp_path):
-    path = tmp_path / 'run'
-    (path / 'input').mkdir(parents=True)
-    return path
-
-
-def test_progress_reporter_pings_new_events_and_retries_failures():
-    sent = []
-    answers = iter([False, True, True, True])
-
-    def ping(data):
-        sent.append(dict(data))
-        return next(answers)
-
-    reporter = ProgressReporter(analysis_pk=7, interval=3600, ping=ping)
-    reporter.update(5)
-    assert not reporter._send()
-    reporter.update(8)
-    reporter.update(6)
-    assert reporter._send()
-    assert reporter._send()
-    reporter.update(10)
-    reporter.close()
-    assert sent == [{'events_complete': 5, 'analysis_pk': 7}, {'events_complete': 8, 'analysis_pk': 7},
-                    {'events_complete': 2, 'analysis_pk': 7}]
-    assert reporter.sent == 10
-
-
-def test_progress_reporter_sends_milestones_in_order_after_the_events_and_retries_them():
-    sent = []
-    answers = iter([True, False, True, True, True])
-
-    def ping(data):
-        sent.append(dict(data))
-        return next(answers)
-
-    reporter = ProgressReporter(analysis_pk=7, interval=3600, ping=ping)
-    reporter.milestone('gul_ready')
-    reporter.update(4)
-    reporter.milestone('outputs_complete')
-    assert not reporter._send()
-    reporter.close()
-    assert sent == [{'events_complete': 4, 'analysis_pk': 7}, {'gul_ready': 1, 'analysis_pk': 7},
-                    {'gul_ready': 1, 'analysis_pk': 7}, {'outputs_complete': 1, 'analysis_pk': 7}]
-
-
-def test_progress_reporter_ignores_milestones_without_analysis_pk():
-    calls = []
-    with ProgressReporter(ping=calls.append) as reporter:
-        reporter.milestone('gul_ready')
-    assert calls == []
-
-
-@pytest.mark.parametrize('mode, expected', [('all', {'gul_processes': 1, 'outputs_total': 3}), ('analysis', {'gul_processes': 1}),
-                                            ('outputs', {'outputs_total': 3})])
-def test_progress_totals_of_an_orchestrated_run(mode, expected):
-    assert ProgressReporter.totals(None, mode, 3) == expected
-
-
-def test_progress_reporter_bar_or_nothing_without_analysis_pk(capsys):
-    calls = []
-    with ProgressReporter(bar_total=4, ping=lambda data: calls.append(data)) as reporter:
-        reporter.update(2)
-        reporter.update(4)
-    assert 'Gul events completed' in capsys.readouterr().err
-    with ProgressReporter(ping=lambda data: calls.append(data)) as reporter:
-        reporter.update(3)
-    assert calls == [] and capsys.readouterr().err == ''
 
 
 def test_remove_previous_outputs_keeps_summary_info_and_json(tmp_path):
@@ -130,7 +56,7 @@ def fake_plan(run_dir, n_chunks=2, process_number=None):
     return Plan(spec=make_spec(str(run_dir)), n_chunks=n_chunks, process_number=process_number)
 
 
-def test_run_plan_failure_is_a_called_process_error_with_the_logs(tmp_path, run_dir):
+def test_run_plan_failure_is_a_called_process_error_with_the_logs(run_dir):
     np.arange(1, 5, dtype=np.int32).tofile(run_dir / 'input' / 'events.bin')
     (run_dir / 'log').mkdir()
     (run_dir / 'log' / 'old.log').write_text('stale')
@@ -283,7 +209,7 @@ class FakeStagePool:
 
     @staticmethod
     def run_chunks(spec, chunks, out_dir, taps, n_workers, **options):
-        factories = {'gul': f'{THIS}:CallerWarningGul', 'fm': FAKE_FACTORIES['fm']}
+        factories = {'gul': f'{FAKES}:CallerWarningGul', 'fm': FAKE_FACTORIES['fm']}
         return pool.run_chunks(spec, chunks, out_dir, taps, n_workers, factories=factories, **options)
 
 
@@ -536,28 +462,6 @@ def test_runner_resource_manager_finer_chunks_rows_equal(full_kernel_run, orches
     assert report.ok, report.summary()
     assert report.compared > 20
     assert os.listdir(run / 'work') == []
-
-
-def test_progress_reporter_retries_a_ping_that_raises(caplog):
-    answers = iter([ConnectionError('server gone'), True])
-    sent = []
-
-    def ping(data):
-        sent.append(dict(data))
-        answer = next(answers)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    reporter = ProgressReporter(analysis_pk=3, interval=3600, ping=ping)
-    reporter.update(4)
-    with caplog.at_level(logging.WARNING, logger='oasislmf.execution.orchestrator.progress'):
-        assert not reporter._send()
-    assert 'progress ping failed: server gone' in caplog.text
-    assert reporter.sent == 0
-    assert reporter._send()
-    assert sent == [{'events_complete': 4, 'analysis_pk': 3}] * 2 and reporter.sent == 4
-    reporter.close()
 
 
 # --- settings bash and the orchestrator both run: pla, join-summary-info, legacy outputs -----------------------------

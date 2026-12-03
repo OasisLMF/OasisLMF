@@ -22,8 +22,7 @@ from oasislmf.pytools.eve.manager import run as evepy_run
 from oasislmf.utils.defaults import EVE_FISHER_YATES, EVE_NO_SHUFFLE, EVE_ROUND_ROBIN, EVE_STD_SHUFFLE
 from tests.orchestrator.tools.compare_outputs import compare_trees_bytes
 
-from .test_chain import TREE_FACTORIES, ri_path
-from .test_pool import TREE_FACTORY_STRINGS
+from .fakes import TREE_FACTORIES, TREE_FACTORY_STRINGS, ri_path
 
 ALL_ORD = {
     'plt_sample': True, 'plt_quantile': True, 'plt_moment': True,

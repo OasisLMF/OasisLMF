@@ -170,6 +170,15 @@ def report_reference(request, line):
         reporter.write_line(f'orchestrator tests: {line}')
 
 
+@pytest.fixture
+def run_dir(tmp_path):
+    """A run directory for fake stages: ``input/`` holding ``events.bin`` with events 1 to 30."""
+    path = tmp_path / 'run'
+    (path / 'input').mkdir(parents=True)
+    np.arange(1, N_EVENTS + 1, dtype=np.int32).tofile(path / 'input' / 'events.bin')
+    return path
+
+
 @pytest.fixture(scope='session')
 def kernel_run(tmp_path_factory, request):
     """A prepared GUL + IL + RI kernel run directory (30 events, 290 locations, 4 RI inuring priorities).

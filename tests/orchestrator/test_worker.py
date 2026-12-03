@@ -12,15 +12,7 @@ from oasislmf.execution.orchestrator import worker
 from oasislmf.execution.orchestrator.outputs import JobError
 from oasislmf.execution.orchestrator.plan import OutputJob
 
-from .test_chain import expected_streams, make_spec
-from .test_pool import FAKE_FACTORIES, TAPS, fake_headers
-
-
-@pytest.fixture
-def run_dir(tmp_path):
-    path = tmp_path / 'run'
-    (path / 'input').mkdir(parents=True)
-    return path
+from .fakes import FAKE_FACTORIES, FAKES, TAPS, expected_streams, fake_headers, make_spec
 
 
 def serve(run_dir, out_dir, messages, factories=FAKE_FACTORIES, jobs_only=False):
@@ -55,7 +47,7 @@ def test_serve_runs_chunks_until_stop(tmp_path, run_dir):
 
 
 def test_serve_reports_a_chain_that_cannot_be_built(tmp_path, run_dir):
-    factories = {**FAKE_FACTORIES, 'gul': 'tests.orchestrator.test_chain:NoSuchGul'}
+    factories = {**FAKE_FACTORIES, 'gul': f'{FAKES}:NoSuchGul'}
     status, sent = serve(run_dir, tmp_path, [{'type': 'stop'}], factories=factories)
     assert status == worker.EXIT_ERROR
     assert [m['type'] for m in sent] == ['hello', 'error']

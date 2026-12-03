@@ -1,8 +1,6 @@
 import contextlib
 import csv
-import faulthandler
 import json
-import logging
 import os
 import shutil
 import signal
@@ -10,7 +8,6 @@ import site
 import subprocess
 import sys
 import time
-import warnings
 from multiprocessing.connection import Client, Listener
 
 import numpy as np
@@ -18,202 +15,17 @@ import psutil
 import pytest
 
 from oasislmf.execution.orchestrator import cli, inline, pool
-from oasislmf.execution.orchestrator.chain import Chain, ChainSpec
+from oasislmf.execution.orchestrator.chain import ChainSpec
 from oasislmf.execution.orchestrator.chunks import make_chunks
-from oasislmf.execution.orchestrator.worker import stage_name
 from oasislmf.execution.resource_monitor import ORCHESTRATOR_TOOL, ORCHESTRATOR_WORKER_MODULE, ResourceMonitor
 
 from tests.bash_support import bash_available
 
-from .test_chain import FakeFm, FakeGul, FakeSummary, expected_streams, expected_tree_files, make_spec, make_tree_spec, read_tree_files
+from .fakes import (CRASH_EVENT, FAKE_FACTORIES, FAKES, FM_RAISE_EVENT, HANG_EVENT, RAISE_EVENT, TAPS, TIMEOUT, TREE_FACTORY_STRINGS,
+                    FakeFm, FakeGul, check_fake_outputs, deadline, descendants, expected_tree_files, fake_headers, make_spec,
+                    make_tree_spec, read_tree_files, run_pool)
 from .tools.compare_streams import compare_dirs_bytes
 from .tools.reference_streams import DEFAULT_GUL_ARGS
-
-TAPS = ['gul', 'il', 'ri']
-THIS = 'tests.orchestrator.test_pool'
-FAKE_FACTORIES = {'gul': 'tests.orchestrator.test_chain:FakeGul', 'fm': 'tests.orchestrator.test_chain:FakeFm'}
-RAISE_EVENT = 13
-CRASH_EVENT = 17
-HANG_EVENT = 2
-FM_RAISE_EVENT = 22
-TIMEOUT = 120
-STDERR_EVENT = 5
-
-
-class RaisingGul(FakeGul):
-    """Raises on RAISE_EVENT."""
-
-    def process_event(self, event_id, out):
-        if event_id == RAISE_EVENT:
-            raise ValueError(f'bad event {event_id}')
-        super().process_event(event_id, out)
-
-
-class CrashingGul(FakeGul):
-    """Exits the worker process abruptly on CRASH_EVENT, as a segfault would."""
-
-    def process_event(self, event_id, out):
-        if event_id == CRASH_EVENT:
-            sys.stderr.write('about to crash\n')
-            sys.stderr.flush()
-            os._exit(3)
-        super().process_event(event_id, out)
-
-
-class SegfaultGul(FakeGul):
-    """Crashes the worker process with a segmentation fault on CRASH_EVENT, as a native kernel can."""
-
-    def process_event(self, event_id, out):
-        if event_id == CRASH_EVENT:
-            faulthandler._sigsegv()
-        super().process_event(event_id, out)
-
-
-class StderrGul(FakeGul):
-    """Writes an error line to stderr on STDERR_EVENT and carries on."""
-
-    def process_event(self, event_id, out):
-        if event_id == STDERR_EVENT:
-            sys.stderr.write('ERROR: something went wrong\n')
-            sys.stderr.flush()
-        super().process_event(event_id, out)
-
-
-class WarningGul(FakeGul):
-    """Issues a Python warning on STDERR_EVENT, which the stderr guard ignores."""
-
-    def process_event(self, event_id, out):
-        if event_id == STDERR_EVENT:
-            warnings.warn('this is only a warning', UserWarning)
-            sys.stderr.flush()
-        super().process_event(event_id, out)
-
-
-def deprecated_helper():
-    """Warns as library deprecations do, about its caller's line (stacklevel=2)."""
-    warnings.warn('this helper is deprecated', FutureWarning, stacklevel=2)
-
-
-class CallerWarningGul(FakeGul):
-    """Calls a helper that warns with stacklevel=2 on STDERR_EVENT, and logs on the gulmc manager's logger."""
-
-    def process_event(self, event_id, out):
-        if event_id == STDERR_EVENT:
-            deprecated_helper()
-            logging.getLogger('oasislmf.pytools.gulmc.manager').info('info record of the gul stage')
-            logging.getLogger('oasislmf.pytools.gulmc.manager').warning('warning record of the gul stage')
-        super().process_event(event_id, out)
-
-
-class SlowGul(FakeGul):
-    """Takes a little time per event, so that a resource monitor sees the worker."""
-
-    def process_event(self, event_id, out):
-        time.sleep(0.05)
-        super().process_event(event_id, out)
-
-
-class FailingSetupGul(FakeGul):
-    def __init__(self, run_dir, **kwargs):
-        raise OSError('cannot open footprint')
-
-
-class RaisingFm(FakeFm):
-    """Raises in the IL step for FM_RAISE_EVENT."""
-
-    def process_block(self, block, gross_out=None, net_out=None):
-        values = np.frombuffer(block.tobytes(), dtype=np.int32)
-        if self.static_path == 'input' and values[0] == FM_RAISE_EVENT:
-            raise RuntimeError('fm kernel failed')
-        super().process_block(block, gross_out, net_out)
-
-
-class HangOrRaiseGul(FakeGul):
-    """On HANG_EVENT starts a grandchild process and hangs; on RAISE_EVENT waits for that grandchild, then raises."""
-
-    def process_event(self, event_id, out):
-        pid_file = os.path.join(self.run_dir, 'grandchild.pid')
-        if event_id == HANG_EVENT:
-            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
-            with open(pid_file + '.tmp', 'w') as f:
-                f.write(str(child.pid))
-            os.replace(pid_file + '.tmp', pid_file)
-            time.sleep(600)
-        if event_id == RAISE_EVENT:
-            deadline = time.monotonic() + 60
-            while not os.path.exists(pid_file) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            raise ValueError('raised while another worker hangs')
-        super().process_event(event_id, out)
-
-
-@contextlib.contextmanager
-def deadline(seconds=TIMEOUT):
-    """Fail with TimeoutError instead of hanging, where SIGALRM exists (a no-op elsewhere)."""
-    if not hasattr(signal, 'SIGALRM'):
-        yield
-        return
-
-    def expire(signum, frame):
-        raise TimeoutError(f'no result after {seconds} s')
-
-    previous = signal.signal(signal.SIGALRM, expire)
-    signal.alarm(seconds)
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
-
-
-def run_pool(*args, timeout=TIMEOUT, **kwargs):
-    """pool.run_chunks under a deadline."""
-    with deadline(timeout):
-        return pool.run_chunks(*args, **kwargs)
-
-
-@pytest.fixture
-def run_dir(tmp_path):
-    path = tmp_path / 'run'
-    (path / 'input').mkdir(parents=True)
-    return path
-
-
-def fake_headers():
-    return Chain(make_spec(), factories={'gul': FakeGul, 'fm': FakeFm}).headers
-
-
-def check_fake_outputs(out_dir, chunks, taps=TAPS):
-    headers = fake_headers()
-    assert sorted(os.listdir(out_dir)) == sorted(f'{tap}_P{k}.bin' for tap in taps for k in range(1, len(chunks) + 1))
-    for k, chunk in enumerate(chunks, 1):
-        expected = expected_streams([int(e) for e in chunk])
-        for tap in taps:
-            assert (out_dir / f'{tap}_P{k}.bin').read_bytes() == headers[tap] + expected[tap], (tap, k)
-
-
-INTERPRETER_HELPERS = ('multiprocessing.resource_tracker', 'multiprocessing.forkserver')
-
-
-def descendants():
-    """Live descendants of the test process, other than the interpreter's multiprocessing helpers.
-
-    Where multiprocessing does not start processes by fork (spawn on macOS and Windows, forkserver on
-    Linux from Python 3.14), the first multiprocessing lock the process makes (tqdm makes one for its
-    first progress bar) starts a resource tracker that lives as long as the interpreter. A process that
-    exits during the scan (seen on Windows, where a terminated worker can still be listed) is gone.
-    """
-    alive = []
-    for proc in psutil.Process().children(recursive=True):
-        try:
-            if proc.status() == psutil.STATUS_ZOMBIE or any(helper in ' '.join(proc.cmdline()) for helper in INTERPRETER_HELPERS):
-                continue
-        except (psutil.NoSuchProcess, psutil.ZombieProcess):
-            continue
-        except psutil.AccessDenied:
-            pass
-        alive.append(proc)
-    return alive
 
 
 def check_stats_shape(stats, chunks, n_workers):
@@ -405,7 +217,7 @@ def test_pool_stage_exception_stops_run_with_stage_chunk_event(tmp_path, run_dir
     k = next(i for i, c in enumerate(chunks, 1) if RAISE_EVENT in c)
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, n_workers,
-                 factories={'gul': f'{THIS}:RaisingGul', 'fm': FAKE_FACTORIES['fm']})
+                 factories={'gul': f'{FAKES}:RaisingGul', 'fm': FAKE_FACTORIES['fm']})
     error = info.value
     assert (error.stage, error.chunk, error.event) == ('gul', k, RAISE_EVENT)
     assert error.returncode is not None and error.returncode != 0
@@ -420,7 +232,7 @@ def test_pool_fm_exception_names_fm_step(tmp_path, run_dir):
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
-                 factories={'gul': FAKE_FACTORIES['gul'], 'fm': f'{THIS}:RaisingFm'})
+                 factories={'gul': FAKE_FACTORIES['gul'], 'fm': f'{FAKES}:RaisingFm'})
     assert info.value.stage == 'il (fm step 1)'
     assert info.value.event == FM_RAISE_EVENT
     assert 'fm kernel failed' in str(info.value)
@@ -430,7 +242,7 @@ def test_pool_fm_exception_names_fm_step(tmp_path, run_dir):
 def test_pool_setup_failure(tmp_path, run_dir):
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), [[1], [2]], tmp_path / 'out', TAPS, 2,
-                 factories={'gul': f'{THIS}:FailingSetupGul', 'fm': FAKE_FACTORIES['fm']})
+                 factories={'gul': f'{FAKES}:FailingSetupGul', 'fm': FAKE_FACTORIES['fm']})
     assert info.value.stage == 'setup'
     assert 'cannot open footprint' in str(info.value)
     assert descendants() == []
@@ -441,7 +253,7 @@ def test_pool_worker_crash_reports_chunk_exit_code_and_stderr(tmp_path, run_dir)
     k = next(i for i, c in enumerate(chunks, 1) if CRASH_EVENT in c)
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
-                 factories={'gul': f'{THIS}:CrashingGul', 'fm': FAKE_FACTORIES['fm']})
+                 factories={'gul': f'{FAKES}:CrashingGul', 'fm': FAKE_FACTORIES['fm']})
     assert info.value.chunk == k
     assert info.value.returncode == 3
     assert 'about to crash' in info.value.stderr_tail
@@ -454,7 +266,7 @@ def test_pool_worker_segfault_leaves_a_python_traceback_in_its_stderr(tmp_path, 
     k = next(i for i, c in enumerate(chunks, 1) if CRASH_EVENT in c)
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
-                 factories={'gul': f'{THIS}:SegfaultGul', 'fm': FAKE_FACTORIES['fm']})
+                 factories={'gul': f'{FAKES}:SegfaultGul', 'fm': FAKE_FACTORIES['fm']})
     assert info.value.chunk == k
     assert info.value.returncode != 0
     assert 'in process_event' in info.value.stderr_tail
@@ -470,7 +282,7 @@ def test_stderr_errors_ignores_blank_lines_and_python_warnings():
 
 def test_pool_stderr_guard_fails_on_an_error_line(tmp_path, run_dir):
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
-    factories = {'gul': f'{THIS}:StderrGul', 'fm': FAKE_FACTORIES['fm']}
+    factories = {'gul': f'{FAKES}:StderrGul', 'fm': FAKE_FACTORIES['fm']}
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2, factories=factories, stderr_guard=True,
                  log_dir=str(tmp_path / 'log'))
@@ -514,7 +326,7 @@ def test_pool_stderr_guard_ignores_warnings(tmp_path, run_dir, gul):
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
     log_dir = tmp_path / 'log'
     run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2, stderr_guard=True, log_dir=str(log_dir),
-             factories={'gul': f'{THIS}:{gul}', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir))
+             factories={'gul': f'{FAKES}:{gul}', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir))
     check_fake_outputs(tmp_path / 'out', chunks)
     stderr = ''.join(p.read_text() for p in log_dir.glob('orchestrator_worker_*.err'))
     assert 'Warning' not in stderr
@@ -528,7 +340,7 @@ def test_pool_worker_log_has_stage_records_at_the_log_level(tmp_path, run_dir, l
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
     log_dir = tmp_path / 'log'
     run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2, stderr_guard=True, log_dir=str(log_dir),
-             factories={'gul': f'{THIS}:CallerWarningGul', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir, log_level))
+             factories={'gul': f'{FAKES}:CallerWarningGul', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir, log_level))
     logs = worker_logs(log_dir)
     assert 'oasislmf.pytools.gulmc.manager - WARNING - warning record of the gul stage' in logs
     assert ('info record of the gul stage' in logs) == info_logged
@@ -539,21 +351,23 @@ def test_pool_worker_log_has_the_failure(tmp_path, run_dir):
     log_dir = tmp_path / 'log'
     with pytest.raises(pool.WorkerError):
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 1, log_dir=str(log_dir),
-                 factories={'gul': f'{THIS}:RaisingGul', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir))
+                 factories={'gul': f'{FAKES}:RaisingGul', 'fm': FAKE_FACTORIES['fm']}, env=worker_env(log_dir))
     assert f'ValueError: bad event {RAISE_EVENT}' in worker_logs(log_dir)
 
 
 def test_resource_monitor_reports_pool_workers(tmp_path, run_dir):
     assert ORCHESTRATOR_WORKER_MODULE == pool.WORKER_MODULE
     chunks = make_chunks(np.arange(1, 41, dtype=np.int32), 2)
+    monitor_csv = tmp_path / 'monitor' / 'resource_monitor.csv'
+    spec = make_spec(str(run_dir))
+    spec.gul['monitor_csv'] = str(monitor_csv)
     monitor = ResourceMonitor(str(tmp_path / 'monitor'), poll_interval=0.1, generate_report=False)
     monitor.start(os.getpid())
     try:
-        stats = run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
-                         factories={'gul': f'{THIS}:SlowGul', 'fm': FAKE_FACTORIES['fm']})
+        stats = run_pool(spec, chunks, tmp_path / 'out', TAPS, 2, factories={'gul': f'{FAKES}:MonitoredGul', 'fm': FAKE_FACTORIES['fm']})
     finally:
         monitor.stop()
-    with open(tmp_path / 'monitor' / 'resource_monitor.csv', newline='') as f:
+    with open(monitor_csv, newline='') as f:
         rows = [row for row in csv.DictReader(f) if row['tool'] == ORCHESTRATOR_TOOL]
     worker_pids = {str(w['pid']) for w in stats['workers']}
     assert worker_pids <= {row['pid'] for row in rows}
@@ -563,7 +377,7 @@ def test_pool_failure_terminates_hanging_workers_and_their_children(tmp_path, ru
     chunks = [np.array([1, HANG_EVENT, 3], dtype=np.int32), np.array([4, RAISE_EVENT], dtype=np.int32)]
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_spec(str(run_dir)), chunks, tmp_path / 'out', TAPS, 2,
-                 factories={'gul': f'{THIS}:HangOrRaiseGul', 'fm': FAKE_FACTORIES['fm']}, kill_grace=2)
+                 factories={'gul': f'{FAKES}:HangOrRaiseGul', 'fm': FAKE_FACTORIES['fm']}, kill_grace=2)
     assert (info.value.chunk, info.value.event) == (2, RAISE_EVENT)
     grandchild = int((run_dir / 'grandchild.pid').read_text())
     deadline = time.monotonic() + 10
@@ -571,15 +385,6 @@ def test_pool_failure_terminates_hanging_workers_and_their_children(tmp_path, ru
         time.sleep(0.05)
     assert not psutil.pid_exists(grandchild) or psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
     assert descendants() == []
-
-
-def test_stage_name():
-    chain = Chain(make_spec(n_ri=2), factories={'gul': FakeGul, 'fm': FakeFm})
-    assert [stage_name(chain, i) for i in (None, 0, 1, 2)] == ['gul', 'il (fm step 1)', 'ri (fm step 2)', 'ri (fm step 3)']
-
-
-def test_cli_get_executor_pool():
-    assert cli.get_executor('pool') is pool
 
 
 def kernel_spec(kernel_run):
@@ -610,17 +415,6 @@ def test_pool_kernel_byte_identical_to_reference_and_inline(kernel_run, request,
     assert descendants() == []
 
 
-TREE_FACTORY_STRINGS = {**FAKE_FACTORIES, 'summary': 'tests.orchestrator.test_chain:FakeSummary',
-                        'elt': 'tests.orchestrator.test_chain:FakeElt', 'plt': 'tests.orchestrator.test_chain:FakePlt'}
-
-
-class RaisingSummary(FakeSummary):
-    def process_block(self, block, outs, idx_outs=None):
-        if self.run_type == 'il' and np.frombuffer(block.tobytes(), dtype=np.int32)[0] == 2 * FM_RAISE_EVENT + 2:
-            raise ValueError('summary failed')
-        super().process_block(block, outs, idx_outs)
-
-
 @pytest.mark.parametrize('n_chunks, n_workers', [(5, 2), (3, 3)])
 def test_pool_tree_writes_chunk_files_and_taps(tmp_path, run_dir, n_chunks, n_workers):
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), n_chunks)
@@ -635,7 +429,7 @@ def test_pool_summary_exception_names_summary_stage(tmp_path, run_dir):
     chunks = make_chunks(np.arange(1, 31, dtype=np.int32), 3)
     with pytest.raises(pool.WorkerError) as info:
         run_pool(make_tree_spec(str(run_dir)), chunks, tmp_path / 'out', [], 2,
-                 factories={**TREE_FACTORY_STRINGS, 'summary': f'{THIS}:RaisingSummary'})
+                 factories={**TREE_FACTORY_STRINGS, 'summary': f'{FAKES}:RaisingSummary'})
     assert info.value.stage == 'summary il'
     assert info.value.event == FM_RAISE_EVENT
     assert 'summary failed' in str(info.value)
@@ -811,9 +605,8 @@ def test_pool_send_to_a_dead_worker_is_a_worker_error(tmp_path, run_dir, pending
 
 
 def test_pool_unexpected_message_is_a_worker_error(tmp_path, run_dir):
-    with bare_pool(tmp_path, run_dir, exited_worker(tmp_path, 0)) as p:
-        with pytest.raises(pool.WorkerError, match='unexpected message'):
-            p._handle(p.workers[0], {'type': 'bogus'})
+    with bare_pool(tmp_path, run_dir, exited_worker(tmp_path, 0)) as p, pytest.raises(pool.WorkerError, match='unexpected message'):
+        p._handle(p.workers[0], {'type': 'bogus'})
 
 
 def test_pool_terminates_a_stopped_worker_that_does_not_exit(tmp_path, run_dir):
@@ -830,7 +623,7 @@ IGNORE_TERM = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='SIGTERM cannot be ignored on Windows')
-def test_terminate_kills_processes_that_ignore_sigterm(tmp_path):
+def test_terminate_kills_processes_that_ignore_sigterm():
     grandchild = IGNORE_TERM + 'print(flush=True); time.sleep(600)'
     child = (IGNORE_TERM + 'import subprocess, sys; '
              f'g = subprocess.Popen([sys.executable, "-c", {grandchild!r}], stdout=subprocess.PIPE); '
