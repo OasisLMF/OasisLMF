@@ -120,9 +120,7 @@ def _check_duplicates(event_ids, areaperil_ids, intensity_bin_ids,
 
 @nb.njit(cache=True, error_model="numpy")
 def _intensity_out_of_range(intensity_bin_ids, max_val):
-    """Early-exit check for any intensity_bin_id outside [1, max_val]. 0 or below would wrap to
-    the last intensity column when gulmc indexes vuln_array with intensity_bin_id - 1.
-    """
+    """Early-exit check for any intensity_bin_id outside [1, max_val], the ids of the intensity_bin_dict."""
     for v in intensity_bin_ids:
         if v > max_val or v < 1:
             return True

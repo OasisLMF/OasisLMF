@@ -182,6 +182,17 @@ def _fast_lookup(value, range_start, factor, table, N):
     return table[index]
 
 
+@njit(cache=True, fastmath=True, inline='always')
+def norm_inv_cdf_lookup(u, x_min, inv_factor, norm_inv_cdf, N):
+    """The standard normal quantile of the uniform ``u``, from the ``norm_inv_cdf`` table.
+
+    The table's lower entry in the middle, linear interpolation in the tails.
+    """
+    if u < epsilon or u > 1.0 - epsilon:
+        return _interpolate_lookup(u, x_min, inv_factor, norm_inv_cdf, N)
+    return _fast_lookup(u, x_min, inv_factor, norm_inv_cdf, N)
+
+
 @njit(cache=True, fastmath=True)
 def get_corr_rval(x_unif, y_unif, rho, x_min, norm_inv_cdf, inv_factor, cdf_min,
                   norm_cdf, norm_factor, Nsamples, z_unif):
@@ -191,30 +202,59 @@ def get_corr_rval(x_unif, y_unif, rho, x_min, norm_inv_cdf, inv_factor, cdf_min,
     norm_factor = (N - 1) / (cdf_max - cdf_min)
     Uses fast lookup for the middle values and interpolation for the tail values.
 
-    Previously `get_corr_rval_float` used by GulMC, now shared by both GULs
+    Used by gulpy. gulmc puts the shared values in normal space once per event and calls
+    ``get_corr_rval_norm`` instead.
     """
     # Numba types sqrt(rho) as rho's own float width; round explicitly so the pure-Python path matches
     sqrt_rho = oasis_float_type(sqrt(rho))
     sqrt_1_minus_rho = sqrt(1. - np.float64(rho))
     N = len(norm_inv_cdf)
-    eps = epsilon
-    upper = 1.0 - eps
 
     for i in range(Nsamples):
-        x_i = x_unif[i]
-        y_i = y_unif[i]
-
-        if x_i < eps or x_i > upper:
-            x_norm = _interpolate_lookup(x_i, x_min, inv_factor, norm_inv_cdf, N)
-        else:
-            x_norm = _fast_lookup(x_i, x_min, inv_factor, norm_inv_cdf, N)
-
-        if y_i < eps or y_i > upper:
-            y_norm = _interpolate_lookup(y_i, x_min, inv_factor, norm_inv_cdf, N)
-        else:
-            y_norm = _fast_lookup(y_i, x_min, inv_factor, norm_inv_cdf, N)
+        x_norm = norm_inv_cdf_lookup(x_unif[i], x_min, inv_factor, norm_inv_cdf, N)
+        y_norm = norm_inv_cdf_lookup(y_unif[i], x_min, inv_factor, norm_inv_cdf, N)
 
         z_norm = sqrt_rho * x_norm + sqrt_1_minus_rho * y_norm
+
+        z_unif[i] = _interpolate_lookup(z_norm, cdf_min, norm_factor, norm_cdf, N)
+
+
+@njit(cache=True, fastmath=True)
+def to_norm_space(unif, x_min, inv_factor, norm_inv_cdf):
+    """Replace each uniform of the 2d ``unif`` with its standard normal quantile, in place.
+
+    For the correlated values of an event, which every item of a correlation group combines with
+    its own: transformed once here rather than once per item, building and sample (see
+    ``get_corr_rval_norm``).
+    """
+    for row in range(unif.shape[0]):
+        fill_norm_row(unif[row], unif[row], x_min, inv_factor, norm_inv_cdf)
+
+
+@njit(cache=True, fastmath=True, inline='always')
+def fill_norm_row(unif, norm, x_min, inv_factor, norm_inv_cdf):
+    """Write the standard normal quantile of each uniform of the 1d ``unif`` into ``norm``."""
+    N = len(norm_inv_cdf)
+    for i in range(unif.shape[0]):
+        norm[i] = norm_inv_cdf_lookup(unif[i], x_min, inv_factor, norm_inv_cdf, N)
+
+
+@njit(cache=True, fastmath=True)
+def get_corr_rval_norm(x_norm, y, y_is_norm, rho, x_min, norm_inv_cdf, inv_factor, cdf_min,
+                       norm_cdf, norm_factor, Nsamples, z_unif):
+    """``get_corr_rval`` with the shared values already in normal space (``to_norm_space``).
+
+    The item's own values ``y`` are uniforms, or already their normal quantiles when ``y_is_norm``
+    (``fill_norm_row``), in which case only the combination's cdf is looked up.
+    """
+    sqrt_rho = sqrt(rho)
+    sqrt_1_minus_rho = sqrt(1. - rho)
+    N = len(norm_inv_cdf)
+
+    for i in range(Nsamples):
+        y_norm = y[i] if y_is_norm else norm_inv_cdf_lookup(y[i], x_min, inv_factor, norm_inv_cdf, N)
+
+        z_norm = sqrt_rho * x_norm[i] + sqrt_1_minus_rho * y_norm
 
         z_unif[i] = _interpolate_lookup(z_norm, cdf_min, norm_factor, norm_cdf, N)
 
@@ -448,6 +488,74 @@ def _lh_philox_block(k0, k1, building, n, perms, out):
             k += 1
         if k < n:
             out[k] = (perms[k] - np.float64(w2) * PHILOX_INV32) * inv_n
+
+
+@njit(cache=True, fastmath=True)
+def _lh_philox_partial_block(k0, k1, building, n, samples, m, perms, swapped, out):
+    """Write the values of ``m`` samples of a (key, building) Latin Hypercube block of ``n``.
+
+    For a building of which only some samples are used. The shuffle of ``_lh_philox_block`` is
+    run for its first ``m`` swaps only: they settle positions ``n - m .. n - 1``, a uniformly
+    random ordered choice of ``m`` distinct strata, given in that order to ``samples[:m]``. Each
+    sample keeps its own jitter word. So the values form part of a valid Latin Hypercube, and
+    with ``m == n`` and ``samples`` = 0..n-1 they are ``_lh_philox_block``'s.
+
+    Which stratum a sample gets depends on the set of samples asked for, so every user of a
+    (key, building) block in an event must ask for the same set.
+
+    The cost is O(m), not O(n): ``perms`` holds the identity 1..n on entry, and the swaps are
+    undone before returning, so it holds it again for the next call.
+
+    Args:
+        k0 (uint32): low word of the Philox key (the seed).
+        k1 (uint32): high word of the Philox key.
+        building (int): 0-based building coordinate, written to counter word ``c2``.
+        n (int): number of samples in the block (``S``).
+        samples (array[int]): the 0-based samples wanted, ``m`` of them, distinct.
+        m (int): number of samples wanted, at most ``n``.
+        perms (array[float64]): length ``n``, holding ``k + 1`` at ``k``; left so.
+        swapped (array[int64]): scratch of at least ``m``, the position each swap exchanged with.
+        out (array[float64]): its first ``m`` entries are written, ``out[i]`` for ``samples[i]``.
+    """
+    zero = np.uint32(0)
+    bldg = np.uint32(building)
+    inv_n = np.float64(1.0) / np.float64(n)
+
+    # the first m swaps of _lh_philox_block's shuffle, same words in the same order (the last
+    # position needs no swap, hence n - 1 at most)
+    n_swaps = min(m, n - 1)
+    idx = n - 1
+    swap = 0
+    ctr = np.uint32(0)
+    while swap < n_swaps:
+        w0, w1, w2, w3 = _philox4x32_7(ctr, PHILOX_STREAM_SHUFFLE, bldg, zero, k0, k1)
+        ctr = np.uint32(ctr + 1)
+        for lane in range(4):
+            if swap == n_swaps:
+                break
+            w = w0 if lane == 0 else (w1 if lane == 1 else (w2 if lane == 2 else w3))
+            jj = int(np.float64(w) * PHILOX_INV32 * np.float64(idx + 1))
+            swapped[swap] = jj
+            t = perms[idx]
+            perms[idx] = perms[jj]
+            perms[jj] = t
+            idx -= 1
+            swap += 1
+
+    for i in range(m):
+        sample = samples[i]
+        w0, w1, w2, w3 = _philox4x32_7(np.uint32(sample >> 2), PHILOX_STREAM_JITTER, bldg, zero, k0, k1)
+        lane = sample & 3
+        w = w0 if lane == 0 else (w1 if lane == 1 else (w2 if lane == 2 else w3))
+        out[i] = (perms[n - m + i] - np.float64(w) * PHILOX_INV32) * inv_n
+
+    # undo the swaps, last first, back to the identity
+    for swap in range(n_swaps - 1, -1, -1):
+        idx = n - 1 - swap
+        jj = swapped[swap]
+        t = perms[idx]
+        perms[idx] = perms[jj]
+        perms[jj] = t
 
 
 @njit(cache=True, fastmath=True)

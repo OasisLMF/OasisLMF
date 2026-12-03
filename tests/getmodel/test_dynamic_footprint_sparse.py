@@ -23,7 +23,8 @@ from oasis_data_manager.filestore.backends.local import LocalStorage
 from oasislmf.pytools.getmodel.common import (
     SECTION_MERGE_OPTIONS,
     event_defintion_filename, hazard_case_filename, parquetfootprint_meta_filename)
-from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic, OasisFootPrintError
+from oasislmf.pytools.getmodel.footprint import (
+    Footprint, FootprintParquetDynamic, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
 from oasislmf.utils.path import setcwd
 
 # the sections a flat file holds are found by pushing a section_id filter down to the reader,
@@ -75,8 +76,8 @@ def write_parquet(df, path, partitioned):
 
 def build_model(tmp_path, event_definition=None, hazard_case=None,
                 partition_event_definition=True, partition_hazard_case=True,
-                sections=None, areaperil_ids=None):
-    """Lay out a dynamic footprint model on disk.
+                sections=None, areaperil_ids=None, meta=None):
+    """Lay out a dynamic footprint model on disk, ``meta`` adding keys to its footprint meta file.
 
     Returns: (LocalStorage, Path) the model (static) storage and the run directory.
     """
@@ -89,7 +90,7 @@ def build_model(tmp_path, event_definition=None, hazard_case=None,
     input_dir.mkdir(parents=True, exist_ok=True)
 
     with open(static_dir / parquetfootprint_meta_filename, 'w') as meta_file:
-        json.dump({'num_intensity_bins': 10, 'has_intensity_uncertainty': 0}, meta_file)
+        json.dump({'num_intensity_bins': 10, 'has_intensity_uncertainty': 0, **(meta or {})}, meta_file)
 
     write_parquet(event_definition, static_dir / event_defintion_filename, partition_event_definition)
     write_parquet(hazard_case, static_dir / hazard_case_filename, partition_hazard_case)
@@ -211,6 +212,66 @@ def test_a_lazy_footprint_loads_only_to_save(tmp_path, footprint_reads):
         assert footprint_reads == []
         assert footprint.save_shared(str(tmp_path / 'shared'))
         assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
+
+
+@pytest.mark.parametrize('partition_hazard_case', [True, False])
+def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monkeypatch, partition_hazard_case):
+    """A lazy save reads the hazard case a few sections at a time, never holding it whole.
+
+    Read one section at a time here, with an areaperil in sections of different parts, it must still
+    write the same files as the save of a loaded footprint: rows in order, the (section, return period)
+    runs, and the areaperils lying in several sections.
+    """
+    hazard_case = make_hazard_case([(section, areaperil_id, return_period, intensity)
+                                    for section, areaperil_ids in ((1, (100, 500)), (2, (200,)), (3, (300, 500)))
+                                    for areaperil_id in areaperil_ids
+                                    for return_period, intensity in ((20, 8), (10, 4))])
+    event_definition = make_event_definition([(1, section, 10, 20, 0.5, 15) for section in (1, 2, 3)])
+    storage, run_dir = build_model(tmp_path, event_definition=event_definition, hazard_case=hazard_case,
+                                   partition_hazard_case=partition_hazard_case)
+
+    with open_footprint(storage, run_dir) as footprint:
+        assert footprint.save_shared(str(tmp_path / 'from_memory'))
+    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_chunk_rows', 1)
+    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_first_sections', 1)
+    with open_footprint(storage, run_dir, lazy=True) as footprint:
+        assert footprint.save_shared(str(tmp_path / 'in_parts'))
+
+    names = sorted(path.name for path in (tmp_path / 'from_memory').iterdir())
+    assert names == sorted(path.name for path in (tmp_path / 'in_parts').iterdir())
+    for name in names:
+        if name.endswith('.npy'):
+            assert (tmp_path / 'from_memory' / name).read_bytes() == (tmp_path / 'in_parts' / name).read_bytes(), name
+    assert json.loads((tmp_path / 'from_memory' / 'manifest.json').read_text()) == \
+        json.loads((tmp_path / 'in_parts' / 'manifest.json').read_text())
+    assert np.load(tmp_path / 'in_parts' / 'confluence_areaperils.npy').tolist() == [500]
+    # by section, then return period: each section's rows at 10, then at 20
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_sections.npy').tolist() == [1, 1, 2, 2, 3, 3]
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_return_periods.npy').tolist() == [10, 20, 10, 20, 10, 20]
+    assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_offsets.npy').tolist() == [0, 2, 4, 5, 6, 8, 10]
+
+
+@pytest.mark.parametrize('lazy', [True, False])
+def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monkeypatch, lazy):
+    """hazard_case_prepared in the meta file skips the sort and validation, not the section order.
+
+    With most sections needed the hazard case is one filtered dataset read, which lists the
+    partitions by directory name: section_id=10 comes before section_id=2.
+    """
+    monkeypatch.setattr(FootprintParquetDynamic, 'partition_read_max_share', 1 / 8)
+    saved = {}
+    for prepared in (False, True):
+        model_dir = tmp_path / str(prepared)
+        storage, run_dir = build_many_section_model(model_dir, num_sections=12, sections=list(range(1, 13)))
+        meta_path = model_dir / 'static' / parquetfootprint_meta_filename
+        meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), 'hazard_case_prepared': prepared}))
+        with open_footprint(storage, run_dir, lazy=lazy) as footprint:
+            assert footprint.hazard_case_prepared is prepared
+            assert footprint.save_shared(str(model_dir / 'shared'))
+        saved[prepared] = {path.name: path.read_bytes() for path in (model_dir / 'shared').iterdir()}
+    assert saved[True] == saved[False]
+    sections = np.load(tmp_path / 'True' / 'shared' / 'hazard_case.section_id.npy')
+    assert (np.diff(sections) >= 0).all()
 
 
 def test_opening_the_footprint_loads_its_sections(tmp_path, footprint_reads):
@@ -578,3 +639,12 @@ def test_a_distribution_with_no_probability_is_refused_at_load(tmp_path):
     with pytest.raises(OasisFootPrintError, match='adding up to 0'):
         with open_footprint(storage, run_dir):
             pass
+
+
+def test_confluence_counts_an_areaperil_once_per_section_across_return_periods():
+    # section 1 lists 7 at two return periods and 5 at one only; 5 is in section 2 as well
+    section_id = np.array([1, 1, 1, 1, 2, 2])
+    return_period = np.array([10, 10, 20, 20, 10, 10])
+    areaperil_id = np.array([5, 7, 7, 9, 5, 6], dtype=np.uint64)
+    runs = hazard_case_runs(section_id, return_period)
+    assert confluence_areaperils(areaperil_id, *runs).tolist() == [5]

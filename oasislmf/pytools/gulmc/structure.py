@@ -7,17 +7,25 @@ Follows the same pattern as ``oasislmf.pytools.fm.financial_structure``:
     allowing multiple gulmc processes to share physical memory pages through
     the OS page cache.
 """
+import ctypes
+import gc
+import hashlib
 import logging
 import os
 import shutil
+import sys
 
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import numba as nb
+import pandas as pd
+import pyarrow as pa
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import (building_count_dtype, load_as_ndarray, oasis_int, oasis_float)
+from oasislmf.pytools.common.data import (building_count_dtype, isin_sorted, load_as_ndarray, oasis_int, oasis_float, unique_sorted)
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
+from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils, read_blended_areaperil
+from oasislmf.pytools.common.damage_cdf import build_cdf_table
 from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverages, read_correlations
 from oasislmf.pytools.gul.structure import coverage_building_counts
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
@@ -37,8 +45,9 @@ from oasislmf.pytools.gulmc.common import (
     NormInversionParameters, coverage_type,
 )
 from oasislmf.pytools.gulmc.items import (
-    read_items, generate_item_map,
-    build_cdf_group_indices, get_dynamic_footprint_adjustments, get_peril_id,
+    read_items, build_item_mixed_cdf_groups, build_mixed_cdf_group_areaperils, build_item_placements, empty_placements,
+    build_areaperil_placements, generate_item_map,
+    build_vuln_member_blocks, get_dynamic_footprint_adjustments, get_peril_id, item_is_aggregate_vuln, item_is_computed,
 )
 from oasislmf.utils.path import setcwd
 
@@ -51,22 +60,49 @@ DYNAMIC_FOOTPRINT_DIR = 'dynamic_footprint'
 # (variable_name, filename) pairs for all arrays that are saved/loaded.
 # number of scalars load_gulmc_structure reads out of metadata.npy
 N_METADATA_FIELDS = 3
+# metadata value for "no placements were drawn": the model has no blended areaperil of more than one
+# placement, so the structure is valid for any sample size
+NO_PLACEMENT_SAMPLE_SIZE = -1
 
 ARRAY_FILES = [
     'items',
     'coverages',
     'item_map_ja_areaperil_ids',
     'item_map_ja_offsets',
-    'item_map_ja_vuln_ja_offsets',
-    'item_map_ja_vuln_ja_item_idxs',
+    'item_map_ja_mixed_cdf_group_idxs',
+    'item_map_ja_mixed_cdf_group_areaperil_idxs',
     'item_map_ja_id_ind',
-    'item_cdf_group_idx',
-    'areaperil_agg_vuln_idx_ja_offsets',
-    'areaperil_agg_vuln_idx_ja_data',
+    'item_mixed_cdf_groups',
+    'mixed_cdf_group_items_ja_offsets',
+    'mixed_cdf_group_items_ja_item_idxs',
+    'mixed_cdf_group_areaperil_ja_offsets',
+    'mixed_cdf_group_is_direct',
+    'item_map_ja_cell_leads',
+    'mixed_cdf_group_areaperil_ja_member_blocks',
+    'mixed_cdf_group_areaperil_ja_areaperil_idxs',
+    'blended_areaperil_ja_offsets',
+    'blended_areaperil_ja_probabilities',
+    'blended_areaperil_placement_ja_offsets',
+    'blended_areaperil_placement_ja_cum_weights',
+    'blended_areaperil_placement_ja_areaperil_j',
+    'blended_areaperil_ja_placement_offsets',
+    'blended_areaperil_ja_placements',
+    'placement_item_ind',
+    'placement_item_locations',
+    'placement_item_code_starts',
+    'placement_location_ja_offsets',
+    'placement_location_ja_placements',
+    'placement_location_ja_code_offsets',
+    'placement_location_ja_codes',
+    'vuln_member_ja_offsets',
+    'vuln_member_ja_rows',
+    'vuln_member_ja_weights',
     'damage_bins',
     'vuln_adj',
-    'vuln_array',
-    'conditional_vuln_array',
+    'vuln_cdf',
+    'vuln_cdf_lengths',
+    'cond_cdf',
+    'cond_cdf_lengths',
     'vuln_idx_to_cond_idx',
     'unique_peril_correlation_groups',
     'norm_inv_cdf',
@@ -272,7 +308,7 @@ def get_conditional_vulns(storage, damage_bins, ignore_file_type=set()):
             f"range [{int(damage_bin.min())}, {int(damage_bin.max())}]."
         )
 
-    cond_vuln_ids = np.unique(recs['vulnerability_id'])
+    cond_vuln_ids = unique_sorted(recs['vulnerability_id'])
     conditional_vuln_array = np.zeros((cond_vuln_ids.shape[0], num_damage_bins, num_damage_bins), dtype=oasis_float)
     # cond_vuln_ids is ascending (np.unique), so searchsorted gives each record's row
     conditional_vuln_array[np.searchsorted(cond_vuln_ids, recs['vulnerability_id']),
@@ -303,13 +339,13 @@ def get_conditional_vulns(storage, damage_bins, ignore_file_type=set()):
 def align_conditional_damage_axis(conditional_vuln_array, Ndamage_bins_max):
     """Align a conditional vulnerability matrix's dependent-damage axis to the vuln array's.
 
-    ``get_conditional_vulns`` sizes both axes from the damage_bin_dict, but the kernel copies a
-    conditional column straight into a ``vuln_pdf`` row (``resolve_item_cdfs``), whose width is
+    ``get_conditional_vulns`` sizes both axes from the damage_bin_dict, but a conditional cdf shares
+    the damage axis of the vulnerability cdfs (``build_cdf_table``), whose width is
     ``Ndamage_bins_max == vuln_array.shape[1]``. That comes from the vulnerability file (parquet
     metadata, the ``vulnerability.bin`` header, or ``max(damage_bin_id)`` for csv) and is not
     guaranteed to equal the damage_bin_dict size — a vulnerability file whose top damage bin is
-    unused makes it smaller. Drop the unreachable tail of the dependent-damage axis so the copy is
-    always a matching-shape assignment, and refuse the run outright in the opposite case, where a
+    unused makes it smaller. Drop the unreachable tail of the dependent-damage axis so the two
+    tables share one damage axis, and refuse the run outright in the opposite case, where a
     source's sampled damage bin could fall outside the conditional matrix's source axis.
 
     Args:
@@ -349,7 +385,7 @@ def align_conditional_damage_axis(conditional_vuln_array, Ndamage_bins_max):
     )
 
 
-def build_vuln_idx_to_cond_idx(items, cond_vuln_ids, n_vulns):
+def build_vuln_idx_to_cond_idx(items, item_is_aggregate, cond_vuln_ids, n_vulns):
     """Map each vulnerability's dense index to its conditional (damage-transition) matrix row.
 
     ``conditional_vuln_array`` is compact (one row per conditional vulnerability), while the kernel
@@ -358,14 +394,14 @@ def build_vuln_idx_to_cond_idx(items, cond_vuln_ids, n_vulns):
     normal hazard-indexed vulnerability.
 
     Only non-aggregate items carry a ``vulnerability_idx`` (``generate_item_map`` assigns it in the
-    non-aggregate branch only, and sets ``areaperil_agg_vuln_idx`` instead for aggregates), so
+    non-aggregate branch only, and records an aggregate block per item areaperil instead), so
     aggregate items are excluded: an aggregate vulnerability id that happens to collide with a
     conditional one must not scatter through an index that was never assigned. A dependent coverage
     may not use an aggregate vulnerability anyway — ``validate_coverage_dependency`` rejects that.
 
     Args:
-        items (np.ndarray): items table with 'vulnerability_id', 'vulnerability_idx' and
-            'areaperil_agg_vuln_idx'.
+        items (np.ndarray): items table with 'vulnerability_id' and 'vulnerability_idx'.
+        item_is_aggregate (np.ndarray[bool]): per item, whether its vulnerability is aggregate.
         cond_vuln_ids (np.ndarray): conditional vulnerability ids, ascending (from ``np.unique``).
         n_vulns (int): number of dense vulnerability indices (``vuln_array.shape[0]``).
 
@@ -377,11 +413,77 @@ def build_vuln_idx_to_cond_idx(items, cond_vuln_ids, n_vulns):
     if cond_vuln_ids.shape[0] == 0:
         return vuln_idx_to_cond_idx
 
-    present = np.isin(items['vulnerability_id'], cond_vuln_ids) & (items['areaperil_agg_vuln_idx'] < 0)
+    present = np.isin(items['vulnerability_id'], cond_vuln_ids) & ~item_is_aggregate
     # cond_vuln_ids is ascending, so searchsorted gives the conditional row
     vuln_idx_to_cond_idx[items['vulnerability_idx'][present]] = \
         np.searchsorted(cond_vuln_ids, items['vulnerability_id'][present]).astype(np.int64)
     return vuln_idx_to_cond_idx
+
+
+def item_location_placement_keys(input_path, items):
+    """Per item, its location's placement key and its building_id, from gul_summary_map.
+
+    The key is a 64-bit hash of the location's OED identifiers (PortNumber, AccNumber, LocNumber),
+    not of the generated loc_id, so a building keeps its placements when the portfolio is reordered
+    or split. It carries no event, because a building does not move between events.
+
+    Args:
+        input_path (str): the run's input directory.
+        items (np.ndarray): items table with 'item_id'.
+
+    Returns:
+        tuple(np.ndarray[uint64], np.ndarray[int64]): key and building_id per item.
+    """
+    columns = ['item_id', 'PortNumber', 'AccNumber', 'LocNumber', 'building_id']
+    parquet_path = os.path.join(input_path, 'gul_summary_map.parquet')
+    if os.path.exists(parquet_path):
+        summary_map = pd.read_parquet(parquet_path, columns=columns)
+    else:
+        # as text, as parquet holds them: inferred types would turn LocNumber '001' into 1, the same
+        # as LocNumber '1', and a csv run would draw other placements than a parquet one
+        summary_map = pd.read_csv(os.path.join(input_path, 'gul_summary_map.csv'), usecols=columns,
+                                  dtype={'PortNumber': str, 'AccNumber': str, 'LocNumber': str})
+    summary_map = summary_map.drop_duplicates('item_id').set_index('item_id')
+    missing = ~isin_sorted(items['item_id'], summary_map.index.to_numpy())
+    if missing.any():
+        raise OasisException(
+            f"blended areaperils: item_id {items['item_id'][missing][:5].tolist()} missing from gul_summary_map, "
+            f"which gives each item's location for its placement draw")
+    rows = summary_map.loc[items['item_id']]
+    locations = (rows['PortNumber'].astype(str) + '\x1f' + rows['AccNumber'].astype(str) + '\x1f'
+                 + rows['LocNumber'].astype(str)).to_numpy()
+    unique_locations, location_idx = np.unique(locations, return_inverse=True)
+    keys = np.array([int.from_bytes(hashlib.blake2b(f'placement\x1f{loc}'.encode(), digest_size=8).digest(), 'little')
+                     for loc in unique_locations], dtype=np.uint64)
+    return keys[location_idx], rows['building_id'].to_numpy(dtype=np.int64)
+
+
+def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
+                     blended_areaperil_placement_schemes, sample_size):
+    """Draw the placements, when the model has a blended areaperil of more than one placement.
+
+    Returns:
+        dict: the placement arrays of ``build_item_placements`` by name, with
+        ``placement_item_idxs`` replaced by ``placement_item_ind``, an id_index from item_idx to
+        its rank among the items that read a placement; and ``placement_sample_size``, the sample
+        size they were drawn for, or ``NO_PLACEMENT_SAMPLE_SIZE`` when no item needs one. A
+        portfolio without blending gets empty arrays: its items never look a placement up.
+    """
+    if np.diff(blended_areaperil_placement_ja_offsets).max(initial=1) <= 1:
+        placements = empty_placements()
+        placement_sample_size = NO_PLACEMENT_SAMPLE_SIZE
+    else:
+        if sample_size is None:
+            raise OasisException("blended areaperils: the sample size is needed to draw placements when the gulmc structure is built")
+        item_location_keys, item_building_ids = item_location_placement_keys(input_path, items)
+        placements = build_item_placements(
+            items, item_location_keys, item_building_ids,
+            blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
+            blended_areaperil_placement_schemes, sample_size)
+        placement_sample_size = int(sample_size)
+    placements['placement_item_ind'] = id_index_build(placements.pop('placement_item_idxs'))
+    placements['placement_sample_size'] = placement_sample_size
+    return placements
 
 
 def _structure_path(run_dir):
@@ -409,8 +511,10 @@ def gulmc_structure_exists(run_dir):
     if not os.path.isfile(metadata_path):
         return False
     try:
-        if np.load(metadata_path).shape[0] < N_METADATA_FIELDS:
-            logger.info('pre-computed gulmc structures are incomplete: rebuilding')
+        structure_path = _structure_path(run_dir)
+        if np.load(metadata_path).shape[0] != N_METADATA_FIELDS or not all(
+                os.path.isfile(os.path.join(structure_path, f'{name}.npy')) for name in ARRAY_FILES):
+            logger.info('pre-computed gulmc structures are incomplete or from another version: rebuilding')
             return False
     except Exception:
         logger.info('pre-computed gulmc structures are unreadable: rebuilding')
@@ -423,7 +527,7 @@ def dynamic_footprint_path(run_dir):
 
 
 def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint, model_df_engine,
-                     dynamic_footprint_dir=None):
+                     sample_size=None):
     """Build all read-only gulmc data structures from input files.
 
     This extracts the preparation logic from ``manager.run()`` into a
@@ -437,8 +541,9 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         peril_filter (list): list of perils to include (empty = all).
         dynamic_footprint (bool): whether to apply dynamic footprint logic.
         model_df_engine (str): engine for loading model dataframes.
-        dynamic_footprint_dir (str, optional): if given and the model has a dynamic footprint, save
-            its hazard there for the gulmc processes to memory-map. Defaults to None.
+        sample_size (int, optional): number of samples. Only needed, and then required, when the
+            model has a blended areaperil of more than one placement: placements are drawn here,
+            once for the run. Defaults to None.
 
     Returns:
         dict: mapping variable names to numpy arrays / scalars.
@@ -461,7 +566,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
             logger.debug(
                 f'Peril specific run: ({peril_filter}), {len(valid_areaperil_id)} AreaPerilID included out of {len(keys_tb)}')
         else:
-            valid_areaperil_id = np.unique(keys_tb['AreaPerilID'])
+            valid_areaperil_id = unique_sorted(keys_tb['AreaPerilID'])
     else:
         valid_areaperil_id = None
 
@@ -508,11 +613,11 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
                   'source_item_id': 0}
     )
     if valid_areaperil_id is not None:
-        items = items[np.isin(items['areaperil_id'], valid_areaperil_id)]
+        items = items[isin_sorted(items['areaperil_id'], valid_areaperil_id)]
     items = rfn.merge_arrays((items,
                               np.empty(items.shape,
                                        dtype=nb.from_dtype(np.dtype([("vulnerability_idx", oasis_int),
-                                                                     ("areaperil_agg_vuln_idx", oasis_int),
+                                                                     ("blended_areaperil_idx", oasis_int),
                                                                      ("packed_buildings", building_count_dtype)])))),
                              flatten=True)
     # building-packing, signed: magnitude is the number of buildings multiplexed into each item's
@@ -528,7 +633,6 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
                 f"covered by coverages.bin; the two files must be regenerated together."
             )
         items['packed_buildings'] = n_building_by_coverage[cov_i]
-    items['areaperil_agg_vuln_idx'] = -1
     # generate_item_map only assigns vulnerability_idx for non-aggregate items; initialise it so an
     # aggregate item never carries uninitialised memory into an array index
     items['vulnerability_idx'] = 0
@@ -566,22 +670,51 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
 
     items.sort(order=['areaperil_id', 'vulnerability_id'])
 
-    # --- item map (two-level jagged array) -------------------------------------
+    # --- blended areaperils and item areaperils -----------------------------------
+    # Every item reads its hazard through a blended areaperil: the ids listed in the model's blend
+    # table carry their placements, and every other id is the size-1 case (K = 1).
+    blend = read_blended_areaperil(model_storage, ignore_file_type, blended_areaperil_ids=items['areaperil_id'])
+    (items['blended_areaperil_idx'],
+     blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids, blended_areaperil_ja_probabilities,
+     blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
+     blended_areaperil_placement_ja_areaperil_j, blended_areaperil_placement_schemes) = build_blended_areaperils(
+        items, blend)
+    # per-areaperil structures are kept per mixed cdf group, not per item: a blended areaperil of K
+    # areaperils read by L items of one vulnerability costs K entries, not K * L
+    item_mixed_cdf_groups, mixed_cdf_groups, mixed_cdf_group_items_ja_offsets, mixed_cdf_group_items_ja_item_idxs = build_item_mixed_cdf_groups(
+        items, dynamic_footprint, blended_areaperil_placement_schemes)
+    # a group of an areaperil read directly: its cdf is that areaperil's own, shared with the blends reading it
+    mixed_cdf_group_is_direct = blended_areaperil_placement_schemes[mixed_cdf_groups['blended_areaperil_idx']] == -1
+    (mixed_cdf_group_areaperil_ja_offsets, entry_areaperil_ids, entry_vuln_ids,
+     entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs, item_map_ja_cell_leads) = build_mixed_cdf_group_areaperils(
+        mixed_cdf_groups, blended_areaperil_ja_offsets, blended_areaperil_ja_areaperil_ids)
+    n_mixed_cdf_group_areaperils = int(mixed_cdf_group_areaperil_ja_offsets[-1])
+    placements = build_placements(
+        input_path, items, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
+        blended_areaperil_placement_schemes, sample_size)
+    blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements = build_areaperil_placements(
+        blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_areaperil_j)
+    # an item counts once in its coverage however many areaperils it reads
+    np.add.at(coverages['max_items'], items['coverage_id'], 1)
+
+    # --- item map (areaperil -> group areaperils) ------------------------------
     (item_map_ja_areaperil_ids, item_map_ja_offsets,
-     item_map_ja_vuln_ja_offsets,
-     item_map_ja_vuln_ja_item_idxs,
+     item_map_ja_mixed_cdf_group_idxs, item_map_ja_mixed_cdf_group_areaperil_idxs,
+     mixed_cdf_group_areaperil_ja_agg_blocks,
      vuln_map, vuln_map_keys,
      areaperil_agg_vuln_idx_ja_offsets, areaperil_agg_vuln_idx_ja_data,
      areaperil_agg_vuln_idx_ja_areaperil_ids) = generate_item_map(
-        items,
-        coverages,
+        entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs,
+        mixed_cdf_groups, n_mixed_cdf_group_areaperils,
         agg_vuln_id_ja_id_ind, agg_vuln_id_ja_offsets, agg_vuln_id_ja_vuln_ids)
+    del entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group_idxs, entry_mixed_cdf_group_areaperil_idxs
     item_map_ja_id_ind = id_index_build(item_map_ja_areaperil_ids)
-
-    # CDF group indices
-    item_cdf_group_idx, n_cdf_groups = build_cdf_group_indices(
-        item_map_ja_vuln_ja_offsets, item_map_ja_vuln_ja_item_idxs,
-        items, dynamic_footprint if dynamic_footprint else None)
+    # each group areaperil is one item map entry: its areaperil, by which gulmc reads its hazard
+    mixed_cdf_group_areaperil_ja_areaperil_idxs = np.empty(n_mixed_cdf_group_areaperils, dtype=oasis_int)
+    mixed_cdf_group_areaperil_ja_areaperil_idxs[item_map_ja_mixed_cdf_group_areaperil_idxs] = np.repeat(
+        np.arange(item_map_ja_areaperil_ids.shape[0], dtype=oasis_int), np.diff(item_map_ja_offsets))
+    # an aggregate group keeps vulnerability_idx 0, never read (see generate_item_map)
+    items['vulnerability_idx'] = mixed_cdf_groups['vulnerability_idx'][item_mixed_cdf_groups]
 
     if aggregate_weights is not None:
         logger.debug('reconstruct aggregate vulnerability definitions and weights')
@@ -590,7 +723,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     del areaperil_agg_vuln_idx_ja_areaperil_ids  # only needed during setup
 
     # --- peril correlation groups ----------------------------------------------
-    unique_peril_correlation_groups = np.unique(items['peril_correlation_group'])
+    unique_peril_correlation_groups = unique_sorted(items['peril_correlation_group'])
 
     # --- coverage dependency forest --------------------------------------------
     # NB the dependent-vulnerability guard (each dependent vuln must have one intensity bin per
@@ -601,16 +734,12 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     # --- footprint (temporary open to get num_intensity_bins) ------------------
     # FootprintParquetDynamic.__enter__ reads input/sections.csv and input/keys.csv
     # via relative paths, so cwd must be the run directory. Lazy: a dynamic footprint's sections
-    # are only loaded if save_shared needs them, as the gulmc process that builds its own
-    # structures loads them again when it opens the footprint to run.
+    # are not loaded here; create_gulmc_structure saves them once these structures are freed.
     logger.debug('import footprint')
     with setcwd(run_dir), Footprint.load(model_storage, ignore_file_type,
                                          df_engine=model_df_engine,
                                          areaperil_ids=item_map_ja_areaperil_ids, lazy=True) as footprint_obj:
         num_intensity_bins = footprint_obj.num_intensity_bins
-        if dynamic_footprint_dir is not None and isinstance(footprint_obj, FootprintParquetDynamic):
-            if footprint_obj.save_shared(dynamic_footprint_dir):
-                logger.info(f"dynamic footprint saved to {dynamic_footprint_dir}")
 
     # --- vulnerabilities -------------------------------------------------------
     logger.debug('import vulnerabilities')
@@ -625,11 +754,30 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
                                  num_intensity_bins, ignore_file_type, df_engine=model_df_engine,
                                  allow_missing_vuln_ids=cond_vuln_ids)
 
-    # the kernel copies a conditional column into a vuln_pdf row of width vuln_array.shape[1]
-    # (Ndamage_bins_max), which the vulnerability file — not the damage_bin_dict — determines.
+    # a conditional cdf has the damage axis of the vulnerability cdfs, which the vulnerability file
+    # -- not the damage_bin_dict -- determines
     conditional_vuln_array = align_conditional_damage_axis(conditional_vuln_array, vuln_array.shape[1])
 
-    vuln_idx_to_cond_idx = build_vuln_idx_to_cond_idx(items, cond_vuln_ids, vuln_array.shape[0])
+    # an item with no group areaperil (every placement uncovered) is never computed and was never
+    # given a vulnerability_idx, so it must not scatter into the mapping
+    n_vulns = vuln_array.shape[0]
+    computed = item_is_computed(item_mixed_cdf_groups, mixed_cdf_group_areaperil_ja_offsets)
+    vuln_idx_to_cond_idx = build_vuln_idx_to_cond_idx(
+        items[computed],
+        item_is_aggregate_vuln(item_mixed_cdf_groups, mixed_cdf_group_areaperil_ja_offsets,
+                               mixed_cdf_group_areaperil_ja_agg_blocks >= 0)[computed],
+        cond_vuln_ids, n_vulns)
+
+    # the damage cdfs every sample and every effective cdf is read from, built once
+    vuln_cdf, vuln_cdf_lengths = build_cdf_table(vuln_array)
+    cond_cdf, cond_cdf_lengths = build_cdf_table(conditional_vuln_array)
+    del vuln_array, conditional_vuln_array
+    (vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+     mixed_cdf_group_areaperil_ja_member_blocks) = build_vuln_member_blocks(
+        n_vulns, vuln_idx_to_cond_idx, areaperil_agg_vuln_idx_ja_offsets, areaperil_agg_vuln_idx_ja_data,
+        mixed_cdf_group_areaperil_ja_agg_blocks, mixed_cdf_groups, mixed_cdf_group_areaperil_ja_offsets)
+    # the damage random values of a single vulnerability are adjusted; an aggregate's are not
+    vuln_adj = np.concatenate([vuln_adj, np.ones(vuln_member_ja_offsets.shape[0] - 1 - n_vulns, dtype=vuln_adj.dtype)])
 
     # --- Gaussian lookup tables (deterministic constants) ----------------------
     norm_inv_parameters = np.array(
@@ -646,6 +794,13 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     else:
         intensity_bin_peril_ids = np.empty(0, dtype=np.int32)
         intensity_bins = np.empty((0, 0), dtype=np.int32)
+    # no damage is a point mass on damage bin 1: an intensity the intensity_bin_dict leaves without a
+    # bin (intensity bin 0) has it, and so has a blended areaperil's share the event does not reach
+    if ((intensity_bins == 0).any() or (blend is not None and blend.table.shape[0] > 0)) and not (
+            damage_bins[0]['bin_from'] == 0. and damage_bins[0]['bin_to'] == 0.):
+        raise OasisException(
+            "this model can give no damage, which must then be damage bin 1 of the damage_bin_dict, a zero-damage "
+            f"bin [0, 0], but it is [{damage_bins[0]['bin_from']}, {damage_bins[0]['bin_to']}].")
 
     # --- pack everything into a dict -------------------------------------------
     # Only include arrays used at runtime (event loop). Build-time intermediaries
@@ -655,16 +810,34 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         'coverages': coverages,
         'item_map_ja_areaperil_ids': item_map_ja_areaperil_ids,
         'item_map_ja_offsets': item_map_ja_offsets,
-        'item_map_ja_vuln_ja_offsets': item_map_ja_vuln_ja_offsets,
-        'item_map_ja_vuln_ja_item_idxs': item_map_ja_vuln_ja_item_idxs,
+        'item_map_ja_mixed_cdf_group_idxs': item_map_ja_mixed_cdf_group_idxs,
+        'item_map_ja_mixed_cdf_group_areaperil_idxs': item_map_ja_mixed_cdf_group_areaperil_idxs,
         'item_map_ja_id_ind': item_map_ja_id_ind,
-        'item_cdf_group_idx': item_cdf_group_idx,
-        'areaperil_agg_vuln_idx_ja_offsets': areaperil_agg_vuln_idx_ja_offsets,
-        'areaperil_agg_vuln_idx_ja_data': areaperil_agg_vuln_idx_ja_data,
+        'item_mixed_cdf_groups': item_mixed_cdf_groups,
+        'mixed_cdf_group_items_ja_offsets': mixed_cdf_group_items_ja_offsets,
+        'mixed_cdf_group_items_ja_item_idxs': mixed_cdf_group_items_ja_item_idxs,
+        'mixed_cdf_group_areaperil_ja_offsets': mixed_cdf_group_areaperil_ja_offsets,
+        'mixed_cdf_group_is_direct': mixed_cdf_group_is_direct,
+        'item_map_ja_cell_leads': item_map_ja_cell_leads,
+        'mixed_cdf_group_areaperil_ja_member_blocks': mixed_cdf_group_areaperil_ja_member_blocks,
+        'mixed_cdf_group_areaperil_ja_areaperil_idxs': mixed_cdf_group_areaperil_ja_areaperil_idxs,
+        'blended_areaperil_ja_offsets': blended_areaperil_ja_offsets,
+        'blended_areaperil_ja_probabilities': blended_areaperil_ja_probabilities,
+        'blended_areaperil_placement_ja_offsets': blended_areaperil_placement_ja_offsets,
+        'blended_areaperil_placement_ja_cum_weights': blended_areaperil_placement_ja_cum_weights,
+        'blended_areaperil_placement_ja_areaperil_j': blended_areaperil_placement_ja_areaperil_j,
+        'blended_areaperil_ja_placement_offsets': blended_areaperil_ja_placement_offsets,
+        'blended_areaperil_ja_placements': blended_areaperil_ja_placements,
+        **placements,
+        'vuln_member_ja_offsets': vuln_member_ja_offsets,
+        'vuln_member_ja_rows': vuln_member_ja_rows,
+        'vuln_member_ja_weights': vuln_member_ja_weights,
         'damage_bins': damage_bins,
         'vuln_adj': vuln_adj,
-        'vuln_array': vuln_array,
-        'conditional_vuln_array': conditional_vuln_array,
+        'vuln_cdf': vuln_cdf,
+        'vuln_cdf_lengths': vuln_cdf_lengths,
+        'cond_cdf': cond_cdf,
+        'cond_cdf_lengths': cond_cdf_lengths,
         'vuln_idx_to_cond_idx': vuln_idx_to_cond_idx,
         'unique_peril_correlation_groups': unique_peril_correlation_groups,
         'norm_inv_cdf': norm_inv_cdf,
@@ -677,14 +850,13 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         'coverage_dependents_ja_data': coverage_dependents_ja_data,
         'source_item_idx': source_item_idx,
         # scalars
-        'n_cdf_groups': n_cdf_groups,
         'n_unique_groups': n_unique_groups,
         'n_unique_haz_groups': n_unique_haz_groups,
     }
 
 
 def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
-                           dynamic_footprint, model_df_engine):
+                           dynamic_footprint, model_df_engine, sample_size=None):
     """Build and save all read-only gulmc data structures as ``.npy`` files.
 
     Args:
@@ -693,13 +865,15 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
         peril_filter (list): list of perils to include (empty = all).
         dynamic_footprint (bool): whether to apply dynamic footprint logic.
         model_df_engine (str): engine for loading model dataframes.
+        sample_size (int, optional): number of samples, required when the model has blended
+            areaperils (see ``build_structures``). Defaults to None.
     """
     structure_path = _structure_path(run_dir)
     # a footprint saved for an earlier portfolio in this run directory must not be used for this one
     shutil.rmtree(dynamic_footprint_path(run_dir), ignore_errors=True)
     structures = build_structures(run_dir, ignore_file_type, peril_filter,
                                   dynamic_footprint, model_df_engine,
-                                  dynamic_footprint_dir=dynamic_footprint_path(run_dir))
+                                  sample_size=sample_size)
 
     os.makedirs(structure_path, exist_ok=True)
 
@@ -709,9 +883,9 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
 
     # save scalar metadata
     metadata = np.array([
-        structures['n_cdf_groups'],
         structures['n_unique_groups'],
         structures['n_unique_haz_groups'],
+        structures['placement_sample_size'],
     ], dtype=np.int64)
     np.save(os.path.join(structure_path, 'metadata'), metadata)
 
@@ -720,6 +894,45 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
         for name in ARRAY_FILES
     )
     logger.info(f"gulmc structures saved to {structure_path} ({total_bytes / 1024 / 1024:.1f} MB)")
+    # The dynamic footprint's hazard is loaded only now, once the structures are freed, so the two are
+    # never in memory together: it needs only the exposure's areaperils, read back from their file.
+    del structures
+    save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine,
+                           np.load(os.path.join(structure_path, 'item_map_ja_areaperil_ids.npy'), mmap_mode='r'))
+    # this process goes on to run the kernel: give the footprint load's memory back to the system
+    release_memory()
+
+
+def release_memory():
+    """Return the memory of freed objects to the operating system.
+
+    Freeing a large pandas load is not enough for the process to shrink. Some of its dataframes are only
+    reachable through reference cycles, which wait for the garbage collector; pyarrow's allocator keeps
+    the pages it freed for reuse; and glibc's malloc keeps freed heap memory. Before the footprint save
+    was streamed, the three held 13 of the 15 GB the JBA India save left in the process for the rest of the run.
+    """
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    if sys.platform.startswith('linux'):
+        # the C library the process has already loaded: looking it up by name would run ldconfig
+        libc = ctypes.CDLL(None)
+        if hasattr(libc, 'malloc_trim'):  # glibc only
+            libc.malloc_trim(0)
+
+
+def save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine, areaperil_ids):
+    """Save the model's dynamic footprint for this portfolio, for the gulmc processes to memory-map.
+
+    Nothing is saved for any other footprint type.
+    """
+    run_dir = os.path.abspath(run_dir)
+    model_storage = get_storage_from_config_path(os.path.join(run_dir, 'model_storage.json'),
+                                                 os.path.join(run_dir, 'static'))
+    shared_dir = dynamic_footprint_path(run_dir)
+    with setcwd(run_dir), Footprint.load(model_storage, set(ignore_file_type), df_engine=model_df_engine,
+                                         areaperil_ids=areaperil_ids, lazy=True) as footprint_obj:
+        if isinstance(footprint_obj, FootprintParquetDynamic) and footprint_obj.save_shared(shared_dir):
+            logger.info(f"dynamic footprint saved to {shared_dir}")
 
 
 def load_gulmc_structure(run_dir):
@@ -741,8 +954,8 @@ def load_gulmc_structure(run_dir):
         result[name] = np.load(os.path.join(structure_path, f'{name}.npy'), mmap_mode='r')
 
     metadata = np.load(os.path.join(structure_path, 'metadata.npy'))
-    result['n_cdf_groups'] = int(metadata[0])
-    result['n_unique_groups'] = int(metadata[1])
-    result['n_unique_haz_groups'] = int(metadata[2])
+    result['n_unique_groups'] = int(metadata[0])
+    result['n_unique_haz_groups'] = int(metadata[1])
+    result['placement_sample_size'] = int(metadata[2])
 
     return result

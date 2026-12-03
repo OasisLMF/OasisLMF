@@ -31,19 +31,24 @@ from .common import (
     SECTION_MERGE_OPTIONS, SECTION_MERGE_DEFAULT,
 )
 from oasislmf.pytools.common.data import (
-    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed
+    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed, unique_sorted
 )
 from oasislmf.pytools.getmodel.dynamic_footprint import (
-    LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, collapse, interpolate_brackets, is_sorted, merge_sections)
+    LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, bracket_rows, collapse, empty_distributions, interpolate_brackets,
+    is_sorted, merge_sections, section_areaperils)
 
 logger = logging.getLogger(__name__)
 
 # the section_id key of a file partitioned by section (section_id=N/), given as an integer so that
 # a reader does not infer its type from every partition name
 SECTION_PARTITIONING = ds.partitioning(pa.schema([("section_id", pa.int64())]), flavor="hive")
+# the events the run computes, read from the run directory as input/sections.csv is
+EVENTS_FILE = os.path.join('input', 'events.bin')
 
 # files of a dynamic footprint's hazard saved for sharing between processes, see FootprintParquetDynamic.save_shared
 SHARED_MANIFEST = 'manifest.json'
+# the order and index of the saved hazard case (see hazard_case_runs); a save in another layout is not used
+SHARED_LAYOUT = 'section_return_period_runs'
 # (required, optional) columns the footprint build uses, the only ones saved; other columns are not needed
 SHARED_HAZARD_CASE_COLUMNS = (['section_id', 'areaperil_id', 'return_period', 'intensity'], ['probability'])
 SHARED_EVENT_DEFINITION_COLUMNS = (['event_id', 'section_id', 'rp_from', 'rp_to', 'interpolation'], [])
@@ -166,7 +171,7 @@ class Footprint:
         self.stack = ExitStack()
         self.df_engine = df_engine
         if areaperil_ids is not None:
-            self.areaperil_ids = np.unique(np.array(areaperil_ids, dtype=areaperil_int))
+            self.areaperil_ids = unique_sorted(np.array(areaperil_ids, dtype=areaperil_int))
         else:
             self.areaperil_ids = None
 
@@ -502,7 +507,7 @@ class FootprintParquet(Footprint):
 
         if self.areaperil_ids is not None:
             self.areaperil_ids_filter = [("areaperil_id", "in", self.areaperil_ids)]
-            self.sorted_areaperil_ids = np.unique(self.areaperil_ids)
+            self.sorted_areaperil_ids = unique_sorted(self.areaperil_ids)
         else:
             self.areaperil_ids_filter = None
 
@@ -666,9 +671,13 @@ class FootprintParquetDynamic(Footprint):
 
     # partitions are opened one by one when the portfolio needs at most this share of them
     partition_read_max_share = 1 / 1000
+    # rows of the hazard case a lazy save_shared reads at once, which bounds its memory, and the
+    # sections of its first read, before it knows how many rows a section has
+    shared_save_chunk_rows = 10_000_000
+    shared_save_first_sections = 16
 
     def __init__(self, storage: BaseStorage, df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
-                 areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False) -> None:
+                 areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False, event_ids=None) -> None:
         """The constructor for the FootprintParquetDynamic class.
 
         Args:
@@ -682,6 +691,8 @@ class FootprintParquetDynamic(Footprint):
                 read from the model data.
             lazy (bool): if True, __enter__ does not load the sections, save_shared does; get_event
                 is then not available.
+            event_ids (list or None): the events the run computes, the only ones whose definition is
+                loaded. None takes input/events.bin, or every event when the run directory has none.
 
         Raises:
             OasisFootPrintError: if section_merge is not a known option
@@ -690,6 +701,7 @@ class FootprintParquetDynamic(Footprint):
         self.section_merge = validate_section_merge(section_merge)
         self.shared_dir = shared_dir
         self.lazy = lazy
+        self.event_ids = event_ids
 
     def _section_partitions(self, filename):
         """List the section_ids a parquet file is partitioned into.
@@ -719,6 +731,9 @@ class FootprintParquetDynamic(Footprint):
 
         self.num_intensity_bins = int(meta_data['num_intensity_bins'])
         self.has_intensity_uncertainty = int(meta_data['has_intensity_uncertainty'] & intensityMask)
+        # set by the model's preparation step once the hazard case is validated and each section's rows
+        # are in sort_hazard_case's order; without it every run validates and sorts
+        self.hazard_case_prepared = bool(meta_data.get('hazard_case_prepared', False))
 
         self.df_location_sections = pd.read_csv('input/sections.csv')
         self.location_sections = set(list(self.df_location_sections['section_id']))
@@ -726,13 +741,21 @@ class FootprintParquetDynamic(Footprint):
             self.areaperil_ids = pd.read_csv('input/keys.csv', usecols=['AreaPerilID']).AreaPerilID.unique()
 
         self.areaperil_ids_filter = [("areaperil_id", "in", self.areaperil_ids)]
+        # the definitions of the events the run computes, not of every event of the model's catalogue
+        if self.event_ids is None and os.path.isfile(EVENTS_FILE):
+            self.event_ids = np.fromfile(EVENTS_FILE, dtype=np.int32)
+        self.event_ids_filter = None if self.event_ids is None else [
+            ("event_id", "in", np.unique(np.asarray(self.event_ids, dtype=np.int64)))]
         self.absent_sections_reported = {}
 
         self.df_event_definition = None
         self.df_hazard_case = None
         self.confluence_areaperils = np.empty(0, np.uint64)
         self.event_set = set()
-        self.shared_hazard = None
+        # the hazard case get_event builds from, loaded or memory-mapped: its columns, and its
+        # (section, return period) runs, see hazard_case_runs; None when no section has hazard
+        self.hazard = None
+        self.hazard_runs = None
 
         if self.shared_dir is not None and self._load_shared():
             return self
@@ -764,7 +787,26 @@ class FootprintParquetDynamic(Footprint):
         logger.info(f"sections {newly_absent} have no data in {filename} for this portfolio, "
                     f"so their locations are treated as not at risk")
 
-    def _read_sections(self, filename, sections, partitions, filters=None):
+    def _columns(self, filename, columns):
+        """The columns of a parquet file the footprint build reads: every required one, and the optional ones it has.
+
+        Reading only these keeps the other columns of the model data, such as a string peril_id,
+        out of memory: a bulk load holds every row of the portfolio's sections.
+
+        Args:
+            filename (str): the parquet file or dataset directory
+            columns (tuple[list, list]): the required and the optional columns, as SHARED_HAZARD_CASE_COLUMNS
+
+        Returns: (list) the columns to read, section_id among them
+        """
+        required, optional = columns
+        if not optional:
+            return list(required)
+        # the names only: the partitioning is inferred, as a flat file has its own section_id type
+        names = set(ds.dataset(filename, filesystem=self.storage.fs, format='parquet', partitioning='hive').schema.names)
+        return list(required) + [column for column in optional if column in names]
+
+    def _read_sections(self, filename, sections, partitions, filters=None, columns=None):
         """Read the requested sections of a parquet file, treating absent sections as empty.
 
         Args:
@@ -773,6 +815,7 @@ class FootprintParquetDynamic(Footprint):
             partitions (set[int] | None): the section_ids the file is partitioned into, or None
                 if it is not partitioned
             filters (list): optional pyarrow filters pushed down to the reader
+            columns (list or None): the columns to read, section_id among them; None reads them all
 
         Returns: (pd.DataFrame) the concatenated sections with a section_id column, or an
             empty DataFrame if none of the sections holds any data.
@@ -782,10 +825,12 @@ class FootprintParquetDynamic(Footprint):
             return pd.DataFrame()
 
         if partitions is not None and len(sections) <= len(partitions) * self.partition_read_max_share:
-            df_sections = self._read_partitions(filename, sorted(partitions.intersection(sections)), filters)
+            df_sections = self._read_partitions(filename, sorted(partitions.intersection(sections)), filters, columns)
         else:
             section_filters = (filters or []) + [("section_id", "in", sections)]
-            df_sections = self.get_df_reader(filename, filters=section_filters, partitioning=SECTION_PARTITIONING).as_pandas()
+            reader_kwargs = {} if columns is None else {'columns': columns}
+            df_sections = select_columns(self.get_df_reader(filename, filters=section_filters, partitioning=SECTION_PARTITIONING,
+                                                            **reader_kwargs).as_pandas(), columns)
         # one integer type whichever layout the file has, so the fillna and merge in
         # _build_footprint behave the same for partitioned and flat files
         df_sections['section_id'] = df_sections['section_id'].astype('int64')
@@ -793,20 +838,25 @@ class FootprintParquetDynamic(Footprint):
         self._report_absent_sections(filename, set(sections) - present)
         return df_sections
 
-    def _read_partitions(self, filename, sections, filters=None):
+    def _read_partitions(self, filename, sections, filters=None, columns=None):
         """Read the section_id=N/ directories of a partitioned file.
 
         Args:
             filename (str): the partitioned dataset directory
             sections (list[int]): the section_ids to read, all of which have a partition
             filters (list): optional pyarrow filters pushed down to the reader
+            columns (list or None): the columns to read; section_id, which the directory names
+                rather than the files hold, is added to each partition. None reads them all
 
         Returns: (pd.DataFrame) the concatenated sections with a section_id column
         """
         reader_kwargs = {'filters': filters} if filters else {}
+        if columns is not None:
+            reader_kwargs['columns'] = [column for column in columns if column != 'section_id']
         df_partitions = []
         for section in sections:
-            df_partition = self.get_df_reader(f'{filename}/section_id={section}', **reader_kwargs).as_pandas()
+            df_partition = select_columns(self.get_df_reader(f'{filename}/section_id={section}', **reader_kwargs).as_pandas(),
+                                          reader_kwargs.get('columns'))
             df_partitions.append(df_partition.assign(section_id=section))
 
         if not df_partitions:
@@ -821,9 +871,11 @@ class FootprintParquetDynamic(Footprint):
 
         Returns: (bool) False if no event in the model data affects the portfolio at all
         """
-        df_event_definition = self._read_sections(event_defintion_filename, self.location_sections, partitions)
+        df_event_definition = self._read_sections(
+            event_defintion_filename, self.location_sections, partitions, filters=self.event_ids_filter,
+            columns=self._columns(event_defintion_filename, SHARED_EVENT_DEFINITION_COLUMNS))
         if df_event_definition.empty:
-            logger.warning(f"no section of this portfolio is in {event_defintion_filename}, "
+            logger.warning(f"no section of this portfolio is in {event_defintion_filename} for the run's events, "
                            f"so no event affects it and every loss will be zero")
             return False
 
@@ -845,28 +897,33 @@ class FootprintParquetDynamic(Footprint):
                 or None if it is not partitioned
         """
         df_hazard_case = self._read_sections(
-            hazard_case_filename, self.location_sections, partitions, filters=self.areaperil_ids_filter)
+            hazard_case_filename, self.location_sections, partitions, filters=self.areaperil_ids_filter,
+            columns=self._columns(hazard_case_filename, SHARED_HAZARD_CASE_COLUMNS))
         if df_hazard_case.empty:
             # the modelled perils leave every section of this portfolio unaffected
             logger.warning(f"no section of this portfolio has hazard in {hazard_case_filename}, "
                            f"so every loss will be zero")
             return
 
-        validate_hazard_case(df_hazard_case)
-        # in the order the footprint build walks it, so that no event has to sort it again
-        df_hazard_case = df_hazard_case.sort_values(['section_id', 'areaperil_id', 'return_period', 'intensity'],
-                                                    kind='stable')
-        self.confluence_areaperils = confluence_areaperils(df_hazard_case)
-        self.df_hazard_case = df_hazard_case.set_index('section_id')
+        df_hazard_case = self._prepare_hazard_case(df_hazard_case).reset_index(drop=True)
+        self.df_hazard_case = df_hazard_case
+        self.hazard = {column: df_hazard_case[column].to_numpy() for column in df_hazard_case.columns}
+        self.hazard_runs = hazard_case_runs(self.hazard['section_id'], self.hazard['return_period'])
+        self.confluence_areaperils = confluence_areaperils(self.hazard['areaperil_id'], *self.hazard_runs)
 
     def save_shared(self, shared_dir):
-        """Save the loaded hazard case, and the event definition if partitioned, for other processes
-        to memory-map (see shared_dir).
+        """Save the hazard case, and the event definition if partitioned, for other processes to
+        memory-map (see shared_dir).
 
         Each column the footprint build uses (SHARED_HAZARD_CASE_COLUMNS, SHARED_EVENT_DEFINITION_COLUMNS)
-        is saved as its own .npy file in the order the footprint build walks it, with the
-        row offsets of each section and the areaperils lying in several sections. The manifest is written last, so a save that did not finish is
-        not used.
+        is saved as its own .npy file in the order the footprint build reads it (sort_hazard_case), with
+        the index of its (section, return period) runs and the areaperils lying in several sections. The
+        manifest is written last, so a save that did not finish is not used; it records the layout, so a
+        save in another one is not used either.
+
+        A lazy footprint never holds the hazard case: it is read a few sections at a time
+        (``shared_save_chunk_rows``) and each part appended to the files, as the build walks it
+        section by section. A loaded one is saved from memory.
 
         Args:
             shared_dir (str): the directory to save into
@@ -876,42 +933,93 @@ class FootprintParquetDynamic(Footprint):
             the model data
         """
         if self.lazy:
-            self._load()
-        if self.df_hazard_case is None or (self.event_definition_partitioned and self.df_event_definition is None):
-            return False
-
-        tables = {'hazard_case': (self.df_hazard_case.reset_index(), SHARED_HAZARD_CASE_COLUMNS)}
-        if self.event_definition_partitioned:
-            tables['event_definition'] = (self.df_event_definition.reset_index(), SHARED_EVENT_DEFINITION_COLUMNS)
-        for name, (df, (required, optional)) in tables.items():
-            missing = [column for column in required if column not in df.columns]
-            columns = required + [column for column in optional if column in df.columns]
-            not_numeric = [column for column in columns if column in df.columns and df[column].dtype.kind not in 'biuf']
-            if missing or not_numeric:
-                logger.warning(f"dynamic footprint not shared between processes, each process reads the model data: "
-                               f"{name} column(s) missing {missing}, not numeric {not_numeric}")
+            partitions = self._section_partitions(event_defintion_filename)
+            self.event_definition_partitioned = partitions is not None
+            if self.event_definition_partitioned and not self._load_event_definitions(partitions):
                 return False
-            tables[name] = (df, columns)
+        elif self.df_hazard_case is None:
+            return False
+        if self.event_definition_partitioned and self.df_event_definition is None:
+            return False
 
         manifest_path = os.path.join(shared_dir, SHARED_MANIFEST)
         if os.path.exists(manifest_path):
             os.remove(manifest_path)
         os.makedirs(shared_dir, exist_ok=True)
 
-        for name, (df, columns) in tables.items():
+        manifest = {'layout': SHARED_LAYOUT, 'event_definition_partitioned': self.event_definition_partitioned, 'columns': {}}
+        if self.event_definition_partitioned:
+            df_event_definition = self.df_event_definition.reset_index()
+            columns = shared_columns('event_definition', df_event_definition, SHARED_EVENT_DEFINITION_COLUMNS)
+            if columns is None:
+                return False
             for column in columns:
-                np.save(os.path.join(shared_dir, f'{name}.{column}.npy'), df[column].to_numpy())
-        section_id = tables['hazard_case'][0]['section_id'].to_numpy()
-        starts = np.flatnonzero(np.diff(section_id)) + 1
-        np.save(os.path.join(shared_dir, 'hazard_case_sections.npy'), section_id[np.concatenate(([0], starts))])
-        np.save(os.path.join(shared_dir, 'hazard_case_offsets.npy'),
-                np.concatenate(([0], starts, [len(section_id)])).astype(np.int64))
-        np.save(os.path.join(shared_dir, 'confluence_areaperils.npy'), self.confluence_areaperils)
+                np.save(os.path.join(shared_dir, f'event_definition.{column}.npy'), df_event_definition[column].to_numpy())
+            manifest['columns']['event_definition'] = columns
 
-        manifest = {'event_definition_partitioned': self.event_definition_partitioned,
-                    'columns': {name: columns for name, (df, columns) in tables.items()}}
+        writer = SharedHazardCaseWriter(shared_dir)
+        if self.lazy:
+            saved = self._stream_hazard_case(writer)
+        else:
+            saved = writer.write(self.df_hazard_case)
+        if not saved or not writer.close():
+            return False
+        manifest['columns']['hazard_case'] = writer.columns
         with open(manifest_path, 'w') as f:
             json.dump(manifest, f)
+        return True
+
+    def _prepare_hazard_case(self, df_hazard_case):
+        """Validate and sort hazard case rows read by _read_sections, unless the model data is prepared.
+
+        Prepared data (``hazard_case_prepared`` in the footprint meta file) has each section's rows
+        validated and in sort_hazard_case's order, but the sections may still come out of the reader
+        in another order: a dataset read with a section filter lists partitions by directory name
+        (section_id=113 before section_id=49). They are put back in section order, which the stable
+        sort does for whole sections.
+        """
+        if not self.hazard_case_prepared:
+            df_hazard_case = sort_hazard_case(df_hazard_case)
+            validate_hazard_case(df_hazard_case)
+            return df_hazard_case
+        section_id = df_hazard_case['section_id'].to_numpy()
+        if len(section_id) > 1 and (section_id[1:] < section_id[:-1]).any():
+            df_hazard_case = df_hazard_case.iloc[np.argsort(section_id, kind='stable')]
+        return df_hazard_case
+
+    def _stream_hazard_case(self, writer):
+        """Read the portfolio's hazard case a few sections at a time, in section order, into ``writer``.
+
+        A part holds whole sections, so validating and sorting it is validating and sorting its rows
+        of the whole. Its number of sections aims at ``shared_save_chunk_rows`` rows, from the rows
+        per section read so far, and at most doubles from one part to the next.
+
+        Returns: (bool) False if the writer refused the columns
+        """
+        partitions = self._section_partitions(hazard_case_filename)
+        columns = self._columns(hazard_case_filename, SHARED_HAZARD_CASE_COLUMNS)
+        sections = sorted(int(section) for section in self.location_sections)
+        n_sections = self.shared_save_first_sections
+        n_read_sections = n_read_rows = 0
+        i = 0
+        while i < len(sections):
+            part = sections[i:i + n_sections]
+            i += len(part)
+            df_hazard_case = self._read_sections(hazard_case_filename, part, partitions, filters=self.areaperil_ids_filter,
+                                                 columns=columns)
+            n_read_sections += len(part)
+            n_read_rows += len(df_hazard_case)
+            n_sections = max(1, min(2 * n_sections, self.shared_save_chunk_rows * n_read_sections // max(n_read_rows, 1)))
+            if df_hazard_case.empty:
+                continue
+            df_hazard_case = self._prepare_hazard_case(df_hazard_case)
+            if not writer.write(df_hazard_case):
+                return False
+            del df_hazard_case
+        if writer.n_rows == 0:
+            logger.warning(f"no section of this portfolio has hazard in {hazard_case_filename}, "
+                           f"so every loss will be zero")
+            return False
         return True
 
     def _load_shared(self):
@@ -924,6 +1032,8 @@ class FootprintParquetDynamic(Footprint):
             return False
         with open(manifest_path) as f:
             manifest = json.load(f)
+        if manifest.get('layout') != SHARED_LAYOUT:
+            return False
         event_definition_partitioned = self._section_partitions(event_defintion_filename) is not None
         if manifest['event_definition_partitioned'] != event_definition_partitioned:
             return False
@@ -932,9 +1042,9 @@ class FootprintParquetDynamic(Footprint):
         def load(name):
             return np.load(os.path.join(self.shared_dir, f'{name}.npy'), mmap_mode='r')
 
-        self.shared_hazard = {column: load(f'hazard_case.{column}') for column in manifest['columns']['hazard_case']}
-        self.shared_hazard_sections = load('hazard_case_sections')
-        self.shared_hazard_offsets = load('hazard_case_offsets')
+        self.hazard = {column: load(f'hazard_case.{column}') for column in manifest['columns']['hazard_case']}
+        # one entry per (section, return period): small, so read whole rather than mapped
+        self.hazard_runs = tuple(np.asarray(load(f'hazard_case_run_{name}')) for name in ('sections', 'return_periods', 'offsets'))
         self.confluence_areaperils = np.asarray(load('confluence_areaperils'))
         if self.event_definition_partitioned:
             self.shared_event_definition = {column: load(f'event_definition.{column}')
@@ -979,30 +1089,18 @@ class FootprintParquetDynamic(Footprint):
             df_event_definition (pd.DataFrame): the event definition rows of a single event
 
         Returns: (np.array[EventDynamic]) the footprint, or None if no section of the event
-            is at risk. The hazard case holds only this portfolio's sections, so intersecting
-            with its index drops both the sections outside the portfolio and those the
-            modelled perils leave unaffected.
+            is at risk. The hazard case holds only this portfolio's sections, so keeping the
+            event's sections that have runs in it drops both the sections outside the portfolio
+            and those the modelled perils leave unaffected.
         """
-        if self.shared_hazard is not None:
-            sections = np.intersect1d(self.shared_hazard_sections, df_event_definition['section_id'].unique())
-            if len(sections) == 0:
-                return None
-
-            at = np.searchsorted(self.shared_hazard_sections, sections)
-            rows = np.concatenate([np.arange(self.shared_hazard_offsets[i], self.shared_hazard_offsets[i + 1])
-                                   for i in at])
-            df_hazard_case = pd.DataFrame({column: values[rows] for column, values in self.shared_hazard.items()})
-        elif self.df_hazard_case is None:
+        if self.hazard is None:
             return None
-        else:
-            sections = self.df_hazard_case.index.intersection(df_event_definition['section_id'].unique()).sort_values()
-            if sections.empty:
-                return None
-
-            df_hazard_case = self.df_hazard_case.loc[sections].reset_index()
-        df_event_definition = df_event_definition[df_event_definition['section_id'].isin(sections)]
-
-        return self._build_footprint(df_hazard_case, df_event_definition, self.confluence_areaperils)
+        run_sections = self.hazard_runs[0]
+        df_event_definition = df_event_definition[
+            np.isin(df_event_definition['section_id'].to_numpy(np.int64), run_sections)]
+        if df_event_definition.empty:
+            return None
+        return self._build_from_runs(self.hazard, *self.hazard_runs, df_event_definition, self.confluence_areaperils)
 
     def _build_footprint(self, df_hazard_case, df_event_definition, confluences=None):
         """Build the interpolated footprint from hazard case and event definition DataFrames.
@@ -1013,11 +1111,31 @@ class FootprintParquetDynamic(Footprint):
                 treated as deterministic (probability=1). Several rows per (section_id, areaperil_id, return_period)
                 form a discrete distribution of intensity; the rp_from and rp_to brackets may hold different
                 numbers of them, with different probabilities (see dynamic_footprint.interpolate_brackets).
-                Rows sorted by section_id, areaperil_id, return_period, intensity, as the hazard case is at
+                Rows sorted by section_id, return_period, areaperil_id, intensity, as the hazard case is at
                 load, are used as they are; any other order is sorted first.
             df_event_definition: (pd.DataFrame) event definition with section_id, rp_from, rp_to, interpolation
             confluences: (np.ndarray or None) sorted areaperil_ids lying in more than one section of the
                 hazard case, as recorded at load; worked out from df_hazard_case when None.
+
+        Returns: (np.array[EventDynamic]) the interpolated footprint, or None if empty; see _build_from_runs.
+        """
+        hazard = {column: df_hazard_case[column].to_numpy() for column in df_hazard_case.columns}
+        if not is_sorted(hazard['section_id'].astype(np.int64), hazard['return_period'].astype(np.int64),
+                         hazard['areaperil_id'].astype(np.uint64), hazard['intensity'].astype(np.float64)):
+            hazard = {column: values[np.lexsort((hazard['intensity'], hazard['areaperil_id'], hazard['return_period'],
+                                                 hazard['section_id']))]
+                      for column, values in hazard.items()}
+        runs = hazard_case_runs(hazard['section_id'], hazard['return_period'])
+        if confluences is None:
+            confluences = confluence_areaperils(hazard['areaperil_id'], *runs)
+        return self._build_from_runs(hazard, *runs, df_event_definition, confluences)
+
+    def _build_from_runs(self, hazard, run_sections, run_return_periods, run_offsets, df_event_definition, confluences):
+        """Build the interpolated footprint of an event from the hazard case's (section, return period) runs.
+
+        Only the rows of each section's rp_from and rp_to are read (dynamic_footprint.bracket_rows),
+        which is what makes a memory-mapped hazard case cheap per event: a section holds every
+        return period of the model, an event reads two of them.
 
         A return period bracket that the hazard case does not cover for an areaperil is read as
         intensity 0, so the intensity interpolates from or toward zero rather than being dropped.
@@ -1025,12 +1143,18 @@ class FootprintParquetDynamic(Footprint):
         An areaperil lying in several sections of the event is then merged into one distribution
         by the section_merge option (see dynamic_footprint.merge_sections).
 
+        Args:
+            hazard (dict): the hazard case columns, sorted by section_id, return_period, areaperil_id,
+                intensity; probability is optional, its absence meaning a probability of 1.
+            run_sections (np.ndarray[int64]): see hazard_case_runs.
+            run_return_periods (np.ndarray[int64]): see hazard_case_runs.
+            run_offsets (np.ndarray[int64]): see hazard_case_runs.
+            df_event_definition (pd.DataFrame): the event definition rows of a single event.
+            confluences (np.ndarray): sorted areaperil_ids lying in more than one section of the hazard case.
+
         Returns: (np.array[EventDynamic]) the interpolated footprint, or None if empty. Each
             areaperil's rows are together, largest intensity first.
         """
-        if 'probability' not in df_hazard_case.columns:
-            df_hazard_case = df_hazard_case.assign(probability=1.0)
-
         # one row per section for the event being built, in section order; a section given twice with
         # different brackets has no single meaning
         df_event_sections = df_event_definition.drop_duplicates(
@@ -1043,39 +1167,32 @@ class FootprintParquetDynamic(Footprint):
                 f"section(s) {sorted(df_event_sections.loc[repeated, 'section_id'].unique().tolist())} more than once, "
                 f"with different rp_from, rp_to or interpolation")
         event_section = df_event_sections['section_id'].to_numpy(np.int64)
-        if len(event_section) == 0 or len(df_hazard_case) == 0:
+        if len(event_section) == 0 or len(run_sections) == 0:
+            return None
+        rp_to = df_event_sections['rp_to'].to_numpy(np.int64)
+        interpolation = df_event_sections['interpolation'].to_numpy(np.float64)
+
+        # the rows at each section's rp_from and at its rp_to are the two brackets, each in the
+        # hazard case's order within a run: areaperil, intensity
+        from_rows, from_event_i, to_rows, to_event_i = bracket_rows(
+            run_sections, run_return_periods, run_offsets, event_section, df_event_sections['rp_from'].to_numpy(np.int64),
+            rp_to)
+        if len(from_rows) == 0 and len(to_rows) == 0:
             return None
 
-        hazard_section = df_hazard_case['section_id'].to_numpy(np.int64)
-        hazard_areaperil = df_hazard_case['areaperil_id'].to_numpy(np.uint64)
-        hazard_rp = df_hazard_case['return_period'].to_numpy(np.int64)
-        hazard_intensity = df_hazard_case['intensity'].to_numpy(np.float64)
-        hazard_probability = df_hazard_case['probability'].to_numpy(np.float64)
-        if not is_sorted(hazard_section, hazard_areaperil, hazard_rp, hazard_intensity):
-            order = np.lexsort((hazard_intensity, hazard_rp, hazard_areaperil, hazard_section))
-            hazard_section, hazard_areaperil, hazard_rp = hazard_section[order], hazard_areaperil[order], hazard_rp[order]
-            hazard_intensity, hazard_probability = hazard_intensity[order], hazard_probability[order]
+        def bracket(rows, event_i):
+            probability = (np.asarray(hazard['probability'][rows], np.float64) if 'probability' in hazard
+                           else np.ones(len(rows)))
+            return (event_section[event_i], np.asarray(hazard['areaperil_id'][rows], np.uint64),
+                    np.asarray(hazard['intensity'][rows], np.float64), probability, interpolation[event_i])
 
-        # each hazard row's section in the event; the rows at its rp_from and at its rp_to are the two
-        # brackets, each in the hazard case's order: section, areaperil, intensity
-        index = np.minimum(np.searchsorted(event_section, hazard_section), len(event_section) - 1)
-        in_event = event_section[index] == hazard_section
-        interpolation = df_event_sections['interpolation'].to_numpy(np.float64)[index]
-        streams = []
-        for rp_col in ('rp_from', 'rp_to'):
-            rows = np.flatnonzero(in_event & (hazard_rp == df_event_sections[rp_col].to_numpy(np.int64)[index]))
-            streams += [hazard_section[rows], hazard_areaperil[rows], hazard_intensity[rows],
-                        hazard_probability[rows], interpolation[rows]]
-        if len(streams[0]) == 0 and len(streams[5]) == 0:
-            return None
-        section_id, areaperil_id, intensity, width = interpolate_brackets(*streams)
+        section_id, areaperil_id, intensity, width = interpolate_brackets(*bracket(from_rows, from_event_i),
+                                                                          *bracket(to_rows, to_event_i))
         probability = width / LEVEL_SCALE
-        return_period = df_event_sections['rp_to'].to_numpy(np.int64)[np.searchsorted(event_section, section_id)]
+        return_period = rp_to[np.searchsorted(event_section, section_id)]
 
         # areaperils lying in several sections are merged; intensities stay unfloored until then, as a
         # sum of floors would lose up to a unit per section
-        if confluences is None:
-            confluences = confluence_areaperils(df_hazard_case)
         if len(confluences):
             at = np.minimum(np.searchsorted(confluences, areaperil_id), len(confluences) - 1)
             merged = confluences[at] == areaperil_id
@@ -1151,6 +1268,8 @@ def validate_hazard_case(df_hazard_case):
     written as int32 after flooring, so they must be finite and in range; each (section, areaperil,
     return period) distribution needs non-negative probabilities with a positive total, as they are
     normalised per distribution.
+
+    The rows must be in sort_hazard_case's order, which puts each distribution's rows together.
     """
     def refuse(reason, bad):
         refuse_rows(hazard_case_filename, df_hazard_case, reason, bad)
@@ -1168,21 +1287,171 @@ def validate_hazard_case(df_hazard_case):
         bad = ~np.isfinite(probability) | (probability < 0)
         if bad.any():
             refuse("a probability that is not finite or negative", bad)
-        total = df_hazard_case.groupby(['section_id', 'areaperil_id', 'return_period'], observed=True)[
-            'probability'].transform('sum').to_numpy(np.float64)
-        bad = total <= 0
+        bad = empty_distributions(df_hazard_case['section_id'].to_numpy(np.int64),
+                                  df_hazard_case['return_period'].to_numpy(np.int64),
+                                  df_hazard_case['areaperil_id'].to_numpy(), probability)
         if bad.any():
             refuse("probabilities adding up to 0 for their (section_id, areaperil_id, return_period)", bad)
 
 
-def confluence_areaperils(df_hazard_case):
+def sort_hazard_case(df_hazard_case):
+    """The hazard case in the order the footprint build reads it, so that no event has to sort it again.
+
+    By section_id then return_period: the rows of a (section, return period) are one run (see
+    hazard_case_runs), and an event reads only the runs of its sections' two brackets. Within a run
+    by areaperil_id, intensity, the order interpolate_brackets walks a bracket in.
+
+    Data already in this order is returned as is: checking costs a fraction of sorting.
+    """
+    columns = ['section_id', 'return_period', 'areaperil_id', 'intensity']
+    if all(df_hazard_case[column].dtype.kind in 'iuf' for column in columns) and is_sorted(
+            *(df_hazard_case[column].to_numpy() for column in columns)):
+        return df_hazard_case
+    return df_hazard_case.sort_values(columns, kind='stable')
+
+
+def hazard_case_runs(section_id, return_period, start=0):
+    """Index a hazard case sorted by sort_hazard_case by its runs of one (section, return period).
+
+    Args:
+        section_id (np.ndarray): each row's section.
+        return_period (np.ndarray): each row's return period.
+        start (int): the row these rows start at in the whole hazard case, for a part of it.
+
+    Returns:
+        tuple: the section and the return period of each run (int64), and the first row of each run
+            followed by the end of the last one (int64), as dynamic_footprint.bracket_rows reads them.
+    """
+    section_id = np.asarray(section_id, np.int64)
+    return_period = np.asarray(return_period, np.int64)
+    if len(section_id) == 0:
+        return np.empty(0, np.int64), np.empty(0, np.int64), np.array([start], np.int64)
+    starts = np.concatenate(([0], np.flatnonzero((np.diff(section_id) != 0) | (np.diff(return_period) != 0)) + 1))
+    return section_id[starts], return_period[starts], np.append(starts, len(section_id)).astype(np.int64) + start
+
+
+def shared_columns(name, df, columns):
+    """The columns of ``df`` save_shared saves, or None, with a warning, if a required one is missing or one is not numeric.
+
+    Args:
+        name (str): the table, for the warning
+        df (pd.DataFrame): the table
+        columns (tuple[list, list]): the required and the optional columns, as SHARED_HAZARD_CASE_COLUMNS
+    """
+    required, optional = columns
+    missing = [column for column in required if column not in df.columns]
+    present = required + [column for column in optional if column in df.columns]
+    not_numeric = [column for column in present if column in df.columns and df[column].dtype.kind not in 'biuf']
+    if missing or not_numeric:
+        logger.warning(f"dynamic footprint not shared between processes, each process reads the model data: "
+                       f"{name} column(s) missing {missing}, not numeric {not_numeric}")
+        return None
+    return present
+
+
+class NpyAppender:
+    """A one-dimensional .npy file written a part at a time, its length set in its header when closed.
+
+    The header is reserved at its final size, the one ``np.save`` writes for a vector, so the data
+    starts at the same aligned offset and the file reads back with ``np.load``.
+    """
+    header_size = 128
+
+    def __init__(self, path, dtype):
+        self.dtype = np.dtype(dtype)
+        self.n = 0
+        self.file = open(path, 'wb')
+        self.file.write(b' ' * self.header_size)
+
+    def append(self, values):
+        np.ascontiguousarray(values, dtype=self.dtype).tofile(self.file)
+        self.n += len(values)
+
+    def close(self):
+        header = "{'descr': %r, 'fortran_order': False, 'shape': (%d,), }" % (np.lib.format.dtype_to_descr(self.dtype), self.n)
+        prefix = np.lib.format.magic(1, 0)
+        header_len = self.header_size - len(prefix) - 2
+        self.file.seek(0)
+        self.file.write(prefix + header_len.to_bytes(2, 'little') + header.ljust(header_len - 1).encode('latin1') + b'\n')
+        self.file.close()
+
+
+class SharedHazardCaseWriter:
+    """Save the hazard case for save_shared from parts holding whole sections, each sorted, in section order.
+
+    Writes each column, the hazard case's (section, return period) runs (hazard_case_runs) and the
+    areaperils lying in several sections, the files ``_load_shared`` memory-maps. ``columns`` is set
+    by the first part.
+    """
+
+    def __init__(self, shared_dir):
+        self.shared_dir = shared_dir
+        self.columns = None
+        self.appenders = {}
+        self.n_rows = 0
+        self.run_sections = []
+        self.run_return_periods = []
+        self.run_starts = []
+        self.section_areaperils = []
+
+    def write(self, df_hazard_case):
+        """Append a part; False if its columns cannot be shared."""
+        if self.columns is None:
+            self.columns = shared_columns('hazard_case', df_hazard_case, SHARED_HAZARD_CASE_COLUMNS)
+            if self.columns is None:
+                return False
+            self.appenders = {column: NpyAppender(os.path.join(self.shared_dir, f'hazard_case.{column}.npy'),
+                                                  df_hazard_case[column].dtype)
+                              for column in self.columns}
+        for column, appender in self.appenders.items():
+            appender.append(df_hazard_case[column].to_numpy())
+        # a part holds whole sections, so no run spans two parts
+        sections, return_periods, offsets = hazard_case_runs(df_hazard_case['section_id'].to_numpy(),
+                                                             df_hazard_case['return_period'].to_numpy())
+        self.run_sections.append(sections)
+        self.run_return_periods.append(return_periods)
+        self.run_starts.append(offsets[:-1] + self.n_rows)
+        # each section's areaperils once: those listed more than once lie in several sections
+        self.section_areaperils.append(
+            section_areaperils(sections, offsets, df_hazard_case['areaperil_id'].to_numpy()).astype(np.uint64))
+        self.n_rows += len(df_hazard_case)
+        return True
+
+    def close(self):
+        """Finish the files; False if nothing was written."""
+        for appender in self.appenders.values():
+            appender.close()
+        if self.n_rows == 0:
+            return False
+        np.save(os.path.join(self.shared_dir, 'hazard_case_run_sections.npy'), np.concatenate(self.run_sections))
+        np.save(os.path.join(self.shared_dir, 'hazard_case_run_return_periods.npy'), np.concatenate(self.run_return_periods))
+        np.save(os.path.join(self.shared_dir, 'hazard_case_run_offsets.npy'),
+                np.concatenate(self.run_starts + [[self.n_rows]]).astype(np.int64))
+        areaperils, counts = np.unique(np.concatenate(self.section_areaperils), return_counts=True)
+        np.save(os.path.join(self.shared_dir, 'confluence_areaperils.npy'), areaperils[counts > 1])
+        return True
+
+
+def select_columns(df, columns):
+    """``df`` with only ``columns`` (those it has), or all of them for None.
+
+    For a reader engine that reads every column whatever it is asked for, as OasisPyarrowReader does.
+    """
+    if columns is None:
+        return df
+    return df[[column for column in columns if column in df.columns]]
+
+
+def confluence_areaperils(areaperil_id, run_sections, run_return_periods, run_offsets):
     """The areaperil_ids lying in more than one section of the hazard case, sorted.
 
-    Only those can need a section merge; with none, as in most models, the merge is skipped.
+    Only those can need a section merge; with none, the merge is skipped. ``run_return_periods`` is
+    unused: the arguments are the hazard case's areaperils followed by its hazard_case_runs, offsets
+    starting at row 0, so callers can pass the runs as one tuple.
     """
-    pairs = df_hazard_case[['areaperil_id', 'section_id']].drop_duplicates()
-    counts = pairs['areaperil_id'].value_counts()
-    return np.sort(counts.index[counts.to_numpy() > 1].to_numpy(np.uint64))
+    areaperils, counts = np.unique(section_areaperils(run_sections, run_offsets, areaperil_id).astype(np.uint64),
+                                   return_counts=True)
+    return areaperils[counts > 1]
 
 
 if __name__ == "__main__":

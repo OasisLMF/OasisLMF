@@ -14,6 +14,9 @@ import numpy as np
 import pandas as pd
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.getmodel.common import Keys
+from oasislmf.pytools.common.blended_areaperil import read_blended_areaperil
+from oasislmf.pytools.common.data import unique_sorted
+from oasislmf.pytools.common.damage_cdf import build_cdf_table
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.getmodel.manager import (
@@ -25,13 +28,22 @@ logger = logging.getLogger(__name__)
 STRUCTURE_DIR = 'getmodel_structure'
 
 ARRAY_FILES = [
-    'vuln_array',
+    'vuln_cdf',
+    'vuln_cdf_lengths',
     'vulns_id',
     'areaperil_id_ind',
     'areaperil_to_vulns_idx_array',
     'areaperil_to_vulns',
     'unique_areaperil_ids',
     'mean_damage_bins',
+    'pair_use',
+    'blended_cdf_areaperil_ids',
+    'blended_cdf_vuln_idxs',
+    'blended_cdf_ja_offsets',
+    'blended_cdf_ja_pair_idxs',
+    'blended_cdf_ja_probabilities',
+    'pair_to_blended_cdf_ja_offsets',
+    'pair_to_blended_cdf_ja_idxs',
 ]
 
 
@@ -40,8 +52,9 @@ def _structure_path(run_dir):
 
 
 def getmodel_structure_exists(run_dir):
-    """Check whether pre-computed getmodel structures exist."""
-    return os.path.isfile(os.path.join(_structure_path(run_dir), 'metadata.npy'))
+    """Check whether pre-computed getmodel structures exist, every array of them."""
+    structure_path = _structure_path(run_dir)
+    return all(os.path.isfile(os.path.join(structure_path, f'{name}.npy')) for name in ['metadata'] + ARRAY_FILES)
 
 
 def build_structures(run_dir, ignore_file_type, peril_filter,
@@ -73,7 +86,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
     if os.path.exists(os.path.join(input_path, 'keys.csv')):
         keys_df = pd.read_csv(os.path.join(input_path, 'keys.csv'), dtype=Keys)
         if peril_filter:
-            valid_area_peril_id = np.unique(
+            valid_area_peril_id = unique_sorted(
                 keys_df.loc[keys_df['PerilID'].isin(peril_filter), 'AreaPerilID'])
             logger.debug(
                 f'Peril specific run: ({peril_filter}), '
@@ -85,10 +98,12 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
 
     # --- items -----------------------------------------------------------------
     logger.debug('import items')
+    # a blended item gets the mixture of its areaperils' cdfs, so their pairs are computed too
+    blend = read_blended_areaperil(model_storage, ignore_file_type)
     vuln_map, vuln_map_keys, areaperil_id_ind, areaperil_to_vulns_idx_array, \
-        areaperil_to_vulns, unique_areaperil_ids = get_items(
+        areaperil_to_vulns, unique_areaperil_ids, blended_cdfs = get_items(
             input_path, ignore_file_type,
-            valid_area_peril_id if peril_filter else None)
+            valid_area_peril_id if peril_filter else None, blend)
 
     # --- footprint (temporary open to get num_intensity_bins) ------------------
     logger.debug('import footprint (header only)')
@@ -113,7 +128,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
     # because get_vulns would otherwise fail with a bare "Vulnerability_ids ... are missing".
     conditional_vuln_ids = get_conditional_vuln_ids(model_storage, ignore_file_type)
     if conditional_vuln_ids.size:
-        used = np.intersect1d(np.asarray(vuln_map_keys), conditional_vuln_ids)
+        used = np.intersect1d(unique_sorted(np.asarray(vuln_map_keys)), unique_sorted(conditional_vuln_ids), assume_unique=True)
         if used.size:
             raise OasisException(
                 f"coverage dependency: item(s) use conditional vulnerability id(s) "
@@ -127,8 +142,13 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
         model_storage, run_dir, vuln_map, vuln_map_keys,
         num_intensity_bins, ignore_file_type, df_engine=model_df_engine)
 
+    # the damage cdfs the pairs' cdfs are summed from, as gulmc builds them
+    vuln_cdf, vuln_cdf_lengths = build_cdf_table(vuln_array)
+
     # convert vulnerability IDs in areaperil_to_vulns to dense indices
     convert_vuln_id_to_index(vuln_map, vuln_map_keys, areaperil_to_vulns)
+    blended_cdf_vuln_idxs = blended_cdfs.pop('blended_cdf_vuln_ids')
+    convert_vuln_id_to_index(vuln_map, vuln_map_keys, blended_cdf_vuln_idxs)
 
     # --- mean damage bins ------------------------------------------------------
     logger.debug('import mean damage bins')
@@ -136,13 +156,16 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
 
     # --- pack everything into a dict -------------------------------------------
     return {
-        'vuln_array': vuln_array,
+        'vuln_cdf': vuln_cdf,
+        'vuln_cdf_lengths': vuln_cdf_lengths,
         'vulns_id': vulns_id,
         'areaperil_id_ind': areaperil_id_ind,
         'areaperil_to_vulns_idx_array': areaperil_to_vulns_idx_array,
         'areaperil_to_vulns': areaperil_to_vulns,
         'unique_areaperil_ids': unique_areaperil_ids,
         'mean_damage_bins': mean_damage_bins,
+        'blended_cdf_vuln_idxs': blended_cdf_vuln_idxs,
+        **blended_cdfs,
         # scalars
         'num_damage_bins': num_damage_bins,
         'num_intensity_bins': num_intensity_bins,

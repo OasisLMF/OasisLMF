@@ -44,21 +44,146 @@ def _fill_levels(probability, start, end, level):
 
 
 @nb.njit(cache=True)
-def is_sorted(section_id, areaperil_id, return_period, intensity):
-    """True if the rows are sorted by section_id, areaperil_id, return_period, intensity."""
+def is_sorted(section_id, return_period, areaperil_id, intensity):
+    """True if the rows are sorted by section_id, return_period, areaperil_id, intensity."""
     for i in range(1, len(section_id)):
         if section_id[i] != section_id[i - 1]:
             if section_id[i] < section_id[i - 1]:
                 return False
-        elif areaperil_id[i] != areaperil_id[i - 1]:
-            if areaperil_id[i] < areaperil_id[i - 1]:
-                return False
         elif return_period[i] != return_period[i - 1]:
             if return_period[i] < return_period[i - 1]:
+                return False
+        elif areaperil_id[i] != areaperil_id[i - 1]:
+            if areaperil_id[i] < areaperil_id[i - 1]:
                 return False
         elif intensity[i] < intensity[i - 1]:
             return False
     return True
+
+
+@nb.njit(cache=True)
+def empty_distributions(section_id, return_period, areaperil_id, probability):
+    """Flag the rows of each (section_id, return_period, areaperil_id) distribution whose probabilities add up to 0 or less.
+
+    The rows must be sorted by section_id, return_period, areaperil_id (see sort_hazard_case), which
+    makes each distribution a block of consecutive rows: one pass sums each block.
+    """
+    n = len(section_id)
+    bad = np.zeros(n, np.bool_)
+    start = 0
+    while start < n:
+        end = start + 1
+        while (end < n and section_id[end] == section_id[start] and return_period[end] == return_period[start]
+               and areaperil_id[end] == areaperil_id[start]):
+            end += 1
+        total = 0.0
+        for i in range(start, end):
+            total += probability[i]
+        if total <= 0:
+            bad[start:end] = True
+        start = end
+    return bad
+
+
+@nb.njit(cache=True)
+def section_areaperils(run_sections, run_offsets, areaperil_id):
+    """The distinct areaperils of each section, sorted, one section after another.
+
+    The rows are sorted by sort_hazard_case and indexed by their (section, return period) runs
+    (hazard_case_runs, its offsets starting at row 0 of ``areaperil_id``): each run is sorted by
+    areaperil, so a section's distinct areaperils are a merge of its runs. An areaperil listed
+    more than once in the result lies in more than one section.
+    """
+    out = np.empty(len(areaperil_id), areaperil_id.dtype)
+    pos = run_offsets[:-1].copy()
+    k = 0
+    r0 = 0
+    n_runs = len(run_sections)
+    while r0 < n_runs:
+        r1 = r0
+        while r1 < n_runs and run_sections[r1] == run_sections[r0]:
+            r1 += 1
+        while True:
+            found = False
+            smallest = areaperil_id[run_offsets[r0]]
+            for r in range(r0, r1):
+                if pos[r] < run_offsets[r + 1] and (not found or areaperil_id[pos[r]] < smallest):
+                    smallest = areaperil_id[pos[r]]
+                    found = True
+            if not found:
+                break
+            out[k] = smallest
+            k += 1
+            for r in range(r0, r1):
+                while pos[r] < run_offsets[r + 1] and areaperil_id[pos[r]] == smallest:
+                    pos[r] += 1
+        r0 = r1
+    return out[:k]
+
+
+@nb.njit(cache=True)
+def _run_of(run_sections, run_return_periods, section, return_period):
+    """The run of rows of (section, return_period), or -1 if the hazard case has none."""
+    r = np.searchsorted(run_sections, section)
+    while r < len(run_sections) and run_sections[r] == section:
+        if run_return_periods[r] == return_period:
+            return r
+        r += 1
+    return -1
+
+
+@nb.njit(cache=True)
+def _fill_bracket(runs, run_offsets, rows, event_i):
+    k = 0
+    for i in range(len(runs)):
+        if runs[i] >= 0:
+            for row in range(run_offsets[runs[i]], run_offsets[runs[i] + 1]):
+                rows[k] = row
+                event_i[k] = i
+                k += 1
+
+
+@nb.njit(cache=True)
+def bracket_rows(run_sections, run_return_periods, run_offsets, event_section, rp_from, rp_to):
+    """The hazard case rows of each event section's rp_from and rp_to brackets.
+
+    The hazard case is sorted by section_id, return_period, areaperil_id, intensity, so the rows of a
+    (section, return period) are one run, ``run_offsets[r]`` to ``run_offsets[r + 1]``, already in the
+    order interpolate_brackets walks a bracket; the runs, sorted by section then return period, are
+    ``run_sections`` and ``run_return_periods``. Only the two brackets of a section are read, not
+    every return period of it.
+
+    Args:
+        run_sections (np.ndarray[int64]): the section of each run.
+        run_return_periods (np.ndarray[int64]): the return period of each run.
+        run_offsets (np.ndarray[int64]): the first row of each run, then the number of rows.
+        event_section (np.ndarray[int64]): the event's sections, sorted, each once.
+        rp_from (np.ndarray[int64]): each event section's lower return period.
+        rp_to (np.ndarray[int64]): each event section's upper return period.
+
+    Returns:
+        tuple: the rp_from rows and, for each, its event section's index; then the same for rp_to.
+            Each stream is sorted by section, areaperil, intensity. A bracket the hazard case does
+            not hold gives no rows, which interpolate_brackets reads as intensity 0.
+    """
+    n_event = len(event_section)
+    from_runs = np.empty(n_event, np.int64)
+    to_runs = np.empty(n_event, np.int64)
+    n_from = n_to = 0
+    for i in range(n_event):
+        from_runs[i] = _run_of(run_sections, run_return_periods, event_section[i], rp_from[i])
+        to_runs[i] = _run_of(run_sections, run_return_periods, event_section[i], rp_to[i])
+        if from_runs[i] >= 0:
+            n_from += run_offsets[from_runs[i] + 1] - run_offsets[from_runs[i]]
+        if to_runs[i] >= 0:
+            n_to += run_offsets[to_runs[i] + 1] - run_offsets[to_runs[i]]
+    from_rows = np.empty(n_from, np.int64)
+    from_event_i = np.empty(n_from, np.int64)
+    to_rows = np.empty(n_to, np.int64)
+    to_event_i = np.empty(n_to, np.int64)
+    _fill_bracket(from_runs, run_offsets, from_rows, from_event_i)
+    _fill_bracket(to_runs, run_offsets, to_rows, to_event_i)
+    return from_rows, from_event_i, to_rows, to_event_i
 
 
 @nb.njit(cache=True)
