@@ -154,9 +154,8 @@ def test_stage_raises_when_the_kernel_makes_no_progress(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(gulmc_manager, 'compute_event_losses', lambda *args: False)
 
-    with make_stage(TEST_MODEL_DIRS[0], 10, 1, 1) as stage:
-        with pytest.raises(RuntimeError, match="made no progress"):
-            stage.process_event(int(read_event_ids(TEST_MODEL_DIRS[0])[0]), io.BytesIO())
+    with make_stage(TEST_MODEL_DIRS[0], 10, 1, 1) as stage, pytest.raises(RuntimeError, match="made no progress"):
+        stage.process_event(int(read_event_ids(TEST_MODEL_DIRS[0])[0]), io.BytesIO())
 
 
 def test_stage_writes_nothing_for_an_event_without_footprint_or_items(tmp_path, monkeypatch):

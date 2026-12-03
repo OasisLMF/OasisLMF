@@ -13,6 +13,7 @@ from oasislmf.pytools.fm import manager
 from oasislmf.pytools.fm import stage as fm_stage
 from oasislmf.pytools.fm.stage import FmStage
 from oasislmf.utils.exceptions import OasisStreamException
+from tests.pytools.utils import split_events
 
 # two items in one aggregation, one level, two layers limited to 3000 and 1000
 FM_PROGRAMME = """from_agg_id,level_id,to_agg_id
@@ -63,22 +64,6 @@ def write_gul(path, n_events, n_samples):
     (path / 'guls.csv').write_text('\n'.join(rows) + '\n')
     csvtobin(path / 'guls.csv', path / 'guls.bin', 'gul', stream_type=LOSS_STREAM_ID, max_sample_index=n_samples)
     return path / 'guls.bin'
-
-
-def split_events(body):
-    """Cut a loss stream body at its event boundaries."""
-    i32 = np.frombuffer(body, dtype=np.int32)
-    bounds, pos, last = [0], 0, 0
-    while pos < i32.shape[0]:
-        if last and i32[pos] != last:
-            bounds.append(pos * 4)
-        last = i32[pos]
-        pos += 2
-        while i32[pos] != 0:
-            pos += 2
-        pos += 2
-    bounds.append(len(body))
-    return [body[start:end] for start, end in zip(bounds[:-1], bounds[1:])]
 
 
 @pytest.fixture
@@ -190,12 +175,10 @@ def test_stage_refuses_output_not_requested(fm_dir):
     gul_path = write_gul(fm_dir, n_events=1, n_samples=2)
     raw = gul_path.read_bytes()
     block = np.frombuffer(raw[8:], dtype=np.int8)
-    with FmStage(raw[:8], 2, str(fm_dir), gross=True, net=False) as stage:
-        with pytest.raises(ValueError):
-            stage.process_block(block, net_out=io.BytesIO())
-    with FmStage(raw[:8], 2, str(fm_dir), gross=False, net=True) as stage:
-        with pytest.raises(ValueError):
-            stage.process_block(block, gross_out=io.BytesIO())
+    with FmStage(raw[:8], 2, str(fm_dir), gross=True, net=False) as stage, pytest.raises(ValueError):
+        stage.process_block(block, net_out=io.BytesIO())
+    with FmStage(raw[:8], 2, str(fm_dir), gross=False, net=True) as stage, pytest.raises(ValueError):
+        stage.process_block(block, gross_out=io.BytesIO())
 
 
 def test_reset_clears_chance_of_loss_carried_from_earlier_events(fm_dir):
@@ -271,9 +254,8 @@ def test_stage_failure_writes_event_error_and_no_profile(fm_dir, monkeypatch):
 
     monkeypatch.setattr(fm_stage, 'compute_event_sparse', failing_compute)
     raw = write_gul(fm_dir, n_events=3, n_samples=2).read_bytes()
-    with FmStage(raw[:8], 2, str(fm_dir)) as stage:
-        with pytest.raises(ZeroDivisionError):
-            stage.process_block(np.frombuffer(raw[8:], dtype=np.int8), gross_out=io.BytesIO())
+    with FmStage(raw[:8], 2, str(fm_dir)) as stage, pytest.raises(ZeroDivisionError):
+        stage.process_block(np.frombuffer(raw[8:], dtype=np.int8), gross_out=io.BytesIO())
     error = json.loads((fm_dir / 'event_error.json').read_text())
     assert str(error['event_id']) == '2' and error['event_index'] == 1
     assert not profile.exists()
@@ -287,7 +269,6 @@ def test_stage_malformed_event_in_a_block_is_a_stream_read_error(fm_dir, monkeyp
     second = np.frombuffer(events[1], dtype=np.int32).copy()
     second[2] = 10 ** 6
     block = np.frombuffer(events[0] + second.tobytes() + events[2], dtype=np.int8)
-    with FmStage(raw[:8], 2, str(fm_dir)) as stage:
-        with pytest.raises(OasisStreamException):
-            stage.process_block(block, gross_out=io.BytesIO())
+    with FmStage(raw[:8], 2, str(fm_dir)) as stage, pytest.raises(OasisStreamException):
+        stage.process_block(block, gross_out=io.BytesIO())
     assert not (fm_dir / 'event_error.json').exists()

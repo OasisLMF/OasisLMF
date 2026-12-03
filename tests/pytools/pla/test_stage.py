@@ -5,9 +5,7 @@ import pytest
 
 from oasislmf.pytools.pla.manager import run
 from oasislmf.pytools.pla.stage import PlaStage
-from tests.pytools.utils import packed_gul_stream, read_gul_stream
-
-from .test_plapy import _write_factors_by_event
+from tests.pytools.utils import packed_gul_stream, read_gul_stream, write_factors_by_event
 
 HEADER_SIZE = 8
 
@@ -18,7 +16,7 @@ HEADER_SIZE = 8
 def test_pla_stage_writes_the_plapy_stream(tmp_path, n_building, options):
     run_dir, gul = packed_gul_stream(tmp_path / 'model', n_building=n_building, sample_size=10)
     events = read_gul_stream(gul)[2]['event_id'].unique()
-    _write_factors_by_event(run_dir, pd.read_csv(run_dir / 'input' / 'items.csv')['item_id'], events)
+    write_factors_by_event(run_dir, pd.read_csv(run_dir / 'input' / 'items.csv')['item_id'], events)
     expected = run_dir / 'plapy.bin'
     run(run_dir=str(run_dir), file_in=str(gul), file_out=str(expected), input_path='input', static_path='static',
         **{'secondary_factor': 1.0, 'uniform_factor': 0.0, **options})

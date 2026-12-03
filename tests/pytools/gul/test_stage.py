@@ -153,7 +153,7 @@ def test_stage_and_commands_match_the_reference_modelpy_gulpy(models, reference,
     assert gul.read_bytes() == expected
 
 
-def test_peril_filter_and_packing_change_the_losses(models, reference):
+def test_peril_filter_and_packing_change_the_losses(reference):
     """The cases on the modified models are not the plain run under another name."""
     plain = reference('plain', {}, CASES['peril_filter'][2])[1].read_bytes()
     filtered = reference('plain', {'peril_filter': ['WTC']}, CASES['peril_filter'][2])[1].read_bytes()

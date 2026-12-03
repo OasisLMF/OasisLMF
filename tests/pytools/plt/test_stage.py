@@ -4,11 +4,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from oasislmf.pytools.common.event_stream import GUL_STREAM_ID, stream_info_to_bytes
+from oasislmf.pytools.common.event_stream import GUL_STREAM_ID, SUMMARY_STREAM_HEADER_SIZE, stream_info_to_bytes
 from oasislmf.pytools.plt.manager import main as pltpy
 from oasislmf.pytools.plt.stage import PltStage
-from tests.pytools.elt.test_stage import (OUTPUT_FORMATS, SUMMARY_HEADER_SIZE, group_events, out_paths, read_outputs, run_stage,
-                                          split_summary_stream, to_block)
+from tests.pytools.table_stage_helpers import (OUTPUT_FORMATS, group_events, out_paths, read_outputs, run_stage, split_summary_stream,
+                                               to_block)
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "test_pltpy"
 SUMMARY_STREAM = ASSETS_DIR / "summarypy.bin"
@@ -34,12 +34,12 @@ def make_stage(run_dir, header, out_types, ext="bin", noheader=False):
 def test_stage_matches_pltpy(tmp_path, run_dir_name, out_types, ext, noheader):
     run_dir = ASSETS_DIR / run_dir_name
     data = SUMMARY_STREAM.read_bytes()
-    header = data[:SUMMARY_HEADER_SIZE]
+    header = data[:SUMMARY_STREAM_HEADER_SIZE]
     expected = pltpy_outputs(run_dir, SUMMARY_STREAM, out_types, ext, noheader, tmp_path, "cli")
     assert all(len(v) > 0 for v in expected.values())
 
     with make_stage(run_dir, header, out_types, ext, noheader) as stage:
-        [actual] = run_stage(stage, [[to_block(data[SUMMARY_HEADER_SIZE:])]], tmp_path, "stage", ext)
+        [actual] = run_stage(stage, [[to_block(data[SUMMARY_STREAM_HEADER_SIZE:])]], tmp_path, "stage", ext)
     assert actual == expected
 
 
@@ -77,7 +77,7 @@ def test_block_splitting_does_not_change_output(tmp_path):
     header, records = split_summary_stream(data)
     events = group_events(records)
     with make_stage(run_dir, header, ALL_TYPES, "csv") as stage:
-        [expected] = run_stage(stage, [[to_block(data[SUMMARY_HEADER_SIZE:])]], tmp_path, "whole", "csv")
+        [expected] = run_stage(stage, [[to_block(data[SUMMARY_STREAM_HEADER_SIZE:])]], tmp_path, "whole", "csv")
 
         one_event_per_block = [to_block(ev) for _, ev in events]
         rng = np.random.default_rng(42)
@@ -147,7 +147,7 @@ def test_start_chunk_resets_a_chunk_abandoned_mid_event(tmp_path):
 
 def test_header_validation():
     run_dir = ASSETS_DIR / "all_files"
-    header = SUMMARY_STREAM.read_bytes()[:SUMMARY_HEADER_SIZE]
+    header = SUMMARY_STREAM.read_bytes()[:SUMMARY_STREAM_HEADER_SIZE]
     with make_stage(run_dir, header[:8], ("splt",)) as stage:
         assert stage.len_sample == 100
     with pytest.raises(ValueError):

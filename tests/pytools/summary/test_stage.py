@@ -9,6 +9,7 @@ import pytest
 from oasislmf.pytools.common.event_stream import FM_STREAM_ID, GUL_STREAM_ID, ITEM_STREAM, SUMMARY_STREAM_ID, stream_info_to_bytes
 from oasislmf.pytools.summary import manager
 from oasislmf.pytools.summary.stage import SummaryStage
+from tests.pytools.utils import split_events
 
 ASSETS = Path(__file__).parent.parent.parent / 'assets' / 'test_summarypy'
 STATIC = ASSETS / 'multiple_summary_set'
@@ -18,22 +19,6 @@ RUN_TYPES = {
     'il': (STATIC, (1, 2, 3)),
     'ri': (STATIC / 'RI_1', (1, 2)),
 }
-
-
-def split_events(body):
-    """Cut a loss stream body at its event boundaries."""
-    i32 = np.frombuffer(body, dtype=np.int32)
-    bounds, pos, last = [0], 0, 0
-    while pos < i32.shape[0]:
-        if last and i32[pos] != last:
-            bounds.append(pos * 4)
-        last = i32[pos]
-        pos += 2
-        while i32[pos] != 0:
-            pos += 2
-        pos += 2
-    bounds.append(len(body))
-    return [body[start:end] for start, end in zip(bounds[:-1], bounds[1:])]
 
 
 def read_input(run_type):
