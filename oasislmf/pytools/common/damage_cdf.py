@@ -46,7 +46,7 @@ def pdf_to_cdf(pdf, n_pdf, cdf):
     probability, so the returned length can be shorter than ``n_pdf``. It returns a length rather
     than a ``cdf[:n]`` slice so the per-item loop creates no array view (see the refcount note in common/event_stream.py).
     """
-    cumsum = 0
+    cumsum = np.float64(0.)
     i = 0
     while i < n_pdf:
         cumsum += pdf[i]
@@ -77,12 +77,12 @@ def build_cdf_table(pdf):
     lengths = np.ones((n_rows, n_conditions + 1), dtype=np.int32)
     for v in range(n_rows):
         for c in range(n_conditions):
-            total = 0.
+            total = np.float64(0.)
             for d in range(n_damage_bins):
                 total += pdf[v, d, c]
             if total <= 0.:
                 continue
-            cumsum = 0.
+            cumsum = np.float64(0.)
             length = -1
             for d in range(n_damage_bins):
                 cumsum += pdf[v, d, c]

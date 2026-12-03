@@ -486,6 +486,13 @@ Function Factory to associate a location to a geometry (e.g. ``area_peril``) bas
 ``id_columns``: column(s) to transform to an 'id_column' (type int32 with nan replaced by -1)
 
 ``file_read_params``: optional extra keyword arguments passed to the geopandas file reading function.
+   * Every non-geometry column of the file is kept in memory and joined to the locations. If the file has
+     columns the lookup doesn't need, list the ones to keep, including the geometry column, e.g.
+     ``{"columns": ["geometry", "area_peril_id", "peril_id"]}`` for parquet.
+
+The geometry file is read and indexed once. When keys are generated with several processes, it is read in
+the parent process before the worker processes start, and all workers share that one copy, so memory use
+doesn't grow with the number of processes.
 
 ``nearest_neighbor_max_distance``: option to look for the nearest neighboring geometry, up to this distance away (in metres, as a Euclidean distance), if no containing geometry is found.
    * We use: https://automating-gis-processes.github.io/site/notebooks/L3/nearest-neighbor-faster.html
@@ -634,6 +641,58 @@ dict holding both ``FR`` and ``IT`` rows for the same peril, coverage and occupa
 
 ``**kwargs``: additional keyword arguments forwarded to the pandas read function.
 
+The file is read once and indexed by its join columns, so each chunk of locations is merged only with the rows it
+can match instead of the whole file. When keys are generated with several processes, the file is read and indexed
+in the parent process before the worker processes start, and all workers share that one copy. Without
+``join_columns``, the join columns can depend on columns that earlier steps add (for example an ``rtree`` step adding
+``area_peril_id``), so the parent finds them by running the lookup on the first few locations. If that run fails,
+each worker builds its own index of the file, which for a large file needs a lot of memory; a warning in the log
+says so. Setting ``join_columns`` avoids this, as the parent then indexes the file on them directly.
+
+|
+
+* **sorted_lookup**
+
+Looks up one integer key column (a grid cell id, for example) in a table too large for ``merge``, which reads its whole
+file into every lookup process. The table is stored as sorted ``.npy`` arrays opened memory-mapped, so the operating
+system's page cache holds one copy shared by every process and every run, and each chunk of locations is matched with
+``np.searchsorted``.
+
+Build the arrays once, when preparing the model's keys data:
+
+.. code-block:: python
+
+   from oasislmf.lookup.builtin import write_sorted_lookup
+
+   write_sorted_lookup("cell_areaperil.parquet", "keys_data/cell_areaperil",
+                       key_column="cell_id", value_columns=["area_peril_id"])
+
+The key column must be integers, unique and not null, and the value columns numeric with no nulls. The directory holds
+one ``.npy`` per column and a ``sorted_lookup.json`` describing them.
+
+``file_path``: the directory written by ``write_sorted_lookup``, supports the ``%%KEYS_DATA_PATH%%`` placeholder.
+
+``value_columns`` (optional): the value columns to add to the locations. Defaults to all of them.
+
+``id_columns`` (optional): column(s) to transform to an id column (nulls replaced by -1).
+
+The key column named in ``sorted_lookup.json`` must be in the locations, so list it in the step's ``"columns"`` (or
+create it in an earlier step). Locations whose key is null, not an integer, or not in the table get null values, and
+-1 in ``id_columns``.
+
+.. versionadded:: 2.5.10
+
+.. code-block:: JSON
+
+   "areaperil": {
+       "type": "sorted_lookup",
+       "columns": ["cell_id"],
+       "parameters": {
+           "file_path": "%%KEYS_DATA_PATH%%/cell_areaperil",
+           "id_columns": ["area_peril_id"]
+       }
+   }
+
 |
 
 * **transform_coordinates**
@@ -658,7 +717,7 @@ with a null latitude or longitude, or that can't be projected, always get NaN.
 The step writes the reason to the location's ``message`` (e.g. ``transform_coordinates failure: outside the area of
 use of EPSG:27700``), which is reported in the keys errors file if no id can then be found.
 
-.. versionadded:: NEXT
+.. versionadded:: 2.5.10
 
 .. code-block:: JSON
 

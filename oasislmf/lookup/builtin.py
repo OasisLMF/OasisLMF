@@ -11,6 +11,7 @@ import pandas as pd
 from ods_tools.oed import fill_empty, is_empty
 
 try:  # needed for rtree
+    import shapely
     from shapely.geometry import Point
 
     # Hide numerous warnings similar to:
@@ -50,10 +51,17 @@ try:  # needed for h3 lookup
 except ImportError:
     h3 = h3_int = None
 
+import copy
+import gc
+import json
 import logging
 import math
 import os
 import re
+import time
+from contextlib import contextmanager
+
+import psutil
 
 from oasislmf.lookup.base import AbstractBasicKeyLookup, MultiprocLookupMixin
 from oasislmf.utils.deprecation import warn_deprecated
@@ -123,6 +131,236 @@ def nearest_neighbor(left_gdf, right_gdf, return_dist=False):
         closest_points['distance'] = dist * earth_radius
 
     return closest_points
+
+
+EARTH_RADIUS_M = 6371000
+
+# Data of the 'rtree' and 'merge' steps loaded by Lookup.multiproc_shared_data before the lookup
+# worker processes are forked, so that the workers share one copy instead of each loading the whole
+# file. Keyed by _shared_data_key.
+_SHARED_STEP_DATA = {}
+
+
+class _RtreeGeometries:
+    """The geometries of one peril (or of all perils when the file has no peril_id column) and
+    the spatial indexes used to join locations to them.
+
+    It is built once and only read afterwards, so forked worker processes share it without
+    copying it.
+    """
+
+    def __init__(self, geometries, attributes, centers=None):
+        # attributes: the file's non-geometry columns, positionally aligned with geometries
+        self.attributes = attributes.reset_index(drop=True)
+        self.tree = shapely.STRtree(geometries)
+        if centers is None:
+            self.ball_tree = None
+        else:
+            # (longitude, latitude) order, as nearest_neighbor has always used
+            self.ball_tree = BallTree(
+                np.radians(np.column_stack([shapely.get_x(centers), shapely.get_y(centers)])),
+                leaf_size=15, metric='haversine')
+
+
+def _memory_usage():
+    """This process's resident memory, for the logs (pages shared with forked workers count in each of them)."""
+    try:
+        return f"{psutil.Process().memory_info().rss / 2**30:.1f} GiB"
+    except Exception:  # memory use is only logged, it must never fail the lookup
+        return "unknown"
+
+
+def _shared_data_key(step_type, abs_path, *settings):
+    """Identify the data a step loaded from a file with given settings, including the file's
+    version so an edited file is never matched to stale shared data.
+    """
+    try:
+        stat = os.stat(abs_path)
+        version = (stat.st_size, stat.st_mtime_ns)
+    except (OSError, TypeError, ValueError):
+        version = None
+    return (step_type, abs_path, version) + tuple(repr(setting) for setting in settings)
+
+
+def _load_rtree_geometries(abs_path, file_path, file_type, file_read_params, nearest_neighbor):
+    """Read a geometry file and index it, per peril if it has a peril_id column.
+
+    Returns:
+        dict: {peril_id: _RtreeGeometries}, or {None: _RtreeGeometries} without a peril_id column.
+    """
+    logger.info("rtree: reading geometry file %s", abs_path)
+    start = time.perf_counter()
+    gdf_geometry = getattr(gpd, f"read_{file_type}")(abs_path, **file_read_params)
+    logger.info("rtree: read %d geometries with columns %s in %.1fs, process memory %s",
+                len(gdf_geometry), list(gdf_geometry.columns), time.perf_counter() - start, _memory_usage())
+
+    if gdf_geometry.crs is None:
+        warnings.warn(
+            f"Geometry file '{file_path}' has no CRS metadata — assuming EPSG:4326. "
+            "Re-save the file with a CRS to suppress this warning.",
+            UserWarning,
+        )
+        gdf_geometry = gdf_geometry.set_crs("EPSG:4326")
+    elif gdf_geometry.crs != "EPSG:4326":
+        logger.info("rtree: reprojecting geometries from %s to EPSG:4326", gdf_geometry.crs)
+        gdf_geometry = gdf_geometry.to_crs("EPSG:4326")
+
+    start = time.perf_counter()
+    centers = None
+    if nearest_neighbor:
+        with warnings.catch_warnings():
+            # In the context of a nearest neighbour search, we accept a potentially significant
+            # deviation between the spherical or ellipsoidal distance and the cartesian approximation
+            # that's used here.
+            warnings.filterwarnings('ignore', category=UserWarning, message="Geometry is in a geographic CRS.")
+            centers = np.asarray(gdf_geometry.centroid.array)
+
+    geometries = np.asarray(gdf_geometry.geometry.array)
+    attributes = pd.DataFrame(gdf_geometry.drop(columns=gdf_geometry.geometry.name))
+    del gdf_geometry
+
+    if 'peril_id' not in attributes.columns:
+        per_peril = {None: _RtreeGeometries(geometries, attributes, centers)}
+        logger.info("rtree: indexed %d geometries (no peril_id column, used for all perils)%s in %.1fs, process memory %s",
+                    len(geometries), " with centroids for nearest neighbour" if nearest_neighbor else "",
+                    time.perf_counter() - start, _memory_usage())
+        return per_peril
+
+    peril_ids = attributes['peril_id'].to_numpy()
+    attributes = attributes.drop(columns=['peril_id'])
+    per_peril = {}
+    for peril_id in np.unique(peril_ids):
+        mask = peril_ids == peril_id
+        per_peril[peril_id] = _RtreeGeometries(
+            geometries[mask], attributes[mask], None if centers is None else centers[mask])
+    logger.info("rtree: indexed geometries per peril %s%s in %.1fs, process memory %s",
+                {str(peril_id): len(geometries.attributes) for peril_id, geometries in per_peril.items()},
+                " with centroids for nearest neighbour" if nearest_neighbor else "",
+                time.perf_counter() - start, _memory_usage())
+    return per_peril
+
+
+def _rtree_join(located, geometries, nearest_neighbor_max_distance):
+    """Left spatial join of locations (all with coordinates) to the geometries they intersect.
+
+    Gives the same result as geopandas.sjoin(how='left') followed by the nearest neighbour
+    fallback: one row per (location, intersecting geometry) pair, in location order, keeping
+    the location index; locations that intersect nothing get the nearest geometry centroid
+    within nearest_neighbor_max_distance, or else NaN attributes.
+    """
+    x = located['longitude'].to_numpy(dtype='float64')
+    y = located['latitude'].to_numpy(dtype='float64')
+    loc_pos, geom_pos = geometries.tree.query(shapely.points(x, y), predicate='intersects')
+
+    n_pairs = len(loc_pos)
+    is_unmatched = np.ones(len(located), dtype=bool)
+    is_unmatched[loc_pos] = False
+    unmatched = np.flatnonzero(is_unmatched)
+    n_in_geometry = len(located) - unmatched.size
+
+    if nearest_neighbor_max_distance > 0 and unmatched.size and geometries.ball_tree is not None:
+        distance, nearest = geometries.ball_tree.query(
+            np.radians(np.column_stack([x[unmatched], y[unmatched]])), k=1)
+        close = distance[:, 0] * EARTH_RADIUS_M <= nearest_neighbor_max_distance
+        loc_pos = np.concatenate([loc_pos, unmatched[close]])
+        geom_pos = np.concatenate([geom_pos, nearest[close, 0]])
+        unmatched = unmatched[~close]
+
+    logger.debug("rtree: %d locations: %d in a geometry (%d location-geometry pairs), %d matched by nearest "
+                 "neighbour, %d unmatched", len(located), n_in_geometry, n_pairs,
+                 len(located) - n_in_geometry - unmatched.size, unmatched.size)
+
+    loc_pos = np.concatenate([loc_pos, unmatched])
+    geom_pos = np.concatenate([geom_pos, np.full(unmatched.size, -1, dtype=geom_pos.dtype)])
+    # stable sort by location only: a location's geometries stay in the STRtree's query order,
+    # as with geopandas.sjoin, so the keys' row order is unchanged
+    order = np.argsort(loc_pos, kind='stable')
+    loc_pos, geom_pos = loc_pos[order], geom_pos[order]
+
+    joined = located.iloc[loc_pos]
+    # -1 is not a label of the RangeIndex, so unmatched locations get NaN attributes
+    attributes = geometries.attributes.reindex(geom_pos)
+
+    overlap = joined.columns.intersection(attributes.columns)
+    if len(overlap):  # same suffixes as geopandas.sjoin
+        joined = joined.rename(columns={col: f"{col}_left" for col in overlap})
+        attributes = attributes.rename(columns={col: f"{col}_right" for col in overlap})
+
+    attributes.index = joined.index
+    return pd.concat([joined, attributes], axis=1)
+
+
+class _MergeTable:
+    """The table of a 'merge' step (columns lower-cased), with an index of its rows by join key.
+
+    Merging each chunk of locations with the whole table makes pandas hash the join keys of
+    every row of the table again for every chunk. Instead, the index is built once per set of
+    join columns, each chunk looks up the rows its keys can match, and only those rows are
+    merged, with the same pandas merge as before so matching and dtypes are unchanged.
+
+    When the join keys are unique in the table, the index's hash table is built once and each
+    chunk's lookup only costs as much as its own keys. Otherwise pandas has no hash table for
+    the lookup and scans every row of the index for each chunk, which still avoids the merge
+    with the whole table.
+    """
+
+    def __init__(self, df):
+        self.df = df
+        self._indexes = {}
+        self._pid = os.getpid()
+
+    def key_index(self, file_keys):
+        """MultiIndex of the table's file_keys columns, ready for rows_matching.
+
+        Whether the keys are unique is worked out here, and for unique keys the hash table
+        rows_matching looks them up in is built, so both are computed once (in the parent
+        process when the table is shared) rather than for the first chunk of each worker.
+        """
+        index = self._indexes.get(file_keys)
+        if index is None:
+            if os.getpid() != self._pid:
+                logger.warning(
+                    "merge step: indexing the table of %d rows on %s in lookup worker process %d. The parent "
+                    "process didn't index it on these columns, so each worker builds and holds its own copy "
+                    "of the index. Set join_columns %s on the step so the parent indexes it once for all workers.",
+                    len(self.df), list(file_keys), os.getpid(), list(file_keys))
+            start = time.perf_counter()
+            index = pd.MultiIndex.from_frame(self.df[list(file_keys)])
+            if index.is_unique:
+                index.get_indexer(index[:1])  # builds the hash table now, not on the first chunk
+            else:
+                index.get_indexer_non_unique(index[:1])  # builds the index's engine now, not on the first chunk
+            self._indexes[file_keys] = index
+            logger.info("merge step: indexed %d rows on %s (%s keys) in %.1fs, process memory %s", len(index),
+                        list(file_keys), "unique" if index.is_unique else "non-unique",
+                        time.perf_counter() - start, _memory_usage())
+        return index
+
+    def rows_matching(self, file_keys, location_keys):
+        """The table rows whose file_keys values are a row of location_keys, in table order.
+
+        location_keys holds the locations' join columns, in file_keys order. Rows the merge
+        would not match may be included, but every row it would match is.
+        """
+        try:
+            index = self.key_index(file_keys)
+            target = pd.MultiIndex.from_frame(location_keys.drop_duplicates())
+            if index.is_unique:
+                # hash table lookup of the chunk's keys only (-1 for a key not in the table)
+                positions = index.get_indexer(target)
+            else:
+                # no hash table for non-unique keys: pandas scans every row of the index
+                positions, _ = index.get_indexer_non_unique(target)
+        except (TypeError, ValueError) as error:  # keys that can't be looked up: merge with the whole table
+            logger.debug("merge step: merging with the whole table, key lookup failed: %s", error)
+            return self.df
+        positions = np.unique(positions[positions >= 0])
+        if positions.size == 0:
+            # No row matches, so any row can be merged without matching. Merging with an empty
+            # table instead could change the dtype pandas gives the join columns (e.g. for a
+            # categorical key), so the result would differ from merging with the whole table.
+            positions = np.arange(min(1, len(self.df)))
+        return self.df.iloc[positions]
 
 
 # upper bound on the memory one read of a geotiff lookup may use, counting the values, their masks and any dtype
@@ -327,7 +565,236 @@ def get_step(grid):
     return length * width
 
 
+SORTED_LOOKUP_META = 'sorted_lookup.json'
+
+
+def write_sorted_lookup(table, out_dir, key_column, value_columns=None, file_type=None):
+    """Write a table as the sorted arrays read by the builtin lookup's ``sorted_lookup`` step.
+
+    Run once when building the model's keys data, not at lookup time.
+
+    Args:
+        table (pd.DataFrame, str): the table, or the path of a csv or parquet file holding it.
+        out_dir (str): directory to write ``<column>.npy`` arrays and ``sorted_lookup.json`` into.
+        key_column (str): integer column to look up on; its values must be unique and not null.
+        value_columns (list, None): columns to return (default: every other column).
+        file_type (str, None): ``'csv'`` or ``'parquet'`` when ``table`` is a path (default: from
+            its extension).
+    """
+    if not isinstance(table, pd.DataFrame):
+        file_type = file_type or ('parquet' if str(table).endswith(('.parquet', '.pq')) else 'csv')
+        columns = None if value_columns is None else [key_column, *value_columns]
+        if file_type == 'parquet':
+            table = pd.read_parquet(table, columns=columns)
+        else:
+            table = pd.read_csv(table, usecols=columns)
+    if key_column not in table.columns:
+        raise OasisException(f"write_sorted_lookup: key column '{key_column}' not in {sorted(table.columns)}")
+    if value_columns is None:
+        value_columns = [col for col in table.columns if col != key_column]
+    missing = [col for col in value_columns if col not in table.columns]
+    if missing or not value_columns:
+        raise OasisException(f"write_sorted_lookup: value columns {missing or value_columns} not usable; "
+                             f"table columns are {sorted(table.columns)}")
+    if key_column in value_columns:
+        raise OasisException("write_sorted_lookup: the key column cannot also be a value column")
+
+    key_series = table[key_column]
+    if key_series.isna().any() or not pd.api.types.is_integer_dtype(key_series.dtype):
+        raise OasisException(f"write_sorted_lookup: key column '{key_column}' must be integers with no nulls, "
+                             f"got dtype {key_series.dtype}")
+    keys = plain_numpy(key_series)
+    order = np.argsort(keys, kind='stable')
+    keys = keys[order]
+    duplicated = keys[1:] == keys[:-1]
+    if duplicated.any():
+        raise OasisException(f"write_sorted_lookup: key column '{key_column}' has {int(duplicated.sum())} duplicated "
+                             f"value(s), e.g. {np.unique(keys[1:][duplicated])[:3].tolist()}")
+
+    os.makedirs(out_dir, exist_ok=True)
+    np.save(os.path.join(out_dir, f'{key_column}.npy'), keys)
+    meta_values = {}
+    for column in value_columns:
+        series = table[column]
+        if pd.api.types.is_integer_dtype(series.dtype) or pd.api.types.is_float_dtype(series.dtype) \
+                or pd.api.types.is_bool_dtype(series.dtype):
+            if series.isna().any():
+                raise OasisException(f"write_sorted_lookup: value column '{column}' has nulls")
+            array = plain_numpy(series)
+        else:
+            raise OasisException(f"write_sorted_lookup: value column '{column}' must be numeric, got {series.dtype}")
+        np.save(os.path.join(out_dir, f'{column}.npy'), array[order])
+        meta_values[column] = str(array.dtype)
+    with open(os.path.join(out_dir, SORTED_LOOKUP_META), 'w') as meta_file:
+        json.dump({'key_column': key_column, 'rows': int(len(keys)), 'key_dtype': str(keys.dtype),
+                   'value_columns': meta_values}, meta_file, indent=2)
+    return out_dir
+
+
+def plain_numpy(series):
+    """A null-free numeric or boolean column as a plain numpy array (nullable pandas dtypes included)."""
+    numpy_dtype = getattr(series.dtype, 'numpy_dtype', None)
+    return series.to_numpy(dtype=numpy_dtype) if numpy_dtype is not None else series.to_numpy()
+
+
+def load_sorted_lookup(directory, value_columns=None):
+    """Open the arrays written by :func:`write_sorted_lookup`, memory-mapped.
+
+    Returns:
+        (keys, {value_column: array}, key_column)
+    """
+    meta_path = os.path.join(directory, SORTED_LOOKUP_META)
+    if not os.path.isfile(meta_path):
+        raise OasisException(f"sorted_lookup: '{meta_path}' not found. Build the directory with "
+                             "oasislmf.lookup.builtin.write_sorted_lookup")
+    with open(meta_path) as meta_file:
+        meta = json.load(meta_file)
+    key_column = meta['key_column']
+    if value_columns is None:
+        value_columns = list(meta['value_columns'])
+    elif isinstance(value_columns, str):
+        value_columns = [value_columns]
+    unknown = [col for col in value_columns if col not in meta['value_columns']]
+    if unknown:
+        raise OasisException(f"sorted_lookup: value columns {unknown} not in '{directory}' "
+                             f"({sorted(meta['value_columns'])})")
+
+    def open_array(column):
+        array = np.load(os.path.join(directory, f'{column}.npy'), mmap_mode='r')
+        if array.ndim != 1 or len(array) != meta['rows']:
+            raise OasisException(f"sorted_lookup: '{column}.npy' in '{directory}' has shape {array.shape}, "
+                                 f"expected ({meta['rows']},) per {SORTED_LOOKUP_META}")
+        return array
+
+    keys = open_array(key_column)
+    if not np.issubdtype(keys.dtype, np.integer):
+        raise OasisException(f"sorted_lookup: keys in '{directory}' must be integers, got {keys.dtype}")
+    return keys, {col: open_array(col) for col in value_columns}, key_column
+
+
+def integer_keys(series, key_dtype):
+    """Return (keys, valid) for a location key column: ``valid`` is False where the value is null,
+    not an integer, or outside the range of ``key_dtype``. Invalid positions hold 0.
+    """
+    n = len(series)
+    info = np.iinfo(key_dtype)
+    if pd.api.types.is_integer_dtype(series.dtype):
+        valid = series.notna().to_numpy()
+        numpy_dtype = getattr(series.dtype, 'numpy_dtype', None)
+        raw = series.to_numpy(dtype=numpy_dtype, na_value=0) if numpy_dtype is not None else series.to_numpy()
+        if not np.issubdtype(raw.dtype, np.signedinteger):  # uint64 may exceed int64
+            valid = valid & (raw <= info.max)
+        else:
+            valid = valid & (raw >= info.min) & (raw <= info.max)
+        keys = np.zeros(n, dtype=key_dtype)
+        keys[valid] = raw[valid]
+        return keys, valid
+    # float, object or text keys: float64 is exact for integers up to 2**53
+    numeric = pd.to_numeric(series, errors='coerce').to_numpy(dtype='float64', na_value=np.nan)
+    valid = ~np.isnan(numeric)
+    valid[valid] = (numeric[valid] == np.floor(numeric[valid])) & (numeric[valid] >= info.min) & (numeric[valid] <= info.max)
+    keys = np.zeros(n, dtype=key_dtype)
+    keys[valid] = numeric[valid]
+    return keys, valid
+
+
+def masked_take(array, position, rows, n):
+    """Values of ``array`` at ``position`` placed at ``rows`` of a length ``n`` column; other rows are null.
+    Integer and boolean values come back as pandas nullable arrays, floats with NaN.
+    """
+    taken = np.asarray(array[position])
+    if np.issubdtype(array.dtype, np.integer) or np.issubdtype(array.dtype, np.bool_):
+        data = np.zeros(n, dtype=array.dtype)
+        data[rows] = taken
+        mask = np.ones(n, dtype=bool)
+        mask[rows] = False
+        if np.issubdtype(array.dtype, np.bool_):
+            return pd.arrays.BooleanArray(data, mask)
+        return pd.arrays.IntegerArray(data, mask)
+    data = np.full(n, np.nan, dtype=array.dtype)
+    data[rows] = taken
+    return data
+
+
 key_columns = ['loc_id', 'peril_id', 'coverage_type', 'area_peril_id', 'vulnerability_id', 'status', 'message']
+
+
+def expand_perils_covered(locations, perils_covered_column, peril_groups_df):
+    """The perils each location row covers, with the peril group they came from.
+
+    A peril reached through several listed codes (a group listed with perils it contains, e.g.
+    OO1;ORF;OSF, or two groups that contain it) is kept once, with the first listed code that
+    contains it. Identical location rows give their perils once. Only the perils covered column
+    is expanded, so the memory used does not grow with the number of location columns.
+    peril_groups_df maps peril_group_id to peril_id, see get_peril_groups_df.
+
+    Returns:
+        pd.DataFrame: row (position, not label, of the location row), peril_group_id, peril_id
+    """
+    rows = np.flatnonzero(~locations.duplicated().to_numpy())
+    codes = pd.Series(locations[perils_covered_column].iloc[rows].astype(str).str.split(';').to_numpy(), index=rows).explode()
+    perils = pd.DataFrame({'row': codes.index.to_numpy(),
+                           'pos': np.arange(len(codes)),
+                           'peril_group_id': codes.astype(peril_groups_df['peril_group_id'].dtype).array}).merge(peril_groups_df)
+    # pandas < 2.2 does not keep the left row order in an inner merge (GH 54611), so restore the listed
+    # order before keeping the first code per peril; pos increases across rows, so it alone is enough
+    perils = perils.take(np.argsort(perils['pos'].to_numpy(), kind='stable')).drop(columns='pos')
+    return perils.drop_duplicates(subset=['row', 'peril_id'], ignore_index=True)
+
+
+def not_modelled_perils(locations, perils_covered_column, peril_groups_df, model_perils_covered):
+    """The keys error message of each location with perils the model does not cover, one line per loc_id.
+
+    The message lists those perils, ';'-joined: 'WEC;WSS not modelled'. A row whose codes name no
+    known peril gives its codes as listed ('ZZZ not modelled'), and a blank row (None, NaN, '')
+    gives 'no perils covered', so every location ends in keys or keys-errors. Rows sharing a loc_id
+    give one line, the sorted union of their perils; a blank row adds nothing to the other rows of
+    its loc_id. model_perils_covered None means the model covers every peril. Each distinct perils
+    covered value is expanded once, so the cost hardly grows with the rows.
+
+    Returns:
+        pd.DataFrame: row (position of the loc_id's first location row) and message, in row order
+    """
+    codes, values = pd.factorize(locations[perils_covered_column], use_na_sentinel=False)
+    blank = np.array([pd.isna(value) or str(value).strip() == '' for value in values], dtype=bool)
+    values = np.array(['' if is_blank else str(value) for value, is_blank in zip(values, blank)], dtype=object)
+    perils = expand_perils_covered(pd.DataFrame({'codes': values}), 'codes', peril_groups_df)
+
+    # per distinct value: the perils not modelled, '' when there are none to list
+    known = np.zeros(len(values), dtype=bool)
+    known[perils['row'].to_numpy()] = True
+    text = np.where(known | blank, '', values).astype(object)
+    has_key = known  # the value gives at least one keys row
+    if model_perils_covered is not None:
+        modelled = perils['peril_id'].isin(model_perils_covered).to_numpy()
+        has_key = np.zeros(len(values), dtype=bool)
+        has_key[perils['row'].to_numpy()[modelled]] = True
+        unmodelled = perils[~modelled].sort_values(['row', 'peril_id'], kind='stable')
+        joined = unmodelled.groupby('row', sort=False)['peril_id'].agg(';'.join)
+        text[joined.index.to_numpy()] = joined.to_numpy()
+
+    loc_ids = locations['loc_id'].array
+    row_text = text[codes]
+    rows = np.flatnonzero(row_text != '')
+    lines = pd.DataFrame({'row': rows, 'loc_id': loc_ids.take(rows), 'perils': row_text[rows]})
+    lines = lines.drop_duplicates(subset=['loc_id', 'perils'])
+    shared = lines['loc_id'].duplicated(keep=False).to_numpy()
+    if shared.any():
+        # rows of one loc_id listing different perils: a single line with all of them
+        merged = (lines[shared].assign(perils=lines['perils'][shared].str.split(';')).explode('perils')
+                  .drop_duplicates(subset=['loc_id', 'perils']).sort_values(['loc_id', 'perils'], kind='stable')
+                  .groupby('loc_id', sort=False).agg(row=('row', 'min'), perils=('perils', ';'.join)).reset_index())
+        lines = pd.concat([lines[~shared], merged])
+    lines['message'] = lines['perils'] + ' not modelled'
+
+    blank_rows = np.flatnonzero(blank[codes])
+    if len(blank_rows):
+        # a loc_id whose rows give neither a keys row nor perils to list covers no peril at all
+        reported = np.flatnonzero(has_key[codes] | (row_text != ''))
+        empty = pd.DataFrame({'row': blank_rows, 'loc_id': loc_ids.take(blank_rows)})
+        empty = empty[~empty['loc_id'].isin(loc_ids.take(reported))].drop_duplicates(subset=['loc_id'])
+        lines = pd.concat([lines, empty.assign(message='no perils covered')])
+    return lines.sort_values('row', kind='stable', ignore_index=True)[['row', 'message']]
 
 
 class PerilCoveredDeterministicLookup(AbstractBasicKeyLookup):
@@ -339,11 +806,9 @@ class PerilCoveredDeterministicLookup(AbstractBasicKeyLookup):
                                          .merge(peril_groups_df)['peril_id'])
         peril_covered_column = 'LocPerilsCovered' if 'LocPerilsCovered' in locations.columns else 'PolPerilsCovered'
 
-        # a group listed with perils it contains (e.g. OO1;ORF;OSF) yields those perils twice, so
-        # de-duplicate after expanding the groups, ignoring which group a peril came from
-        keys_df = (locations.assign(peril_group_id=locations[peril_covered_column].astype(str).str.split(';'))
-                   .explode('peril_group_id').merge(peril_groups_df))
-        keys_df = keys_df.drop_duplicates(subset=keys_df.columns.drop('peril_group_id'))[['loc_id', 'peril_id']]
+        perils = expand_perils_covered(locations, peril_covered_column, peril_groups_df)
+        keys_df = pd.DataFrame({'loc_id': locations['loc_id'].array.take(perils['row'].to_numpy()),
+                                'peril_id': perils['peril_id'].array})
 
         coverage_df = pd.DataFrame({'coverage_type': self.config['supported_oed_coverage_types']}, dtype='Int32')
         keys_df = keys_df.merge(coverage_df, how="cross").sort_values(['loc_id', 'peril_id', 'coverage_type'], kind='stable')
@@ -771,15 +1236,17 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         group (e.g. ``OO1;ORF``), the row kept has as ``peril_group_id`` the first listed group
         that contains it.
 
-        Useful inspirational code:
-        https://stackoverflow.com/questions/17116814/pandas-how-do-i-split-text-in-a-column-into-multiple-rows
+        Each location covering a peril the model does not also gets one ``not_covered_status`` row,
+        whose message lists those perils (``WEC;WSS not modelled``), even when its other perils are
+        modelled. A location listing no known peril gets one with its codes as listed
+        (``ZZZ not modelled``), and a blank one (None, NaN or '') gets ``no perils covered``.
 
         Args:
-            model_perils_covered (list, None): perils covered by the model. Locations whose
-                LocPerilsCovered/PolPerilsCovered has no peril in this list are marked with
-                ``not_covered_status``.
+            model_perils_covered (list, str, None): perils covered by the model. Locations whose
+                LocPerilsCovered/PolPerilsCovered has perils outside this list get a row marked
+                with ``not_covered_status`` listing them.
             not_covered_status (str): status key (see ``oasislmf.utils.status.OASIS_KEYS_STATUS``)
-                to assign to locations with no peril covered by the model. Defaults to
+                to assign to the row listing the perils not covered by the model. Defaults to
                 ``'notmodelled'``. Set to ``'notatrisk'`` to restore the pre-4.x behaviour.
         """
         if not_covered_status not in OASIS_KEYS_STATUS:
@@ -799,22 +1266,21 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
             else:
                 raise OasisException('missing PerilsCovered column in location')
 
-            # a group listed with perils it contains (e.g. OO1;ORF;OSF) yields those perils twice, so
-            # de-duplicate after expanding the groups, ignoring which group a peril came from
-            peril_locations = (locations.assign(peril_group_id=locations[perils_covered_column].astype(str).str.split(';'))
-                               .explode('peril_group_id').merge(peril_groups_df))
-            peril_locations = peril_locations.drop_duplicates(subset=peril_locations.columns.drop('peril_group_id'))
+            model = pd.Series(model_perils_covered) if model_perils_covered else None
+            perils = expand_perils_covered(locations, perils_covered_column, peril_groups_df)
+            if model is not None:
+                # filter before copying the location rows; the output is ordered by peril_id
+                perils = perils[perils['peril_id'].isin(model)]
+                perils = perils.take(np.argsort(perils['peril_id'].to_numpy(), kind='stable'))
+            peril_locations = locations.iloc[perils['row'].to_numpy()].reset_index(drop=True)
+            peril_locations['peril_group_id'] = perils['peril_group_id'].array
+            peril_locations['peril_id'] = perils['peril_id'].array
 
-            if model_perils_covered:
-                df_model_perils_covered = pd.Series(model_perils_covered)
-                df_model_perils_covered.name = 'model_perils_covered'
-                peril_locations = peril_locations.merge(df_model_perils_covered,
-                                                        left_on='peril_id', right_on='model_perils_covered',
-                                                        sort=True)
-            not_covered_location = locations[~locations['loc_id'].isin(peril_locations['loc_id'])].copy()
-            if not not_covered_location.empty:
+            not_modelled = not_modelled_perils(locations, perils_covered_column, peril_groups_df, model)
+            if len(not_modelled):
+                not_covered_location = locations.iloc[not_modelled['row'].to_numpy()].reset_index(drop=True)
                 not_covered_location['status'] = OASIS_KEYS_STATUS[not_covered_status]['id']
-                not_covered_location['message'] = not_covered_location[perils_covered_column].astype(str) + " have no perils modelled"
+                not_covered_location['message'] = not_modelled['message'].to_numpy()
                 peril_locations = pd.concat([peril_locations, not_covered_location], ignore_index=True)
             return peril_locations
         return fct
@@ -996,6 +1462,64 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         A location falling in several overlapping geometries gets one row per geometry. For
         section_id that is the expected form: the keys rows of an item that differ only in
         section_id are combined when the GUL inputs are built.
+
+        Memory: the file is read and indexed once per lookup. When keys are generated with several
+        processes, it is read once in the parent process before the workers are forked (see
+        multiproc_shared_data) and the workers share that copy. Each chunk of locations is joined
+        with an STRtree query, so the memory it needs grows with the matches, not the file size.
+        To keep only some of the file's columns, pass e.g. {"columns": [...]} in file_read_params.
+        """
+        abs_path, file_type, file_read_params, nearest_neighbor_max_distance = self._rtree_settings(
+            file_path, file_type, area_peril_read_params, file_read_params,
+            nearest_neighbor_min_distance, nearest_neighbor_max_distance)
+        nearest_neighbor = nearest_neighbor_max_distance > 0
+
+        key = _shared_data_key('rtree', abs_path, file_type, file_read_params, nearest_neighbor)
+        per_peril = _SHARED_STEP_DATA.get(key)
+        if per_peril is None:
+            per_peril = _load_rtree_geometries(abs_path, file_path, file_type, file_read_params, nearest_neighbor)
+        else:
+            logger.info("rtree: using the geometries of %s already loaded by the parent process", abs_path)
+
+        def get_geometry(locations, geometries):
+            has_coordinates = locations["longitude"].notna() & locations["latitude"].notna()
+            located = locations[has_coordinates]
+            if not has_coordinates.all():
+                logger.debug("rtree: %d locations without coordinates are left unmatched", (~has_coordinates).sum())
+            if located.empty:
+                gdf_loc = locations.copy()
+            else:
+                gdf_loc = _rtree_join(located, geometries, nearest_neighbor_max_distance)
+                if not has_coordinates.all():
+                    gdf_loc = pd.concat([gdf_loc, locations[~has_coordinates]])
+            self.set_id_columns(gdf_loc, id_columns)
+
+            # columns the previous geopandas.sjoin implementation created, kept dropped for compatibility
+            gdf_loc = gdf_loc.drop(columns=['index_right', 'index_left', 'geometry', 'center'], errors='ignore')
+
+            return gdf_loc
+
+        def fct(locations):
+            if None in per_peril:
+                return get_geometry(locations, per_peril[None])
+
+            res = [locations[~locations['peril_id'].isin(list(per_peril))]]
+            if len(res[0]):
+                logger.debug("rtree: %d locations have a peril with no geometries, perils %s",
+                             len(res[0]), res[0]['peril_id'].unique().tolist())
+            for peril_id, geometries in per_peril.items():
+                logger.debug("rtree: joining locations for peril %s", peril_id)
+                res.append(get_geometry(locations.loc[locations['peril_id'] == peril_id], geometries))
+
+            return pd.concat(res).reset_index()
+        return fct
+
+    def _rtree_settings(self, file_path, file_type, area_peril_read_params=None, file_read_params=None,
+                        nearest_neighbor_min_distance=-1, nearest_neighbor_max_distance=-1, **kwargs):
+        """Validate build_rtree's parameters and resolve the deprecated ones.
+
+        Returns:
+            (abs_path, file_type, file_read_params, nearest_neighbor_max_distance)
         """
         if nearest_neighbor_min_distance > 0:
             warn_deprecated("Parameter `nearest_neighbor_min_distance` is deprecated and may be "
@@ -1013,79 +1537,120 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         if Point is None:
             raise OasisException(f"shapely and geopandas modules are needed for rtree, {OPT_INSTALL_MESSAGE}")
 
-        if hasattr(gpd, f"read_{file_type}"):
-            if file_read_params is None:
-                file_read_params = {}
-            gdf_geometry = getattr(gpd, f"read_{file_type}")(self.to_abs_filepath(file_path), **file_read_params)
-        else:
+        if not hasattr(gpd, f"read_{file_type}"):
             raise OasisException(f"Unrecognised Geopandas read type {file_type}")
 
-        if gdf_geometry.crs is None:
-            warnings.warn(
-                f"Geometry file '{file_path}' has no CRS metadata — assuming EPSG:4326. "
-                "Re-save the file with a CRS to suppress this warning.",
-                UserWarning,
-            )
-            gdf_geometry = gdf_geometry.set_crs("EPSG:4326")
-        elif gdf_geometry.crs != "EPSG:4326":
-            gdf_geometry = gdf_geometry.to_crs("EPSG:4326")
+        if nearest_neighbor_max_distance > 0 and BallTree is None:
+            raise OasisException(f"scikit-learn modules are needed for rtree with nearest_neighbor_max_distance, {OPT_INSTALL_MESSAGE}")
 
-        if nearest_neighbor_max_distance > 0:
-            if BallTree is None:
-                raise OasisException(f"scikit-learn modules are needed for rtree with nearest_neighbor_max_distance, {OPT_INSTALL_MESSAGE}")
-            with warnings.catch_warnings():
-                # In the context of a nearest neighbour search, we accept a potentially significant
-                # deviation between the spherical or ellipsoidal distance and the cartesian approximation
-                # that's used here.
-                warnings.filterwarnings('ignore', category=UserWarning, message="Geometry is in a geographic CRS.")
-                gdf_geometry['center'] = gdf_geometry.centroid
-            base_geometry_name = gdf_geometry.geometry.name
+        return self.to_abs_filepath(file_path), file_type, file_read_params or {}, nearest_neighbor_max_distance
 
-        def get_geometry(locations, gdf_geometry):
-            # this conversion could be done in a separate step allowing more posibilities for the geometry
-            null_gdf = locations["longitude"].isna() | locations["latitude"].isna()
-            null_gdf_loc = locations[null_gdf]
-            gdf_loc = gpd.GeoDataFrame(
-                locations[~null_gdf], columns=locations.columns,
-                geometry=gpd.points_from_xy(locations.loc[~null_gdf, "longitude"], locations.loc[~null_gdf, "latitude"]),
-                crs="EPSG:4326",
-            )
+    @contextmanager
+    def multiproc_shared_data(self, sample_locations=None):
+        """Load the data of the lookup steps that worker processes can share, for the duration of the context.
 
-            if not gdf_loc.empty:
-                gdf_loc = gpd.sjoin(gdf_loc, gdf_geometry, 'left')
+        Called in the parent process before the lookup workers are forked (see
+        KeyServer.generate_key_files_multiproc). The files of the 'rtree' and 'merge' steps are
+        read and indexed once here, and each worker's build_rtree and build_merge reuse that copy
+        (shared copy-on-write) instead of reading the file again.
 
-                if nearest_neighbor_max_distance > 0:
-                    gdf_loc_na = gdf_loc.loc[gdf_loc['index_right'].isna()]
+        A merge step joins on the columns its file has in common with the locations it gets,
+        and earlier steps can add those columns (e.g. an rtree step adding area_peril_id), so
+        they're only known when the lookup runs. Unless the step sets join_columns, its table
+        is indexed by running the lookup on sample_locations (a few rows of the locations)
+        here, so the workers share that index instead of each building its own.
+        """
+        keys = []
+        frozen = False
+        merge_tables = []
+        try:
+            used_steps = self._strategy_step_names()
+            for step_name, step_config in (self.config.get('step_definition') or {}).items():
+                step_type = step_config.get('type')
+                if step_type not in ('rtree', 'merge'):
+                    continue
+                if step_name not in used_steps:
+                    logger.debug("%s step %s is not in the strategy, its file is not loaded", step_type, step_name)
+                    continue
+                # a subclass overriding the step's function factory may not use the data loaded here
+                if getattr(type(self), f'build_{step_type}') is not getattr(Lookup, f'build_{step_type}'):
+                    continue
+                parameters = step_config.get('parameters', {})
+                if step_type == 'rtree':
+                    abs_path, file_type, file_read_params, nearest_neighbor_max_distance = self._rtree_settings(**parameters)
+                    nearest_neighbor = nearest_neighbor_max_distance > 0
+                    key = _shared_data_key('rtree', abs_path, file_type, file_read_params, nearest_neighbor)
+                    if key not in _SHARED_STEP_DATA:
+                        logger.info("rtree: loading %s in the parent process, to share with the lookup workers", abs_path)
+                        _SHARED_STEP_DATA[key] = _load_rtree_geometries(
+                            abs_path, parameters['file_path'], file_type, file_read_params, nearest_neighbor)
+                        keys.append(key)
+                else:
+                    abs_path, file_type, read_kwargs, join_columns = self._merge_settings(**parameters)
+                    key = _shared_data_key('merge', abs_path, file_type, read_kwargs)
+                    if key not in _SHARED_STEP_DATA:
+                        logger.info("merge step: loading %s in the parent process, to share with the lookup workers", abs_path)
+                        _SHARED_STEP_DATA[key] = self._read_merge_table(abs_path, file_type, read_kwargs)
+                        keys.append(key)
+                    table = _SHARED_STEP_DATA[key]
+                    merge_tables.append(table)
+                    if join_columns and set(join_columns).issubset(table.df.columns):
+                        table.key_index(tuple(sorted(join_columns)))
+            if merge_tables and sample_locations is not None:
+                self._index_merge_tables_on_sample(sample_locations, merge_tables)
+            if keys:
+                # Keep the workers' garbage collector from writing to the shared objects' headers,
+                # which would copy their memory pages into every worker.
+                gc.freeze()
+                frozen = True
+            yield
+        finally:
+            if frozen:
+                gc.unfreeze()
+            for key in keys:
+                _SHARED_STEP_DATA.pop(key, None)
 
-                    if gdf_loc_na.shape[0]:
-                        gdf_geometry.set_geometry('center', inplace=True)
-                        nearest_neighbor_df = nearest_neighbor(gdf_loc_na, gdf_geometry, return_dist=True)
+    def _index_merge_tables_on_sample(self, sample_locations, merge_tables):
+        """Run the lookup on sample_locations, so the merge steps index their shared tables on the
+        columns they actually join on. The results are discarded.
+        """
+        start = time.perf_counter()
+        try:
+            # building the steps changes the config (combine strategies become functions), so the
+            # sample runs on its own copy, leaving the config the workers' lookups are made from as it is
+            sample_lookup = copy.copy(self)
+            sample_lookup.config = copy.deepcopy(self.config)
+            sample_lookup.process_locations(sample_locations)
+        except Exception as error:  # only an optimisation, the tables it didn't index are indexed by the workers
+            logger.warning("merge step: the lookup failed on the %d sample locations used to index the merge tables "
+                           "(%s: %s)", len(sample_locations), type(error).__name__, error)
+        logger.info("merge step: ran the lookup on %d sample locations to index the merge tables in %.1fs, "
+                    "process memory %s", len(sample_locations), time.perf_counter() - start, _memory_usage())
+        for table in merge_tables:
+            if not table._indexes:
+                logger.warning("merge step: the table with columns %s wasn't indexed in the parent process, so each "
+                               "lookup worker that uses it will index it itself. Set join_columns on its step to "
+                               "index it once for all workers.", list(table.df.columns))
 
-                        gdf_geometry.set_geometry(base_geometry_name, inplace=True)
-                        valid_nearest_neighbor = nearest_neighbor_df['distance'] <= nearest_neighbor_max_distance
-                        common_col = list(set(gdf_loc_na.columns) & set(nearest_neighbor_df.columns))
-                        gdf_loc.loc[valid_nearest_neighbor.index, common_col] = nearest_neighbor_df.loc[valid_nearest_neighbor, common_col]
-            if not null_gdf_loc.empty:
-                gdf_loc = pd.concat([gdf_loc, null_gdf_loc])
-            self.set_id_columns(gdf_loc, id_columns)
-
-            # index column are created during the sjoin, we can drop them
-            gdf_loc = gdf_loc.drop(columns=['index_right', 'index_left', 'geometry', 'center'], errors='ignore')
-
-            return gdf_loc
-
-        def fct(locations):
-            if 'peril_id' in gdf_geometry.columns:
-                peril_id_covered = np.unique(gdf_geometry['peril_id'])
-                res = [locations[~locations['peril_id'].isin(peril_id_covered)]]
-                for peril_id in peril_id_covered:
-                    res.append(get_geometry(locations.loc[locations['peril_id'] == peril_id],
-                                            gdf_geometry.loc[gdf_geometry['peril_id'] == peril_id].drop(columns=['peril_id'])))
-
-                return pd.concat(res).reset_index()
-            else:
-                return get_geometry(locations, gdf_geometry)
-        return fct
+    def _strategy_step_names(self):
+        """Names of the steps the lookup runs: those in the config's 'strategy', and the steps
+        of the 'combine' steps among them, recursively. Other steps in 'step_definition' are
+        never run.
+        """
+        step_definition = self.config.get('step_definition') or {}
+        used = set()
+        to_visit = list(self.config.get('strategy') or [])
+        while to_visit:
+            step = to_visit.pop()
+            # once a combine step is built, its strategy holds {'name': ..., 'function': ...} instead of names
+            name = step['name'] if isinstance(step, dict) else step
+            if name in used:
+                continue
+            used.add(name)
+            step_config = step_definition.get(name) or {}
+            if step_config.get('type') == 'combine':
+                to_visit.extend((step_config.get('parameters') or {}).get('strategy') or [])
+        return used
 
     @staticmethod
     def build_fixed_size_geo_grid_multi_peril(perils_dict):
@@ -1436,18 +2001,23 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         the file's value.
 
         If the join value is held in an OED GeogName column by scheme, add a 'geog_lookup' step first.
-        """
-        read_func = getattr(pd, f"read_{file_type}", None)
-        if callable(read_func):
-            df_to_merge = read_func(self.to_abs_filepath(file_path), **kwargs)
-        else:
-            df_to_merge = pd.read_csv(self.to_abs_filepath(file_path), **kwargs)
-        df_to_merge.rename(columns={column: column.lower() for column in df_to_merge.columns}, inplace=True)
 
-        if isinstance(join_columns, str):
-            join_columns = [join_columns]
+        Memory: the file is read once per lookup, and indexed by its join columns. When keys are
+        generated with several processes, it is read in the parent process before the workers
+        are forked (see multiproc_shared_data) and the workers share that copy. Each chunk of
+        locations is merged only with the rows its join keys can match, so it doesn't re-process
+        the whole file.
+        """
+        abs_path, file_type, read_kwargs, join_columns = self._merge_settings(
+            file_path, id_columns, file_type, join_columns, **kwargs)
+        table = _SHARED_STEP_DATA.get(_shared_data_key('merge', abs_path, file_type, read_kwargs))
+        if table is None:
+            table = self._read_merge_table(abs_path, file_type, read_kwargs)
+        else:
+            logger.info("merge step: using the table of %s already loaded by the parent process", abs_path)
+        df_to_merge = table.df
+
         if join_columns is not None:
-            join_columns = [col.lower() for col in join_columns]
             missing_in_file = [col for col in join_columns if col not in df_to_merge.columns]
             if missing_in_file:
                 raise OasisException(
@@ -1465,7 +2035,11 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                     f"are the names the two have in common.")
             if join_columns is None:
                 logger.debug("merge step: joining on %s", sorted(rename_map.values()))
-                locations = locations.merge(df_to_merge.rename(columns=rename_map), how='left')
+                file_keys = tuple(sorted(rename_map))
+                rows = table.rows_matching(file_keys, locations[[rename_map[col] for col in file_keys]])
+                logger.debug("merge step: %d locations, %d of the table's %d rows can match",
+                             len(locations), len(rows), len(df_to_merge))
+                locations = locations.merge(rows.rename(columns=rename_map), how='left')
                 return self.set_id_columns(locations, id_columns)
 
             missing_in_locations = [col for col in join_columns if col not in rename_map]
@@ -1479,10 +2053,88 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
             from_locations = [col for col in shared if col not in id_columns_lower]
             on = [rename_map[col] for col in join_columns]
             logger.debug("merge step: joining on %s", on)
+            file_keys = tuple(sorted(join_columns))
+            rows = table.rows_matching(file_keys, locations[[rename_map[col] for col in file_keys]])
+            logger.debug("merge step: %d locations, %d of the table's %d rows can match",
+                         len(locations), len(rows), len(df_to_merge))
             locations = locations.drop(columns=[rename_map[col] for col in from_file]).merge(
-                df_to_merge.drop(columns=from_locations).rename(columns=rename_map), on=on, how='left')
+                rows.drop(columns=from_locations).rename(columns=rename_map), on=on, how='left')
             return self.set_id_columns(locations, id_columns)
         return merge
+
+    def _merge_settings(self, file_path, id_columns=[], file_type='csv', join_columns=None, **kwargs):
+        """Resolve build_merge's parameters.
+
+        Returns:
+            (abs_path, file_type, read_kwargs, join_columns): join_columns lower-cased, or None.
+        """
+        if isinstance(join_columns, str):
+            join_columns = [join_columns]
+        if join_columns is not None:
+            join_columns = [col.lower() for col in join_columns]
+        return self.to_abs_filepath(file_path), file_type, kwargs, join_columns
+
+    @staticmethod
+    def _read_merge_table(abs_path, file_type, read_kwargs):
+        """Read a merge step's file with pandas.read_<file_type> (read_csv if there is none), lower-casing its columns."""
+        start = time.perf_counter()
+        read_func = getattr(pd, f"read_{file_type}", None)
+        if callable(read_func):
+            df_to_merge = read_func(abs_path, **read_kwargs)
+        else:
+            df_to_merge = pd.read_csv(abs_path, **read_kwargs)
+        df_to_merge = df_to_merge.rename(columns={column: column.lower() for column in df_to_merge.columns})
+        logger.info("merge step: read %d rows with columns %s from %s in %.1fs, process memory %s",
+                    len(df_to_merge), list(df_to_merge.columns), abs_path, time.perf_counter() - start,
+                    _memory_usage())
+        return _MergeTable(df_to_merge)
+
+    def build_sorted_lookup(self, file_path, value_columns=None, id_columns=()):
+        """Look up one integer key column in a large table stored as sorted, memory-mapped arrays.
+
+        For a table too large for ``merge`` (e.g. hundreds of millions of grid cell -> area peril
+        rows), which reads the whole file into every lookup process. ``file_path`` is a directory
+        written by :func:`write_sorted_lookup`: one ``.npy`` array of unique keys in ascending order,
+        one ``.npy`` array per value column, and a ``sorted_lookup.json`` describing them. The arrays
+        are opened with ``np.load(..., mmap_mode='r')``, so the OS page cache holds one copy shared
+        by every process, and each chunk of locations is matched with ``np.searchsorted``.
+
+        The key column named in ``sorted_lookup.json`` must be in the locations (list it in the
+        step's ``columns``). Locations whose key is null, not an integer, or not in the table get
+        null values, and -1 in ``id_columns``.
+
+        Args:
+            file_path (str): directory written by ``write_sorted_lookup``; supports placeholders.
+            value_columns (list, None): value columns to add to the locations (default: all).
+            id_columns (list): columns to transform to an id column (Int64 with nulls replaced by -1).
+        """
+        directory = self.to_abs_filepath(file_path)
+        keys, values, key_column = load_sorted_lookup(directory, value_columns)
+        if isinstance(id_columns, str):
+            id_columns = [id_columns]
+        unknown_ids = [col for col in id_columns if col not in values]
+        if unknown_ids:
+            raise OasisException(
+                f"sorted_lookup step: id_columns {unknown_ids} are not value columns of '{file_path}' "
+                f"({sorted(values)})")
+
+        def sorted_lookup(locations):
+            if key_column not in locations.columns:
+                raise OasisException(
+                    f"sorted_lookup step: key column '{key_column}' of '{file_path}' is not in the locations. "
+                    f"Location columns available to this step: {sorted(locations.columns)}")
+            query, valid = integer_keys(locations[key_column], keys.dtype)
+            position = np.searchsorted(keys, query[valid])
+            in_range = position < len(keys)
+            found_in_valid = np.zeros(len(position), dtype=bool)
+            found_in_valid[in_range] = keys[position[in_range]] == query[valid][in_range]
+            rows = np.flatnonzero(valid)[found_in_valid]
+            position = position[found_in_valid]
+            logger.debug("sorted_lookup(%s): matched %d/%d locations", file_path, len(rows), len(locations))
+            for column, array in values.items():
+                locations[column] = masked_take(array, position, rows, len(locations))
+            return self.set_id_columns(locations, id_columns)
+        return sorted_lookup
 
     @staticmethod
     def build_transform_coordinates(target_crs, source_crs='EPSG:4326', x_column='x', y_column='y',

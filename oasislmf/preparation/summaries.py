@@ -16,7 +16,6 @@ __all__ = [
 
 import logging
 import pathlib
-import shutil
 
 import io
 import json
@@ -486,14 +485,38 @@ def get_ri_inuring_priority_output_levels(run_dir):
     return {int(k): int(v) for k, v in raw.items()}
 
 
-def get_ri_summaryxref_dirs(input_dir, analysis_settings, all_layers=False):
-    """Resolve the RI layer directories that receive an ``fmsummaryxref`` file.
+def prepare_reins_output_map_summary(run_dir):
+    """Prepare a summary json representing the mapping between the RI output level and the OED Inuring Priority and risk level.
 
-    ``analysis_settings['ri_inuring_priorities']`` holds OED InuringPriority
-    values; the mapping written during input generation converts each to its RI
-    output level (the last RI layer index for that priority). The final priority
-    always receives output. Gross RL output is written for every RI layer, so
-    pass ``all_layers=True`` for that case.
+    Every RI level is listed: ``ri`` outputs use the last level of each inuring priority, while
+    ``rl`` outputs can use every level of a priority.
+
+    Args:
+        run_dir (str): Directory containing `ri_layers.json`.
+
+    Returns:
+        dict: mapping ``{ IP{output_level}: {'inuring_priority': {inuring_priority}, 'risk_level': {risk_level} } }
+    """
+    reins_layers = get_ri_settings(run_dir)
+
+    output_keys = ['inuring_priority', 'risk_level']
+
+    return {
+        f'IP{level}': {k: reins_layers[str(level)][k] for k in output_keys}
+        for level in sorted(int(x) for x in reins_layers)
+    }
+
+
+def get_ri_summaryxref_dirs(input_dir, analysis_settings, all_layers=False):
+    """Resolve the RI layer directories that receive an ``risummaryxref`` or
+    ``rlsummaryxref`` file.
+
+    For `rl` set `all_layers=True` as all the sub directories get a summarxref.
+
+    For `ri` ``analysis_settings['ri_inuring_priorities']`` holds OED
+    InuringPriority values; the mapping written during input generation
+    converts each to its RI output level (the last RI layer index for that
+    priority). The final priority always receives output.
 
     This is the single definition of which RI directories are summarised - both
     :func:`generate_summaryxref_files` and loss generation resolve it here so
@@ -513,6 +536,13 @@ def get_ri_summaryxref_dirs(input_dir, analysis_settings, all_layers=False):
         OasisException: If a requested inuring priority is not in the structure
     """
     ri_settings = get_ri_settings(input_dir)
+
+    if all_layers:
+        return [
+            os.path.join(input_dir, os.path.basename(ri_settings[str(output_level)]['directory']))
+            for output_level in sorted(int(x) for x in ri_settings)
+        ]
+
     inuring_priority_to_output_level = get_ri_inuring_priority_output_levels(input_dir)
     valid_oed_priorities = set(inuring_priority_to_output_level.keys())
 
@@ -527,10 +557,7 @@ def get_ri_summaryxref_dirs(input_dir, analysis_settings, all_layers=False):
         missing_str = ('priority ' if len(ri_missing) == 1 else 'priorities ') + missing_str
         raise OasisException(f'Requested outputs for inuring {missing_str} lie outside of scope.')
 
-    if all_layers:
-        ri_output_levels = {int(x) for x in ri_settings}
-    else:
-        ri_output_levels = {inuring_priority_to_output_level[p] for p in ri_inuring_priorities_oed}
+    ri_output_levels = {inuring_priority_to_output_level[p] for p in ri_inuring_priorities_oed}
 
     return [
         os.path.join(input_dir, os.path.basename(ri_settings[str(output_level)]['directory']))
@@ -775,8 +802,7 @@ def generate_summaryxref_files(
             else:
                 write_df_to_csv_file(gul_summary_desc[desc_key], os.path.join(model_run_fp, 'output'), desc_key)
 
-    if il_summaries:
-        # Load FM summary map
+    if il_summaries or ri_summaries or rl_summaries:
         il_map_fp = get_summary_map_fp(os.path.join(model_run_fp, 'input'), SUMMARY_MAPPING['fm_map_fn'])
         il_map_df = get_dataframe(
             src_fp=il_map_fp,
@@ -786,6 +812,8 @@ def generate_summaryxref_files(
         )
         il_map_df = il_map_df[list(set(il_map_df).intersection(MAP_SUMMARY_DTYPES))]
 
+    if il_summaries:
+        # Load FM summary map
         il_summaryxref_df, il_summary_desc = get_summary_xref_df(
             il_map_df,
             location_df,
@@ -805,17 +833,7 @@ def generate_summaryxref_files(
             else:
                 write_df_to_csv_file(il_summary_desc[desc_key], os.path.join(model_run_fp, 'output'), desc_key)
 
-    if ri_summaries or rl_summaries:
-        if ('il_summaries' not in analysis_settings) or (not il_summaries):
-            il_map_fp = get_summary_map_fp(os.path.join(model_run_fp, 'input'), SUMMARY_MAPPING['fm_map_fn'])
-            il_map_df = get_dataframe(
-                src_fp=il_map_fp,
-                lowercase_cols=False,
-                col_dtypes=MAP_SUMMARY_DTYPES,
-                empty_data_error_msg='No summary map file found.',
-            )
-            il_map_df = il_map_df[list(set(il_map_df).intersection(MAP_SUMMARY_DTYPES))]
-
+    if ri_summaries:
         ri_summaryxref_df, ri_summary_desc = get_summary_xref_df(
             il_map_df,
             location_df,
@@ -825,13 +843,13 @@ def generate_summaryxref_files(
         )
         # Write Xref file for each inuring priority where output has been requested.
         summary_ri_fps = get_ri_summaryxref_dirs(
-            os.path.join(model_run_fp, 'input'), analysis_settings, all_layers=bool(rl_summaries)
+            os.path.join(model_run_fp, 'input'), analysis_settings
         )
 
         for summary_ri_fp in summary_ri_fps:
-            df_to_ndarray(ri_summaryxref_df, fm_summary_xref_dtype).tofile(os.path.join(summary_ri_fp, f"{SUMMARY_OUTPUT['il']}.bin"))
+            df_to_ndarray(ri_summaryxref_df, fm_summary_xref_dtype).tofile(os.path.join(summary_ri_fp, f"{SUMMARY_OUTPUT['ri']}.bin"))
             if intermediary_csv:
-                write_df_to_csv_file(ri_summaryxref_df, summary_ri_fp, f"{SUMMARY_OUTPUT['il']}.csv")
+                write_df_to_csv_file(ri_summaryxref_df, summary_ri_fp, f"{SUMMARY_OUTPUT['ri']}.csv")
 
         # Write summary_id description files
         output_dir = os.path.join(model_run_fp, 'output')
@@ -841,13 +859,41 @@ def generate_summaryxref_files(
             else:
                 write_df_to_csv_file(ri_summary_desc[desc_key], output_dir, desc_key)
 
+    if rl_summaries:
+        rl_summaryxref_df, rl_summary_desc = get_summary_xref_df(
+            il_map_df,
+            location_df,
+            account_df,
+            analysis_settings['rl_summaries'],
+            'rl'
+        )
+
+        # Write rl summary xref in all directories (needed for total)
+        summary_rl_fps = get_ri_summaryxref_dirs(
+            os.path.join(model_run_fp, 'input'), analysis_settings, all_layers=True
+        )
+
+        for summary_rl_fp in summary_rl_fps:
+            df_to_ndarray(rl_summaryxref_df, fm_summary_xref_dtype).tofile(os.path.join(summary_rl_fp, f"{SUMMARY_OUTPUT['rl']}.bin"))
+
+            if intermediary_csv:
+                write_df_to_csv_file(rl_summaryxref_df, summary_rl_fp, f"{SUMMARY_OUTPUT['rl']}.csv")
+
+        for desc_key in rl_summary_desc:
+            if desc_key.split('.')[-1] == 'parquet':
+                write_df_to_parquet_file(rl_summary_desc[desc_key], os.path.join(model_run_fp, 'output'), desc_key)
+            else:
+                write_df_to_csv_file(rl_summary_desc[desc_key], os.path.join(model_run_fp, 'output'), desc_key)
+
+    if ri_summaries or rl_summaries:
+        output_dir = os.path.join(model_run_fp, 'output')
         # Copy the inuring-priority-to-output-level mapping into the output directory so it is
         # available alongside the results for downstream consumers.
         pathlib.Path(output_dir).mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(
-            os.path.join(model_run_fp, 'input', 'ri_inuring_priority_output_levels.json'),
-            os.path.join(output_dir, 'ri_inuring_priority_output_levels.json'),
-        )
+
+        reins_map_summary = prepare_reins_output_map_summary(os.path.join(model_run_fp, 'input'))
+        with open(os.path.join(output_dir, 'reins_output_levels_summary.json'), 'w', encoding='utf-8') as f:
+            f.write(json.dumps(reins_map_summary, ensure_ascii=False, indent=4))
 
 
 def convert_col_name(col_name):
@@ -1101,6 +1147,12 @@ def get_exposure_summary(
     it has none. The summary is aggregated one status at a time from a boolean (peril, coverage,
     location) grid of which combinations hold that status, rather than from rows for every combination.
 
+    A keys row without a peril (the lookup's perils covered line, whose message can list several
+    perils) gives its status to every peril the location has no other row for under that coverage
+    type, rather than making a peril of its own. In the totals, a (location, coverage type) counts as
+    not modelled when a peril failed the lookup, even if another peril is modelled, but a peril outside
+    the model's scope (`notmodelled`) only counts when no peril of it is modelled.
+
     Args:
         exposure_df (pandas.DataFrame): source exposure dataframe
         keys_df (pandas.DataFrame or list): dataFrame holding keys data (success and errors), with
@@ -1116,6 +1168,12 @@ def get_exposure_summary(
     # write_exposure_summary passes frames it has already selected the columns of
     keys_parts = [part if list(part.columns) == EXPOSURE_SUMMARY_KEYS_COLS
                   else select_keys_columns(part, EXPOSURE_SUMMARY_KEYS_COLS) for part in keys_parts]
+    no_peril_parts = []
+    for i, part in enumerate(keys_parts):
+        no_peril = part['peril_id'].isna().to_numpy()
+        if no_peril.any():
+            no_peril_parts.append(part[no_peril])
+            keys_parts[i] = part[~no_peril]
 
     rows, field_names, coverage_type_ids, tiv = get_exposure_summary_rows(
         exposure_df, exposure_profile, additional_fields)
@@ -1129,7 +1187,7 @@ def get_exposure_summary(
 
     # code the keys; the perils of keys outside the exposure are still summarised
     peril_codes, perils = _factorize_parts([part['peril_id'] for part in keys_parts])
-    status_codes, statuses = _factorize_parts([part['status'] for part in keys_parts])
+    status_codes, statuses = _factorize_parts([part['status'] for part in keys_parts + no_peril_parts])
     no_return = OASIS_KEYS_STATUS['noreturn']['id']
     if no_return not in statuses:
         statuses.append(no_return)
@@ -1137,10 +1195,17 @@ def get_exposure_summary(
     missing_status = [i for i, status in enumerate(statuses) if pd.api.types.is_scalar(status) and pd.isna(status)]
     status_codes[np.isin(status_codes, missing_status)] = no_return_code
 
-    keys_loc = pd.Index(loc_ids).get_indexer(pd.concat([part['loc_id'] for part in keys_parts], ignore_index=True))
-    keys_cov = pd.Index(coverage_type_ids).get_indexer(
-        pd.concat([part['coverage_type_id'] for part in keys_parts], ignore_index=True))
-    del keys_parts
+    def loc_cov_indexers(parts):
+        if not parts:
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
+        return (pd.Index(loc_ids).get_indexer(pd.concat([part['loc_id'] for part in parts], ignore_index=True)),
+                pd.Index(coverage_type_ids).get_indexer(pd.concat([part['coverage_type_id'] for part in parts], ignore_index=True)))
+
+    keys_loc, keys_cov = loc_cov_indexers(keys_parts)
+    no_peril_loc, no_peril_cov = loc_cov_indexers(no_peril_parts)
+    no_peril_status = status_codes[len(keys_loc):]
+    status_codes = status_codes[:len(keys_loc)]
+    del keys_parts, no_peril_parts
     in_exposure = (keys_loc >= 0) & (keys_cov >= 0)
 
     n_locs, n_covs, n_perils = len(loc_ids), len(coverage_type_ids), len(perils)
@@ -1154,12 +1219,27 @@ def get_exposure_summary(
     returned = np.zeros(grid_shape, dtype=bool)
     returned.reshape(-1)[cell] = True
 
+    no_peril_in_exposure = (no_peril_loc >= 0) & (no_peril_cov >= 0)
+    if n_perils and no_peril_in_exposure.any():
+        # each row without a peril, repeated for every peril the location has no row for
+        kept = np.flatnonzero(no_peril_in_exposure)
+        no_peril_cell = np.ravel_multi_index((np.tile(np.arange(n_perils), len(kept)),
+                                              np.repeat(no_peril_cov[kept], n_perils),
+                                              np.repeat(no_peril_loc[kept], n_perils)), grid_shape)
+        unreturned = ~returned.reshape(-1)[no_peril_cell]
+        cell = np.concatenate([cell, no_peril_cell[unreturned]])
+        cell_status = np.concatenate([cell_status, np.repeat(no_peril_status[kept], n_perils)[unreturned]])
+        returned.reshape(-1)[cell] = True
+    del no_peril_loc, no_peril_cov, no_peril_status, no_peril_in_exposure
+
     loc_tiv = np.ascontiguousarray(loc_tiv.T)  # (coverage, location)
     field_rows = {name: _FieldRows(rows[name], loc_codes, tiv, n_buildings, n_risks) for name in field_names}
     peril_stats = _SummaryStats(coverage_type_ids)
     field_stats = {name: _SummaryStats(coverage_type_ids) for name in field_names}
     in_scope = {'modelled': np.zeros((n_covs, n_locs), dtype=bool),
-                'not-modelled': np.zeros((n_covs, n_locs), dtype=bool)}
+                'not-modelled': np.zeros((n_covs, n_locs), dtype=bool),
+                'outside model': np.zeros((n_covs, n_locs), dtype=bool)}
+    outside_model = OASIS_KEYS_STATUS['notmodelled']['id']
 
     for status_code in sorted(set(np.unique(cell_status).tolist()) | {no_return_code}):
         # the (peril, coverage, location) combinations with this status
@@ -1170,7 +1250,12 @@ def get_exposure_summary(
 
         perils_with_status = has_status.sum(axis=0, dtype=np.int64)  # (coverage, location)
         has_any_peril = perils_with_status > 0
-        scope = 'modelled' if statuses[status_code] in OASIS_KEYS_STATUS_MODELLED else 'not-modelled'
+        if statuses[status_code] in OASIS_KEYS_STATUS_MODELLED:
+            scope = 'modelled'
+        elif statuses[status_code] == outside_model:
+            scope = 'outside model'
+        else:
+            scope = 'not-modelled'
         in_scope[scope] |= has_any_peril
 
         # by peril, from the first exposure row of each location
@@ -1191,6 +1276,7 @@ def get_exposure_summary(
                     field.counts(n_perils_of_row[cov] > 0))
             field_stats[name].add_overall_by_value((status_code,), field.counts(has_any_peril[:, field.loc].any(axis=0)))
         del has_status, perils_with_status, has_any_peril
+    in_scope['not-modelled'] |= in_scope.pop('outside model') & ~in_scope['modelled']
 
     # over all statuses, every location has a status for every coverage type and peril
     has_rows = n_perils > 0 and n_covs > 0

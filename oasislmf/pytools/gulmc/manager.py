@@ -988,11 +988,12 @@ def compute_damage_bin_scaling(damage_bins, Neff_damage_bins, tiv):
     if tiv <= 0:
         return 0.
 
+    tiv = np.float64(tiv)
     damage_type = damage_bins[Neff_damage_bins - 1]['damage_type']
     if damage_type == DAMAGE_TYPE_RELATIVE:
         damage_bin_scaling = tiv
     elif damage_type == DAMAGE_TYPE_ABSOLUTE:
-        damage_bin_scaling = 1
+        damage_bin_scaling = 1.
     elif damage_type == DAMAGE_TYPE_DURATION:
         # convert annual tiv to daily
         damage_bin_scaling = tiv / 365
