@@ -62,6 +62,66 @@ def is_sorted(section_id, return_period, areaperil_id, intensity):
 
 
 @nb.njit(cache=True)
+def empty_distributions(section_id, return_period, areaperil_id, probability):
+    """Flag the rows of each (section_id, return_period, areaperil_id) distribution whose probabilities add up to 0 or less.
+
+    The rows must be sorted by section_id, return_period, areaperil_id (see sort_hazard_case), which
+    makes each distribution a block of consecutive rows: one pass sums each block.
+    """
+    n = len(section_id)
+    bad = np.zeros(n, np.bool_)
+    start = 0
+    while start < n:
+        end = start + 1
+        while (end < n and section_id[end] == section_id[start] and return_period[end] == return_period[start]
+               and areaperil_id[end] == areaperil_id[start]):
+            end += 1
+        total = 0.0
+        for i in range(start, end):
+            total += probability[i]
+        if total <= 0:
+            bad[start:end] = True
+        start = end
+    return bad
+
+
+@nb.njit(cache=True)
+def section_areaperils(run_sections, run_offsets, areaperil_id):
+    """The distinct areaperils of each section, sorted, one section after another.
+
+    The rows are sorted by sort_hazard_case and indexed by their (section, return period) runs
+    (hazard_case_runs, its offsets starting at row 0 of ``areaperil_id``): each run is sorted by
+    areaperil, so a section's distinct areaperils are a merge of its runs. An areaperil listed
+    more than once in the result lies in more than one section.
+    """
+    out = np.empty(len(areaperil_id), areaperil_id.dtype)
+    pos = run_offsets[:-1].copy()
+    k = 0
+    r0 = 0
+    n_runs = len(run_sections)
+    while r0 < n_runs:
+        r1 = r0
+        while r1 < n_runs and run_sections[r1] == run_sections[r0]:
+            r1 += 1
+        while True:
+            found = False
+            smallest = areaperil_id[run_offsets[r0]]
+            for r in range(r0, r1):
+                if pos[r] < run_offsets[r + 1] and (not found or areaperil_id[pos[r]] < smallest):
+                    smallest = areaperil_id[pos[r]]
+                    found = True
+            if not found:
+                break
+            out[k] = smallest
+            k += 1
+            for r in range(r0, r1):
+                while pos[r] < run_offsets[r + 1] and areaperil_id[pos[r]] == smallest:
+                    pos[r] += 1
+        r0 = r1
+    return out[:k]
+
+
+@nb.njit(cache=True)
 def _run_of(run_sections, run_return_periods, section, return_period):
     """The run of rows of (section, return_period), or -1 if the hazard case has none."""
     r = np.searchsorted(run_sections, section)
