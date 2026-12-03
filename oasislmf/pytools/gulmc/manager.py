@@ -134,7 +134,6 @@ def validate_coverage_dependency(items, item_is_aggregate, vuln_idx_to_cond_idx)
         )
 
 
-@redirect_logging(exec_name='gulmc')
 def mixed_cdf_cache_slots(n_cdf_keys, budget_slots):
     """Size the mixed cdf cache, in slots of one cdf each: a power of two for masking.
 
@@ -155,6 +154,7 @@ def mixed_cdf_cache_slots(n_cdf_keys, budget_slots):
     return min(ideal, budget)
 
 
+@redirect_logging(exec_name='gulmc')
 def run(run_dir,
         ignore_file_type,
         sample_size,
