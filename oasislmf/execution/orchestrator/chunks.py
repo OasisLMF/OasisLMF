@@ -11,7 +11,7 @@ from oasislmf.pytools.eve.manager import (event_id_dtype, partition_events__no_s
                                           partition_events__random_builtin, partition_events__round_robin, read_events)
 from oasislmf.utils.defaults import EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES, EVE_NO_SHUFFLE, EVE_ROUND_ROBIN, EVE_STD_SHUFFLE
 
-__all__ = ['make_chunks', 'partition_events', 'read_events', 'chunk_path', 'ChunkWriter']
+__all__ = ['make_chunks', 'partition_events', 'read_events', 'resolve_chunk_numbers', 'chunk_path', 'ChunkWriter']
 
 
 def make_chunks(events, n_chunks, event_shuffle=EVE_DEFAULT_SHUFFLE):
@@ -70,6 +70,25 @@ def partition_events(events, k, n_chunks, event_shuffle=EVE_DEFAULT_SHUFFLE):
     raise ValueError(f'unknown event shuffle rule {event_shuffle!r}')
 
 
+def resolve_chunk_numbers(chunk_numbers, n_chunks):
+    """The 1-based numbers of the chunks an executor runs: ``chunk_numbers``, or every chunk when None.
+
+    Args:
+        chunk_numbers (Iterable[int] | None): the chunks to run.
+        n_chunks (int): number of chunks.
+
+    Returns:
+        list[int]: the chunk numbers, in the order given.
+
+    Raises:
+        ValueError: a number is outside 1..n_chunks or given twice.
+    """
+    chunk_numbers = list(range(1, n_chunks + 1)) if chunk_numbers is None else [int(k) for k in chunk_numbers]
+    if any(not 1 <= k <= n_chunks for k in chunk_numbers) or len(set(chunk_numbers)) != len(chunk_numbers):
+        raise ValueError(f'chunk_numbers must be distinct chunk numbers in 1..{n_chunks}, got {chunk_numbers}')
+    return chunk_numbers
+
+
 def chunk_path(out_dir, tap, chunk_number):
     """Path of the stream file of one tap of one chunk.
 
@@ -108,7 +127,6 @@ class ChunkWriter:
             taps (Iterable[str]): taps to write.
         """
         os.makedirs(out_dir, exist_ok=True)
-        self.chunk_number = chunk_number
         self.sinks = {}
         try:
             for tap in taps:
@@ -118,15 +136,6 @@ class ChunkWriter:
         except BaseException:
             self.close()
             raise
-
-    def write(self, tap, data):
-        """Append a block to the stream of one tap.
-
-        Args:
-            tap (str): tap name.
-            data: bytes-like block.
-        """
-        self.sinks[tap].write(data)
 
     def close(self):
         """Close every file."""

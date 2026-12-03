@@ -59,21 +59,6 @@ EXIT_ERROR = 1
 LOG_NAME = 'orchestrator_worker_{worker}'
 
 
-def stage_name(chain, index):
-    """Name of a stage of a chain as used in error messages.
-
-    Args:
-        chain (Chain): the chain.
-        index (int | None): None for the gul stage, else the index of the fm step.
-
-    Returns:
-        str: ``'gul'``, or the fm step's name with its position, e.g. ``'il (fm step 1)'``.
-    """
-    if index is None:
-        return 'gul'
-    return f"{chain.spec.fm[index].get('name')} (fm step {index + 1})"
-
-
 def failing_stage(chain, tb):
     """Find which stage of a chain raised an exception, from its traceback.
 
@@ -107,6 +92,14 @@ def error_message(exc, stage, chunk=None, event=None, job=None):
     return message
 
 
+class ChunkError(Exception):
+    """Raised by ``run_chunk`` with the id of the event being processed (None before the first event)."""
+
+    def __init__(self, event_id):
+        super().__init__(event_id)
+        self.event_id = None if event_id is None else int(event_id)
+
+
 def run_chunk(chain, out_dir, taps, chunk_number, events, report=None, report_interval=None):
     """Run one chunk through the chain and write its tap streams and the chain's files.
 
@@ -117,7 +110,8 @@ def run_chunk(chain, out_dir, taps, chunk_number, events, report=None, report_in
         chunk_number (int): 1-based chunk number.
         events (array-like): event ids of the chunk.
         report (callable, optional): ``report(n)`` called with the number of events done since the previous call, at
-            most every ``report_interval`` seconds; the events not yet reported when the chunk ends are not.
+            most every ``report_interval`` seconds; events done after the last call are not reported, the ``done``
+            message carries the chunk's full count.
         report_interval (float, optional): seconds between two calls of ``report``.
 
     Returns:
@@ -146,14 +140,6 @@ def run_chunk(chain, out_dir, taps, chunk_number, events, report=None, report_in
     except Exception as exc:
         raise ChunkError(event_id) from exc
     return {'type': 'done', 'chunk': chunk_number, 'events': len(events), 'seconds': time.perf_counter() - t_start}
-
-
-class ChunkError(Exception):
-    """Raised by ``run_chunk`` with the id of the event being processed (None before the first event)."""
-
-    def __init__(self, event_id):
-        super().__init__(event_id)
-        self.event_id = None if event_id is None else int(event_id)
 
 
 def progress_reporter(conn, chunk_number):
@@ -248,6 +234,7 @@ def main():
 
     ``faulthandler`` is on, so that a crash in native code (a Numba kernel's segfault) leaves the Python traceback of
     every thread in the worker's stderr, ``orchestrator_worker_<n>.err``, which the pool's error message ends with.
+    ``lock_cache_saves`` serialises the workers' Numba cache index writes (see ``pytools.common.numba_cache``).
     """
     faulthandler.enable()
     lock_cache_saves()

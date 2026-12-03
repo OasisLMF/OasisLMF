@@ -28,6 +28,8 @@ from datetime import datetime
 
 import psutil
 
+from .orchestrator import WORKER_MODULE as ORCHESTRATOR_WORKER_MODULE
+
 logger = logging.getLogger(__name__)
 
 # Full list of pytools tool names to monitor
@@ -40,7 +42,6 @@ MONITORED_TOOLS = frozenset([
 _TOOL_RE = re.compile(r'\b(' + '|'.join(MONITORED_TOOLS) + r')\b')
 
 ORCHESTRATOR_TOOL = 'orchestrator'
-ORCHESTRATOR_WORKER_MODULE = 'oasislmf.execution.orchestrator.worker'
 
 CSV_HEADER = ['timestamp', 'tool', 'pid', 'cpu_pct', 'cpu_user_s', 'cpu_sys_s', 'rss_kb', 'uss_kb', 'pss_kb']
 
@@ -81,7 +82,8 @@ def process_memory(proc):
         proc (psutil.Process): the process.
 
     Returns:
-        tuple: (memory info, with ``pss`` when the full info was read on Linux; USS in KB).
+        tuple[pmem, int]: the memory info (``memory_full_info`` when readable, else ``memory_info``) and the USS in
+        KB (the RSS when the USS cannot be read).
     """
     try:
         mem = proc.memory_full_info()

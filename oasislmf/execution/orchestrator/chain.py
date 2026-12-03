@@ -16,12 +16,13 @@ writes them (the summary header, then the blocks)::
 The real stage classes are resolved at run time from ``oasislmf.execution.orchestrator.stages`` so that this
 module can be imported, and tested with fake stages, without them.
 """
+import contextlib
+import dataclasses
 import importlib
 import json
 import os
 from dataclasses import asdict, dataclass, field
 
-from oasislmf.pytools.common.event_stream import summary_set_stream_header
 from oasislmf.pytools.common.stage import EventBlock
 
 STAGES_MODULE = 'oasislmf.execution.orchestrator.stages'
@@ -36,7 +37,7 @@ GUL_FACTORIES = {'gulmc': 'gul', 'gulpy': 'gulpy'}
 
 @dataclass
 class ChainSpec:
-    """Description of a chain, JSON-serialisable so that it can be sent to worker processes and Ray actors.
+    """Description of a chain, JSON-serialisable so that it can be sent to worker processes.
 
     Attributes:
         run_dir (str): run directory. The stages resolve their paths relative to it, so they are used with it
@@ -129,12 +130,18 @@ def build_chain_spec(run_dir, gul, il=None, ri=(), summaries=()):
     if il is not None:
         steps.append({**il, 'name': 'il'})
     steps.extend({**r, 'name': 'ri'} for r in ri)
-    for i, step in enumerate(steps):
-        if i + 1 < len(steps):
-            step['feeds_next'] = 'gross' if step['name'] == 'il' else 'net'
-        else:
-            step['feeds_next'] = None
+    set_feeds_next(steps)
     return ChainSpec(run_dir=run_dir, gul=dict(gul), fm=steps, summaries=[dict(node) for node in summaries])
+
+
+def set_feeds_next(steps):
+    """Set ``feeds_next`` on fm steps as bash chains them: gross after ``il``, net after ``ri``, None on the last step.
+
+    Args:
+        steps (list[dict]): the fm steps, each with its ``name``; changed in place.
+    """
+    for i, step in enumerate(steps):
+        step['feeds_next'] = None if i + 1 == len(steps) else ('gross' if step['name'] == 'il' else 'net')
 
 
 def spec_for_taps(spec, taps):
@@ -165,6 +172,11 @@ def spec_for_taps(spec, taps):
         if 'net' in step:
             step['net'] = True
     return spec
+
+
+def prepare_spec(spec, taps):
+    """``spec_for_taps(spec, taps)`` with an absolute ``run_dir``: the spec an executor runs."""
+    return dataclasses.replace(spec_for_taps(spec, taps), run_dir=os.path.abspath(spec.run_dir))
 
 
 def import_string(path):
@@ -237,18 +249,6 @@ def chunk_path_templates(summaries):
                     templates.extend(out['paths'].values())
             templates.extend(summary_set.get('idx_paths', []))
     return templates
-
-
-def summary_set_header(stage, summary_set_id):
-    """The stream header a summary stage writes before the first event of one summary set.
-
-    ``summarypy`` writes the set id in each set's header, so a ``SummaryStage`` exposes ``headers`` (set id ->
-    bytes). A stage with only ``header`` (8 bytes) gets the set id appended as summarypy does.
-    """
-    headers = getattr(stage, 'headers', None)
-    if isinstance(headers, dict):
-        return bytes(headers[summary_set_id])
-    return summary_set_stream_header(stage.header, summary_set_id)
 
 
 class SummaryNode:
@@ -346,15 +346,15 @@ class Chain:
         ri_indices = [i for i, name in enumerate(self._names) if name == 'ri']
         self._ri_index = ri_indices[-1] if ri_indices else None
 
-        consumed = [set() for _ in spec.fm]
+        summary_outputs = [set() for _ in spec.fm]
         for node in self.summary_nodes:
             step, output = node.source
             if step is None:
                 continue
             if not 0 <= step < len(spec.fm) or output not in FEEDS:
                 raise ValueError(f"{node.name} reads {node.source}, not an output of the {len(spec.fm)} fm steps")
-            consumed[step].add(output)
-        self._summary_outputs = consumed
+            summary_outputs[step].add(output)
+        self._summary_outputs = summary_outputs
 
         try:
             self.gul = resolved[spec.gul_factory](**{'run_dir': spec.run_dir, **spec.gul})
@@ -365,8 +365,8 @@ class Chain:
             self._gul_header = header
             for i, step in enumerate(spec.fm):
                 kwargs = {k: v for k, v in step.items() if k not in STEP_KEYS}
-                kwargs.setdefault('gross', self._feeds[i] == 'gross' or i == self._il_index or 'gross' in consumed[i])
-                kwargs.setdefault('net', self._feeds[i] == 'net' or i == self._ri_index or 'net' in consumed[i])
+                kwargs.setdefault('gross', self._feeds[i] == 'gross' or i == self._il_index or 'gross' in summary_outputs[i])
+                kwargs.setdefault('net', self._feeds[i] == 'net' or i == self._ri_index or 'net' in summary_outputs[i])
                 stage = resolved['fm'](input_header=header, **kwargs)
                 self.fm_steps.append(stage)
                 header = stage.header
@@ -387,6 +387,7 @@ class Chain:
         self._plans = {}
 
     def _source_header(self, source):
+        """Stream header of the block a summary node reads."""
         step, _output = source
         return self._gul_header if step is None else self.fm_steps[step].header
 
@@ -395,7 +396,7 @@ class Chain:
         node.stage = resolved['summary'](input_header=self._source_header(node.source), **node.spec['stage'])
         for summary_set in node.spec['sets']:
             n = int(summary_set['id'])
-            node.headers[n] = summary_set_header(node.stage, n)
+            node.headers[n] = bytes(node.stage.headers[n])
             for out in summary_set.get('outputs', []):
                 if out['kind'] == 'file':
                     node.files[n].append(out['path'])
@@ -537,8 +538,7 @@ class Chain:
     def reset(self):
         """Make every stage behave like a freshly built one for the events that follow.
 
-        Calls ``reset()`` on every stage that has one. ``start_chunk`` calls it; it is kept for callers that manage
-        no per-chunk files.
+        Calls ``reset()`` on every stage that has one; ``start_chunk`` calls it.
         """
         for _name, stage in self.stages():
             reset = getattr(stage, 'reset', None)
@@ -608,10 +608,8 @@ class Chain:
         for node in self.summary_nodes:
             for n in node.set_ids:
                 for table, _templates in node.tables[n]:
-                    try:
+                    with contextlib.suppress(Exception):
                         table.finish_chunk()
-                    except Exception:
-                        pass
         self._close_files()
         self.chunk = None
 

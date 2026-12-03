@@ -7,10 +7,9 @@ ones take the most chunks.
 
 Elasticity is a mechanism of ``WorkerPool``: ``spawn()`` adds a worker at any time, it connects and starts
 pulling; ``retire()`` answers the next ``ready`` of a worker with ``stop``, or stops at once a worker waiting for the
-last chunks. ``run_chunks`` either uses the simplest
-policy, W = min(n_workers, K) from the start, or with ``resource_manager`` sizes the pool from measured memory and CPU
-(``resources.ResourceManager``, n_workers being the hard maximum); a ``policy`` callable may also be passed to change
-the pool during the run.
+last chunks. ``run_chunks`` either uses the simplest policy, W = min(n_workers, K) from the start, or with
+``resource_manager`` sizes the pool from measured memory and CPU (``resources.ResourceManager``, n_workers being the
+hard maximum); a ``policy`` callable may also be passed to change the pool during the run.
 
 Output jobs (``output_jobs``: the katpy/aalpy/lecpy runs of the plan, see ``outputs.py``) are handed out on the same
 pool once every chunk is done: a worker whose ``ready`` arrives while the last chunks are still running waits for
@@ -45,13 +44,14 @@ import psutil
 
 import oasislmf
 
-from .chain import spec_for_taps
+from . import WORKER_MODULE
+from .chain import prepare_spec
+from .chunks import resolve_chunk_numbers
 from .outputs import as_job, check_independent, job_label, job_outputs, prepare_output_dirs
 from .resources import ResourceManager, process_descendants
 
 logger = logging.getLogger(__name__)
 
-WORKER_MODULE = 'oasislmf.execution.orchestrator.worker'
 # Importing oasislmf on Windows warns that the platform is unsupported; the run's own process has already said so,
 # and each worker repeating it on its stderr would end up in the run's stderr log.
 WORKER_WARNING_FILTERS = ['-W', 'ignore:oasislmf is not supported on Windows:RuntimeWarning']
@@ -120,15 +120,11 @@ def _terminate(popens, grace=KILL_GRACE):
         return
     descendants = [proc for found in process_descendants([popen.pid for popen in direct]).values() for proc in found]
     for popen in direct:
-        try:
+        with contextlib.suppress(OSError):
             popen.terminate()
-        except OSError:
-            pass
     for proc in descendants:
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             proc.terminate()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
 
     deadline = time.monotonic() + grace
     _gone, alive = psutil.wait_procs(descendants, timeout=grace)
@@ -138,10 +134,8 @@ def _terminate(popens, grace=KILL_GRACE):
         except subprocess.TimeoutExpired:
             popen.kill()
     for proc in alive:
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             proc.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
     psutil.wait_procs(alive, timeout=grace)
     for popen in direct:
         try:
@@ -179,7 +173,20 @@ def _write_config(stdin, payload):
 
 @dataclasses.dataclass
 class Worker:
-    """Orchestrator-side state of one worker process."""
+    """Orchestrator-side state of one worker process.
+
+    Attributes:
+        chunk (int | None): the chunk the worker is running.
+        job (int | None): the index of the output job the worker is running.
+        waiting (bool): the worker asked for work while the last chunks were still running; it is answered once
+            they are done.
+        retire (bool): its next ``ready`` is answered with ``stop``.
+        stopped (bool): ``stop`` was sent.
+        t_stop (float | None): when ``stop`` was sent (``time.perf_counter``).
+        killed (bool): terminated after not exiting within ``STOP_TIMEOUT`` of ``stop``; its exit status is ignored.
+        jobs_only (bool): the worker builds no chain and takes only output jobs.
+        config_writer (threading.Thread | None): the thread writing the configuration to the worker's stdin.
+    """
     number: int
     popen: subprocess.Popen
     log_path: str
@@ -227,8 +234,8 @@ class WorkerPool:
             chunks (Sequence[array-like]): event ids of each chunk; chunk k (1-based) is ``chunks[k - 1]``.
             out_dir (str): absolute output directory.
             taps (list[str]): taps to write.
-            factories (dict, optional): ``{'gul'|'fm'|'summary'|'elt'|'plt': 'package.module:attribute'}`` replacing the real stages in
-                the workers. Only import strings can be sent to a spawned process.
+            factories (dict, optional): as for ``Chain``, but only ``'package.module:attribute'`` strings, the only
+                form that can be sent to a spawned process; they replace the real stages in the workers.
             policy (callable, optional): ``policy(pool)`` called after every message handled and on every pass of the
                 loop (at least every ``POLL_INTERVAL`` seconds), to ``spawn`` or ``retire`` workers.
             progress (callable, optional): ``progress(events_done, events_total)`` called after every chunk, and on every
@@ -273,10 +280,7 @@ class WorkerPool:
 
         self.output_jobs = [as_job(job) for job in output_jobs or []]
         check_independent(self.output_jobs)
-        self.chunk_numbers = list(range(1, len(self.chunks) + 1)) if chunk_numbers is None else [int(k) for k in chunk_numbers]
-        unknown = [k for k in self.chunk_numbers if not 1 <= k <= len(self.chunks)]
-        if unknown or len(set(self.chunk_numbers)) != len(self.chunk_numbers):
-            raise ValueError(f'chunk_numbers must be distinct chunk numbers in 1..{len(self.chunks)}, got {self.chunk_numbers}')
+        self.chunk_numbers = resolve_chunk_numbers(chunk_numbers, len(self.chunks))
         self.progress_interval = progress_interval
         self.stderr_guard = stderr_guard
         self._t_stderr_check = time.perf_counter()
@@ -323,11 +327,6 @@ class WorkerPool:
     def chunks_done(self):
         """True when every chunk has been reported done."""
         return len(self.chunk_stats) == len(self.chunk_numbers)
-
-    @property
-    def remaining(self):
-        """Number of chunks not yet handed out."""
-        return len(self.pending)
 
     @property
     def active(self):
@@ -411,12 +410,9 @@ class WorkerPool:
         """Build the ``WorkerError`` for a failed worker, after terminating every worker."""
         self.terminate()
         message = message or {}
-        stage, chunk, event = message.get('stage'), message.get('chunk', worker.chunk), message.get('event')
-        if chunk is None:
-            chunk = worker.chunk
-        job = message.get('job', worker.job)
-        if job is None:
-            job = worker.job
+        stage, chunk, event, job = message.get('stage'), message.get('chunk'), message.get('event'), message.get('job')
+        chunk = worker.chunk if chunk is None else chunk
+        job = worker.job if job is None else job
         label = job_label(self.output_jobs[job]) if job is not None else None
         returncode = worker.popen.poll()
         stderr_tail = _tail(worker.err_path)
@@ -458,12 +454,18 @@ class WorkerPool:
         worker.conn = conn
         worker.pid = hello.get('pid')
 
+    def _register_accepted(self):
+        """Register every connection accepted so far."""
+        while True:
+            try:
+                self._register(self._accepted.get_nowait())
+            except queue.Empty:
+                return
+
     def _connection_lost(self, worker):
         """The ``WorkerError`` for a worker whose connection broke, once it has had ``kill_grace`` seconds to exit."""
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             worker.popen.wait(timeout=self.kill_grace)
-        except subprocess.TimeoutExpired:
-            pass
         return self._fail(worker, 'closed its connection')
 
     def _send(self, worker, message):
@@ -606,11 +608,7 @@ class WorkerPool:
     def _drain(self, worker):
         """Handle what a worker sent before it exited, so that a reported error is raised with its details."""
         if worker.conn is None:
-            while True:
-                try:
-                    self._register(self._accepted.get_nowait())
-                except queue.Empty:
-                    break
+            self._register_accepted()
         if worker.conn is None:
             return
         try:
@@ -638,11 +636,7 @@ class WorkerPool:
         try:
             while not self._finished():
                 self._start_job_phase()
-                while True:
-                    try:
-                        self._register(self._accepted.get_nowait())
-                    except queue.Empty:
-                        break
+                self._register_accepted()
                 conns = {w.conn: w for w in self.workers if w.conn is not None and not w.conn.closed}
                 for conn in wait(list(conns), timeout=POLL_INTERVAL) if conns else []:
                     worker = conns[conn]
@@ -701,10 +695,8 @@ class WorkerPool:
         """Stop the accept thread, close the connections, terminate the workers left and remove their logs."""
         self.terminate()
         self._closing = True
-        try:
+        with contextlib.suppress(Exception):
             Client(self._listener.address, family='AF_INET', authkey=self._authkey).close()
-        except Exception:
-            pass
         self._accept_thread.join(timeout=self.kill_grace)
         self._listener.close()
         while True:
@@ -717,7 +709,9 @@ class WorkerPool:
                 worker.conn.close()
             if worker.config_writer is not None:
                 worker.config_writer.join(timeout=self.kill_grace)
-            if worker.popen.stdin is not None and not worker.popen.stdin.closed and not (worker.config_writer and worker.config_writer.is_alive()):
+            # A writer thread still blocked on a full pipe owns stdin: closing it under that thread would race.
+            writer_busy = worker.config_writer is not None and worker.config_writer.is_alive()
+            if worker.popen.stdin is not None and not worker.popen.stdin.closed and not writer_busy:
                 worker.popen.stdin.close()
             worker.log_file.close()
             worker.err_file.close()
@@ -750,9 +744,9 @@ def run_chunks(spec, chunks, out_dir, taps, n_workers=1, **options):
         out_dir (str | os.PathLike): output directory, relative to the current working directory.
         taps (Iterable[str]): taps to write.
         n_workers (int): maximum number of workers.
-        **options: ``factories`` (``{'gul'|'fm'|'summary'|'elt'|'plt': 'package.module:attribute'}``), ``policy``, ``progress``,
-            ``python``, ``env``, ``kill_grace``, ``output_jobs`` (Sequence[OutputJob | dict]), ``chunk_numbers``, ``log_dir``,
-            ``progress_interval``, ``stderr_guard`` and ``milestone``, see ``WorkerPool``; ``resource_manager`` (a
+        **options: ``factories``, ``policy``, ``progress``, ``python``, ``env``, ``kill_grace``, ``output_jobs``
+            (Sequence[OutputJob | dict]), ``chunk_numbers``, ``log_dir``, ``progress_interval``, ``stderr_guard`` and
+            ``milestone``, see ``WorkerPool``; ``resource_manager`` (a
             ``ResourceManager``, or True for one with the defaults and n_workers as maximum; exclusive with ``policy``);
             other options are ignored.
 
@@ -771,7 +765,7 @@ def run_chunks(spec, chunks, out_dir, taps, n_workers=1, **options):
     t_start = time.perf_counter()
     taps = list(taps)
     out_dir = os.path.abspath(out_dir)
-    spec = dataclasses.replace(spec_for_taps(spec, taps), run_dir=os.path.abspath(spec.run_dir))
+    spec = prepare_spec(spec, taps)
     chunks = list(chunks)
     if n_workers <= 0:
         raise ValueError(f'n_workers must be positive, got {n_workers}')

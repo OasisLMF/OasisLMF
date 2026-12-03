@@ -1,10 +1,9 @@
 """Inline executor: every chunk runs sequentially in the calling process, through one ``Chain``, then the output jobs."""
-import dataclasses
 import os
 import time
 
-from .chain import Chain, spec_for_taps
-from .chunks import ChunkWriter
+from .chain import Chain, prepare_spec
+from .chunks import ChunkWriter, resolve_chunk_numbers
 from .outputs import as_job, check_independent, run_jobs
 
 
@@ -21,7 +20,7 @@ def run_chunks(spec, chunks, out_dir, taps, n_workers=1, **options):
         chunks (Sequence[array-like]): event ids of each chunk; chunk k (1-based) is ``chunks[k - 1]``.
         out_dir (str | os.PathLike): output directory, relative to the current working directory.
         taps (Iterable[str]): taps to write.
-        n_workers (int): ignored, there is always one worker.
+        n_workers (int): accepted for the common executor signature; there is always one worker.
         **options: ``factories`` is passed to ``Chain``. ``chunk_order`` (Sequence[int], optional) is the order the
             chunks are run in, as 1-based chunk numbers, a permutation of ``1..len(chunks)``; it changes only the
             processing order, never which file a chunk writes. ``chunk_numbers`` (Sequence[int], optional) are the
@@ -40,10 +39,7 @@ def run_chunks(spec, chunks, out_dir, taps, n_workers=1, **options):
     """
     t_start = time.perf_counter()
     taps = list(taps)
-    chunk_numbers = options.get('chunk_numbers')
-    chunk_numbers = list(range(1, len(chunks) + 1)) if chunk_numbers is None else [int(k) for k in chunk_numbers]
-    if any(not 1 <= k <= len(chunks) for k in chunk_numbers) or len(set(chunk_numbers)) != len(chunk_numbers):
-        raise ValueError(f'chunk_numbers must be distinct chunk numbers in 1..{len(chunks)}, got {chunk_numbers}')
+    chunk_numbers = resolve_chunk_numbers(options.get('chunk_numbers'), len(chunks))
     chunk_order = options.get('chunk_order')
     chunk_order = chunk_numbers if chunk_order is None else [int(k) for k in chunk_order]
     if sorted(chunk_order) != sorted(chunk_numbers):
@@ -51,7 +47,7 @@ def run_chunks(spec, chunks, out_dir, taps, n_workers=1, **options):
     output_jobs = [as_job(job) for job in options.get('output_jobs') or []]
     check_independent(output_jobs)
     out_dir = os.path.abspath(out_dir)
-    spec = dataclasses.replace(spec_for_taps(spec, taps), run_dir=os.path.abspath(spec.run_dir))
+    spec = prepare_spec(spec, taps)
     chunk_stats = []
     cwd = os.getcwd()
     os.chdir(spec.run_dir)

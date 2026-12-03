@@ -57,8 +57,8 @@ def test_chunk_writer_writes_header_and_blocks(tmp_path):
     headers = {'gul': b'GH', 'il': b'IH', 'ri': b'RH'}
     with ChunkWriter(out_dir, 2, headers, ['gul', 'il']) as writer:
         writer.sinks['gul'].write(np.frombuffer(b'g1', dtype=np.int8))
-        writer.write('gul', b'g2')
-        writer.write('il', memoryview(b'i1'))
+        writer.sinks['gul'].write(b'g2')
+        writer.sinks['il'].write(memoryview(b'i1'))
     assert sorted(os.listdir(out_dir)) == ['gul_P2.bin', 'il_P2.bin']
     assert (out_dir / 'gul_P2.bin').read_bytes() == b'GHg1g2'
     assert (out_dir / 'il_P2.bin').read_bytes() == b'IHi1'
