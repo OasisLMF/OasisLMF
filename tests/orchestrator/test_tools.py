@@ -336,7 +336,6 @@ def test_resolve_source_fails_rather_than_compare_the_code_with_itself_when_a_re
     checkout = tmp_path / 'ref'
     (checkout / 'oasislmf').mkdir(parents=True)
     (checkout / 'oasislmf' / '__init__.py').write_text('')
-    monkeypatch.setattr(kernel_reference, 'DEFAULT_REF_SOURCE', tmp_path / 'missing')
     monkeypatch.delenv(kernel_reference.REF_SOURCE_ENV, raising=False)
 
     monkeypatch.delenv(kernel_reference.REQUIRE_REF_ENV, raising=False)

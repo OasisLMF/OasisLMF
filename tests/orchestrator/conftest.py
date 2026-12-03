@@ -12,8 +12,8 @@ The run directory is built from what is in this repository, in a few seconds:
 
 Full-kernel references (gul, il and ri with summaries and every ORD output, work files kept) are
 produced with ``tools/kernel_reference.py`` from a pristine checkout named by the
-``OASIS_ORCH_REF_SOURCE`` environment variable, by default ``~/GitHub/OasisLMF-ref`` when that
-exists, else (or with ``OASIS_ORCH_REF_SOURCE=installed``) by the installed ``oasislmf``.
+``OASIS_ORCH_REF_SOURCE`` environment variable, else (or with ``OASIS_ORCH_REF_SOURCE=installed``)
+by the installed ``oasislmf``.
 
 Reference streams are produced with ``tools/reference_streams.py``: by the tools of the running
 interpreter, or by those in the directory named by the ``OASIS_ORCH_REF_TOOLS`` environment

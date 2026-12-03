@@ -1,8 +1,8 @@
 """ModelpyStage gives exactly the bytes of the ``modelpy`` command, whatever order the events come in.
 
 The reference is ``modelpy`` run by the pristine checkout ``tests/orchestrator/tools/kernel_reference.py`` resolves
-(``OASIS_ORCH_REF_SOURCE``, else ``~/GitHub/OasisLMF-ref`` when it exists, else the installed oasislmf). The
-``modelpy`` command of the code under test, built on the stage, is checked against it too.
+(``OASIS_ORCH_REF_SOURCE``, else the installed oasislmf). The ``modelpy`` command of the code under test, built on
+the stage, is checked against it too.
 """
 import io
 import subprocess

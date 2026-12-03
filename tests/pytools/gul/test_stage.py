@@ -1,7 +1,7 @@
 """GulpyStage and ModelpyGulpyStage give exactly the bytes of ``modelpy | gulpy``, whatever order the events come in.
 
 The reference is ``modelpy | gulpy`` run by the pristine checkout ``tests/orchestrator/tools/kernel_reference.py``
-resolves (``OASIS_ORCH_REF_SOURCE``, else ``~/GitHub/OasisLMF-ref`` when it exists, else the installed oasislmf).
+resolves (``OASIS_ORCH_REF_SOURCE``, else the installed oasislmf).
 The ``modelpy`` and ``gulpy`` commands of the code under test, built on the stages, are checked against it too.
 """
 import io

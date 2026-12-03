@@ -38,9 +38,8 @@ A reference directory holds ``input`` and ``static`` symlinks to the prepared ru
 ``log/``; it is itself a runnable run directory.
 
 The pristine checkout is given by ``--source`` or the ``OASIS_ORCH_REF_SOURCE`` environment
-variable, else ``~/GitHub/OasisLMF-ref`` when it exists; otherwise (or with the value
-``installed``) the tools of the running interpreter's ``oasislmf`` are used, with a warning, as the
-references are then made by the code under test. With ``OASIS_ORCH_REQUIRE_REF`` set (CI sets it)
+variable; otherwise (or with the value ``installed``) the tools of the running interpreter's
+``oasislmf`` are used, with a warning, as the references are then made by the code under test. With ``OASIS_ORCH_REQUIRE_REF`` set (CI sets it)
 that is an error instead, as is a checkout that is the running ``oasislmf`` itself.
 
 Command line::
@@ -70,7 +69,6 @@ from oasislmf.execution.bash import bash_params, bash_wrapper, create_bash_analy
 REF_SOURCE_ENV = 'OASIS_ORCH_REF_SOURCE'
 REQUIRE_REF_ENV = 'OASIS_ORCH_REQUIRE_REF'
 RUNNING_CHECKOUT = Path(oasislmf.__file__).resolve().parents[1]
-DEFAULT_REF_SOURCE = Path('~/GitHub/OasisLMF-ref')
 INSTALLED = 'installed'
 SCRIPT_NAME = 'run_kernel.sh'
 BASH_PARAMS_FILE = 'bash_params.json'
@@ -138,8 +136,8 @@ def resolve_source(source=None):
     """The pristine checkout to run.
 
     In order: ``source``; the ``OASIS_ORCH_REF_SOURCE`` environment variable (the value
-    ``installed`` means the running interpreter's ``oasislmf``); ``DEFAULT_REF_SOURCE`` when it is
-    an OasisLMF checkout; otherwise the running interpreter's ``oasislmf``, with a warning.
+    ``installed`` means the running interpreter's ``oasislmf``); otherwise the running interpreter's
+    ``oasislmf``, with a warning.
 
     Args:
         source (str | Path | None): checkout directory, or None to look further.
@@ -157,10 +155,7 @@ def resolve_source(source=None):
             _not_pristine(f'{REF_SOURCE_ENV}={INSTALLED}')
         return None
     if source is None:
-        default = DEFAULT_REF_SOURCE.expanduser()
-        if (default / 'oasislmf' / '__init__.py').exists():
-            return default.resolve()
-        _not_pristine(f'no pristine checkout ({REF_SOURCE_ENV} is not set and {default} is not an OasisLMF checkout)')
+        _not_pristine(f'no pristine checkout ({REF_SOURCE_ENV} is not set)')
         return None
     source = Path(source).expanduser().resolve()
     if not (source / 'oasislmf' / '__init__.py').exists():

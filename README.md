@@ -217,7 +217,7 @@ To run the docstring examples run:
 
 Tests that run bash kernel scripts or pytools pipelines over OS pipes are marked `requires_bash`. They are skipped on Windows and macOS, and wherever `OASIS_TEST_NO_BASH` is set. They need the pytools console scripts (`fmpy`, `summarypy`...) on `PATH`; without them a kernel script waits forever on its named pipes.
 
-The orchestrator tests (`tests/orchestrator`) compare the orchestrator with the bash script on the same run. They make their bash references with the code of a pristine checkout when one is available: the directory in `OASIS_ORCH_REF_SOURCE`, by default `~/GitHub/OasisLMF-ref`, else the installed `oasislmf`. CI sets `OASIS_ORCH_REQUIRE_REF` so that a reference made by the code under test fails the tests instead.
+The orchestrator tests (`tests/orchestrator`) compare the orchestrator with the bash script on the same run. They make their bash references with the code of a pristine checkout when one is available: the directory in `OASIS_ORCH_REF_SOURCE`, else the installed `oasislmf`. CI sets `OASIS_ORCH_REQUIRE_REF` so that a reference made by the code under test fails the tests instead.
 
 ## Publishing
 

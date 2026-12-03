@@ -504,12 +504,16 @@ def test_unsupported_full_correlation_and_shuffle():
         plan_from_bash_params({'analysis_settings': {}, 'event_shuffle': 9})
 
 
-REFERENCE_PARAMS = sorted(glob.glob(os.path.expanduser('~/GitHub/runs/orch-bench-piwind-full/**/bash_params.json'), recursive=True))
+REFERENCE_DIR_ENV = 'OASIS_ORCH_REFERENCE_DIR'
+"""Names a directory of saved full-kernel bash references (``bash_params.json`` next to ``run_kernel.sh``), searched recursively."""
+REFERENCE_DIR = os.environ.get(REFERENCE_DIR_ENV)
+REFERENCE_PARAMS = sorted(glob.glob(os.path.join(REFERENCE_DIR, '**', 'bash_params.json'), recursive=True)) if REFERENCE_DIR else []
 
 
-@pytest.mark.skipif(not REFERENCE_PARAMS, reason='no saved full-kernel bash reference')
+@pytest.mark.skipif(not REFERENCE_PARAMS, reason=f'{REFERENCE_DIR_ENV} names no directory of saved full-kernel bash references')
 @pytest.mark.parametrize('params_file', REFERENCE_PARAMS)
 def test_plan_matches_saved_reference_scripts(params_file):
+    """The plan of each saved reference's bash_params renders the commands of its ``run_kernel.sh``."""
     ref_dir = os.path.dirname(params_file)
     script = os.path.join(ref_dir, 'run_kernel.sh')
     if not os.path.exists(script):
