@@ -11,10 +11,10 @@ from pathlib import Path
 from oasislmf.pytools.common.data import (DEFAULT_BUFFER_SIZE, MEAN_TYPE_ANALYTICAL, MEAN_TYPE_SAMPLE, oasis_int, oasis_float,
                                           def_to_type_and_size)
 from oasislmf.pytools.common.event_stream import (MAX_LOSS_IDX, MEAN_IDX, NUMBER_OF_AFFECTED_RISK_IDX, EventReader, init_streams_in,
-                                                  mv_read, reservation_overflows)
+                                                  mv_read, reservation_overflows, stream_header)
 from oasislmf.pytools.common.input_files import (occ_range, occ_get_date, occ_max_records_per_event, read_occurrence, read_periods,
                                                  read_quantile)
-from oasislmf.pytools.elt.stage import check_output_paths, summary_stream_header
+from oasislmf.pytools.elt.stage import check_output_paths
 from oasislmf.pytools.plt import stage as plt_stage
 from oasislmf.pytools.plt.data import MPLT_dtype, QPLT_dtype, SPLT_dtype
 from oasislmf.pytools.utils import redirect_logging
@@ -505,7 +505,7 @@ def run(
         streams_in, (stream_source_type, stream_agg_type, len_sample) = init_streams_in(files_in, stack)
         stage = stack.enter_context(plt_stage.PltStage(
             run_dir,
-            summary_stream_header(stream_source_type, stream_agg_type, len_sample),
+            stream_header(stream_source_type, stream_agg_type, len_sample),
             splt=splt_output_file is not None,
             mplt=mplt_output_file is not None,
             qplt=qplt_output_file is not None,

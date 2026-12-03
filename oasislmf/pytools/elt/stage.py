@@ -19,25 +19,11 @@ import numpy as np
 
 from oasislmf.pytools.common.data import write_ndarray_to_fmt_csv
 from oasislmf.pytools.common.event_stream import (STREAM_HEADER_SIZE, SUMMARY_STREAM_HEADER_SIZE, SUMMARY_STREAM_ID,
-                                                  bytes_to_stream_types, stream_info_to_bytes)
+                                                  bytes_to_stream_types)
 from oasislmf.pytools.common.parquet import BufferedParquetWriter
 from oasislmf.pytools.elt import manager as elt_manager
 from oasislmf.pytools.elt.data import (MELT_dtype, MELT_fmt, MELT_headers, QELT_dtype, QELT_fmt, QELT_headers, SELT_dtype, SELT_fmt,
                                        SELT_headers)
-
-
-def summary_stream_header(stream_source_type, stream_agg_type, len_sample):
-    """Build the 8-byte stream header ``init_streams_in`` reads from a summary stream (no summary set id).
-
-    Args:
-        stream_source_type (int): stream type (``SUMMARY_STREAM_ID`` for a summary stream).
-        stream_agg_type (int): stream aggregation type.
-        len_sample (int): sample count.
-
-    Returns:
-        bytes: the 8-byte stream header.
-    """
-    return stream_info_to_bytes(stream_source_type, stream_agg_type) + np.array([len_sample], '<i4').tobytes()
 
 
 def parse_summary_header(input_header):

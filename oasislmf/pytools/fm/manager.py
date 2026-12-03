@@ -2,13 +2,11 @@ import sys
 import logging
 from contextlib import ExitStack
 
-import numpy as np
-
 from .financial_structure import create_financial_structure
 from .stage import FmStage, resolve_allocation_rule, _dump_fm_profile  # noqa: F401
 from oasislmf.pytools.common.stage import StreamSink
 from oasislmf.pytools.utils import redirect_logging
-from oasislmf.pytools.common.event_stream import init_streams_in, stream_info_to_bytes
+from oasislmf.pytools.common.event_stream import init_streams_in, stream_header
 
 
 logger = logging.getLogger(__name__)
@@ -35,7 +33,7 @@ def run_synchronous(allocation_rule, files_in, files_out, net_loss, storage_meth
 
     with ExitStack() as stack:
         streams_in, (stream_source_type, stream_agg_type, max_sidx_val) = init_streams_in(files_in, stack)
-        input_header = stream_info_to_bytes(stream_source_type, stream_agg_type) + np.int32(max_sidx_val).tobytes()
+        input_header = stream_header(stream_source_type, stream_agg_type, max_sidx_val)
         run_synchronous_sparse(input_header, allocation_rule, streams_in=streams_in, files_out=files_out, net_loss=net_loss, stack=stack,
                                storage_method=storage_method, **kwargs)
 

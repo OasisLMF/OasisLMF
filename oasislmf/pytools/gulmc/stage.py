@@ -16,7 +16,7 @@ from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.data import oasis_float, oasis_int, correlations_dtype, items_dtype
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
-                                                  max_emitted_blocks, stream_info_to_bytes)
+                                                  max_emitted_blocks, stream_header)
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.gul.common import NUM_IDX
@@ -271,13 +271,10 @@ class GulmcStage:
                                                 shared_dir=footprint_shared_dir))
             num_intensity_bins: int = footprint_obj.num_intensity_bins
 
-        # The aggregation type says whether a reader may meet a packed sidx, and only a
-        # kept-separate item emits one -- a run that packs nothing, or packs only items summed at
-        # source, declares ITEM_STREAM and is byte-for-byte pre-packing.
-        self.header = stream_info_to_bytes(
-            LOSS_STREAM_ID,
-            ITEM_PACKED_STREAM if max_emitted_blocks(items['packed_buildings']) > 1 else ITEM_STREAM
-        ) + np.int32(sample_size).tobytes()
+        # The aggregation type says whether a reader may meet a packed sidx, and only a kept-separate item
+        # emits one: a run that packs nothing, or packs only items summed at source, declares ITEM_STREAM.
+        self.header = stream_header(
+            LOSS_STREAM_ID, ITEM_PACKED_STREAM if max_emitted_blocks(items['packed_buildings']) > 1 else ITEM_STREAM, sample_size)
 
         self.generate_rndm = get_random_generator(random_generator)
         self.haz_seeds = np.zeros(n_unique_haz_groups, dtype=correlations_dtype['hazard_group_id'])

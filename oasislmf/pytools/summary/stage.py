@@ -49,7 +49,7 @@ from numpy.lib.recfunctions import repack_fields
 from oasislmf.pytools.common.data import (building_count_dtype, def_to_type_and_size, load_as_ndarray, oasis_int, nb_oasis_int, oasis_float,
                                           null_index, fm_summary_xref_dtype, gul_summary_xref_dtype,
                                           loss_pair_dtype, loss_pair_size, summary_stream_index_dtype)
-from oasislmf.pytools.common.event_stream import (EventReader, parse_loss_stream_header, stream_info_to_bytes,
+from oasislmf.pytools.common.event_stream import (EventReader, parse_loss_stream_header, stream_header,
                                                   mv_read, mv_write_summary_header, mv_write_sidx_loss,
                                                   SUMMARY_STREAM_ID, ITEM_STREAM, PIPE_CAPACITY,
                                                   MEAN_IDX, TIV_IDX, NUMBER_OF_AFFECTED_RISK_IDX, MAX_LOSS_IDX,
@@ -668,8 +668,8 @@ class SummaryStage:
 
         self.out_byte_mv = np.frombuffer(buffer=memoryview(bytearray(PIPE_CAPACITY)), dtype='b')
 
-        stream_header = stream_info_to_bytes(SUMMARY_STREAM_ID, ITEM_STREAM) + len_sample.tobytes()
-        self.headers = {summary_set_id: summary_set_stream_header(stream_header, summary_set_id)
+        header = stream_header(SUMMARY_STREAM_ID, ITEM_STREAM, len_sample)
+        self.headers = {summary_set_id: summary_set_stream_header(header, summary_set_id)
                         for summary_set_id in self.summary_set_ids}
         """dict: summary_set_id -> the 12-byte summary stream header summarypy writes before the first event of that
         set (it carries the set id, so it differs per set)."""

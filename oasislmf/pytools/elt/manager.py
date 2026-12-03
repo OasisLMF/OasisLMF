@@ -11,7 +11,7 @@ from pathlib import Path
 from oasislmf.pytools.common.data import (DEFAULT_BUFFER_SIZE, MEAN_TYPE_ANALYTICAL, MEAN_TYPE_SAMPLE, oasis_int, oasis_float,
                                           loss_pair_size, def_to_type_and_size)
 from oasislmf.pytools.common.event_stream import (MAX_LOSS_IDX, MEAN_IDX, EventReader, init_streams_in,
-                                                  mv_read, reservation_overflows)
+                                                  mv_read, reservation_overflows, stream_header)
 from oasislmf.pytools.common.input_files import read_event_rates, read_quantile
 from oasislmf.pytools.elt import stage as elt_stage
 from oasislmf.pytools.elt.data import MELT_dtype, QELT_dtype, SELT_dtype
@@ -429,7 +429,7 @@ def run(
         streams_in, (stream_source_type, stream_agg_type, len_sample) = init_streams_in(files_in, stack)
         stage = stack.enter_context(elt_stage.EltStage(
             run_dir,
-            elt_stage.summary_stream_header(stream_source_type, stream_agg_type, len_sample),
+            stream_header(stream_source_type, stream_agg_type, len_sample),
             selt=selt_output_file is not None,
             melt=melt_output_file is not None,
             qelt=qelt_output_file is not None,

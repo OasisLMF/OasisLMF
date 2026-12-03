@@ -49,7 +49,7 @@ import numpy as np
 import numba as nb
 import logging
 
-from oasislmf.pytools.common.event_stream import (stream_info_to_bytes, LOSS_STREAM_ID, ITEM_STREAM, PIPE_CAPACITY, EventReader,
+from oasislmf.pytools.common.event_stream import (stream_header, LOSS_STREAM_ID, ITEM_STREAM, PIPE_CAPACITY, EventReader,
                                                   MAX_LOSS_IDX, CHANCE_OF_LOSS_IDX, TIV_IDX, MEAN_IDX, NUM_SPECIAL_SIDX,
                                                   decode_local_sidx,
                                                   mv_read, mv_write_item_header, mv_write_sidx_loss)
@@ -467,7 +467,7 @@ class EventWriterSparse:
     @property
     def header(self):
         """bytes: the loss stream header written before the first event."""
-        return stream_info_to_bytes(LOSS_STREAM_ID, ITEM_STREAM) + np.int32(self.len_sample).tobytes()
+        return stream_header(LOSS_STREAM_ID, ITEM_STREAM, self.len_sample)
 
     def write(self, event_id, compute_idx, sink):
         """Write the event's output nodes to ``sink``.

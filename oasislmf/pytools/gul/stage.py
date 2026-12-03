@@ -16,7 +16,7 @@ import numpy as np
 from oasislmf.pytools.common.data import correlations_dtype, items_dtype
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
-                                                  max_emitted_blocks, stream_info_to_bytes)
+                                                  max_emitted_blocks, stream_header)
 from oasislmf.pytools.common.stage import EventBlock
 from oasislmf.pytools.getmodel.common import oasis_float
 from oasislmf.pytools.getmodel.stage import ModelpyStage
@@ -106,8 +106,7 @@ class GulpyStage:
 
         # The aggregation type says whether a reader may meet a packed sidx, and only a kept-separate item
         # emits one: a run that packs nothing, or packs only items summed at source, declares ITEM_STREAM.
-        self.header = (stream_info_to_bytes(LOSS_STREAM_ID, ITEM_PACKED_STREAM if emitted_blocks > 1 else ITEM_STREAM)
-                       + np.int32(sample_size).tobytes())
+        self.header = stream_header(LOSS_STREAM_ID, ITEM_PACKED_STREAM if emitted_blocks > 1 else ITEM_STREAM, sample_size)
 
         if alloc_rule not in [0, 1, 2, 3]:
             raise ValueError(f"Expect alloc_rule to be 0, 1, 2, or 3, got {alloc_rule}")

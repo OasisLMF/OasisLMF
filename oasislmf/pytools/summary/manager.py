@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from oasislmf.pytools.common.data import write_ndarray_to_fmt_csv
-from oasislmf.pytools.common.event_stream import init_streams_in, stream_info_to_bytes
+from oasislmf.pytools.common.event_stream import init_streams_in, stream_header
 from oasislmf.pytools.common.stage import StreamSink
 from oasislmf.pytools.common.run_types import (RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_GROSS_LOSS,  # noqa: F401
                                                RUNTYPE_REINSURANCE_LOSS)
@@ -145,7 +145,7 @@ def run(files_in, static_path, run_type, low_memory, output_zeros, sentinel_even
                                    for i, summary_set_path in summary_sets_path.items()}
 
         streams_in, (stream_source_type, stream_agg_type, len_sample) = init_streams_in(files_in, stack)
-        input_header = stream_info_to_bytes(stream_source_type, stream_agg_type) + len_sample.tobytes()
+        input_header = stream_header(stream_source_type, stream_agg_type, len_sample)
 
         stage = stack.enter_context(SummaryStage(input_header, static_path, run_type, summary_sets_path.keys(),
                                                  low_memory=low_memory, output_zeros=output_zeros,

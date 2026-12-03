@@ -271,6 +271,20 @@ def stream_info_to_bytes(stream_source_type, stream_agg_type):
     return np.array([stream_agg_type], '<i4').tobytes()[:3] + np.int8(stream_source_type).tobytes()
 
 
+def stream_header(stream_source_type, stream_agg_type, len_sample):
+    """The ``STREAM_HEADER_SIZE``-byte header of a stream: stream type and aggregation type, then the sample count.
+
+    Args:
+        stream_source_type (int): id of the tool that produced the stream.
+        stream_agg_type (int): id of the aggregation level of the stream.
+        len_sample (int): sample count (max sidx).
+
+    Returns:
+        bytes: the stream header.
+    """
+    return stream_info_to_bytes(stream_source_type, stream_agg_type) + np.array([len_sample], '<i4').tobytes()
+
+
 def summary_set_stream_header(stream_header, summary_set_id):
     """The header summarypy writes before the stream of one summary set: the stream header, then the set id.
 
