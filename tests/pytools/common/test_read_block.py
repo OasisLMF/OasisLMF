@@ -6,6 +6,7 @@ import pytest
 
 from oasislmf.pytools.common.event_stream import (EventReader, LOSS_STREAM_ID, ITEM_STREAM, PIPE_CAPACITY,
                                                   stream_info_to_bytes)
+from oasislmf.utils.exceptions import OasisStreamException
 
 PAIR_DTYPE = np.dtype([('sidx', '<i4'), ('loss', '<f4')])
 HEADER_DTYPE = np.dtype([('event_id', '<i4'), ('item_id', '<i4')])
@@ -55,6 +56,16 @@ class RecordingReader(EventReader):
         self.calls.append('finalize')
         self.events.append(self.current)
         self.current = []
+
+
+class FailingReader(RecordingReader):
+    """Fails while reading the second event, as a reader does on a malformed record."""
+
+    def read_buffer(self, byte_mv, cursor, valid_buff, event_id, item_id, **kwargs):
+        result = super().read_buffer(byte_mv, cursor, valid_buff, event_id, item_id, **kwargs)
+        if len(self.events) == 1 and self.current:
+            raise ValueError('malformed record in event 2')
+        return result
 
 
 def make_events(n_events, n_items, n_samples, first_event_id=1):
@@ -172,3 +183,13 @@ def test_read_block_accepts_read_only_block():
     block = np.frombuffer(body, dtype=np.int8)
     assert not block.flags.writeable
     assert read_with_block(block)[1] == [1, 2, 3]
+
+
+def test_read_block_reports_a_reader_error_as_a_stream_error_after_the_events_before_it():
+    reader = FailingReader()
+    seen = []
+    with pytest.raises(OasisStreamException, match='Error reading stream'):
+        for event_id in reader.read_block(np.frombuffer(make_events(3, 2, 2), dtype=np.int8)):
+            seen.append(event_id)
+    assert seen == [1]
+    assert logged_events(reader) == [1]

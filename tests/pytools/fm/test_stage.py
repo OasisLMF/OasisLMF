@@ -12,6 +12,7 @@ from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.fm import manager
 from oasislmf.pytools.fm import stage as fm_stage
 from oasislmf.pytools.fm.stage import FmStage
+from oasislmf.utils.exceptions import OasisStreamException
 
 # two items in one aggregation, one level, two layers limited to 3000 and 1000
 FM_PROGRAMME = """from_agg_id,level_id,to_agg_id
@@ -276,3 +277,17 @@ def test_stage_failure_writes_event_error_and_no_profile(fm_dir, monkeypatch):
     error = json.loads((fm_dir / 'event_error.json').read_text())
     assert str(error['event_id']) == '2' and error['event_index'] == 1
     assert not profile.exists()
+
+
+def test_stage_malformed_event_in_a_block_is_a_stream_read_error(fm_dir, monkeypatch):
+    """A record that cannot be read fails as a read error, as in fmpy, not as a compute error of the event before."""
+    monkeypatch.chdir(fm_dir)
+    raw = write_gul(fm_dir, n_events=3, n_samples=2).read_bytes()
+    events = split_events(raw[8:])
+    second = np.frombuffer(events[1], dtype=np.int32).copy()
+    second[2] = 10 ** 6
+    block = np.frombuffer(events[0] + second.tobytes() + events[2], dtype=np.int8)
+    with FmStage(raw[:8], 2, str(fm_dir)) as stage:
+        with pytest.raises(OasisStreamException):
+            stage.process_block(block, gross_out=io.BytesIO())
+    assert not (fm_dir / 'event_error.json').exists()

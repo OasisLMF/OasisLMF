@@ -756,15 +756,24 @@ class EventReader:
 
         Yields:
             int: each event id read from the block, in order
+
+        Raises:
+            OasisStreamException: ``read_buffer`` or ``item_exit`` failed, as ``read_event`` raises it, so that a
+                stage reports a malformed event as a read error rather than against the event before it.
         """
         valid_buff = byte_mv.shape[0] if n is None else n
         cursor = 0
         yield_event = True
         while yield_event:
-            cursor, event_id, item_id, yield_event = self.read_buffer(byte_mv, cursor, valid_buff, 0, 0, file_idx=0)
+            try:
+                cursor, event_id, item_id, yield_event = self.read_buffer(byte_mv, cursor, valid_buff, 0, 0, file_idx=0)
+                if event_id:
+                    self.item_exit()
+            except Exception as e:
+                self.logger.error(str(e))
+                raise OasisStreamException("Error reading stream", e)
 
             if event_id:
-                self.item_exit()
                 self.event_read_log(event_id)
                 self.finalize_event()
                 yield event_id
