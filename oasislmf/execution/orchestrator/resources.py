@@ -1,9 +1,9 @@
 """Resource manager of the fused pool: sizes the pool from measured memory and CPU so a run does not exhaust memory.
 
 ``ResourceManager`` is a ``WorkerPool`` policy. It starts a few workers, measures what each one uses (the private
-memory of the worker's process tree, ``private_memory``, sampled every ``sample_interval`` seconds, its peak kept) and grows the pool while
-the available memory, less a safety margin and less what the workers still setting up are expected to add, holds one
-more worker of the largest size seen. Under memory pressure it retires workers at their next chunk boundary (their
+memory of the worker's process tree, ``private_memory``, sampled every ``sample_interval`` seconds, its peak kept)
+and grows the pool while the available memory, less a safety margin and less what the workers still setting up are
+expected to add, holds one more worker of the largest size seen. Under memory pressure it retires workers at their next chunk boundary (their
 next ``ready`` is answered with ``stop``), never below one; a worker is never killed for memory. When even one worker
 does not fit, the run carries on with one and a warning is logged.
 
@@ -209,6 +209,7 @@ def process_descendants(pids):
 
 
 def _started_after(child, parent_started):
+    """True unless ``child`` is known to have started before its parent (start times from ``process_iter``)."""
     child_started = child.info['create_time']
     return parent_started is None or child_started is None or child_started >= parent_started
 
@@ -234,6 +235,7 @@ def default_margin(total, margin_min=DEFAULT_MARGIN_MIN, fraction=DEFAULT_MARGIN
 
 
 def _gb(n_bytes):
+    """``n_bytes`` as GB for messages."""
     return f'{n_bytes / GB:.2f} GB'
 
 
@@ -326,19 +328,23 @@ class ResourceManager:
         self._warned_one = False
 
     def _now(self):
+        """Seconds since the manager started."""
         return self.clock() - self._t0
 
     @staticmethod
     def _live(pool):
+        """The pool's workers not yet stopped."""
         return [w for w in pool.workers if not w.stopped]
 
     def _record(self, action, before, after, reason):
+        """Keep and log a decision."""
         decision = Decision(self._now(), action, before, after, self.available or 0, self.margin or 0, self.estimate, reason)
         self.decisions.append(decision)
         logger.info('resource manager: %s', decision.text())
         return decision
 
     def _warn(self, message):
+        """Keep and log a warning."""
         text = f'{self._now():.1f} s: {message}'
         self.warnings.append(text)
         logger.warning('resource manager: %s', message)
@@ -357,11 +363,13 @@ class ResourceManager:
         return 0
 
     def _spawn(self, pool, n):
+        """Spawn ``n`` workers, jobs-only ones once every chunk is handed out and done."""
         jobs_only = not pool.pending and pool.chunks_done
         for _ in range(n):
             pool.spawn(jobs_only=jobs_only)
 
     def _measure(self):
+        """Read the available memory; on the first call also the total, and the default margin from it."""
         self.available, total = self.probe.memory()
         if self.total is None:
             self.total = total
@@ -372,8 +380,7 @@ class ResourceManager:
         """Spawn the first workers: ``initial_workers``, within the hard maximum, the CPUs and the work available."""
         self._t0 = self.clock()
         self._measure()
-        useful = len(pool.pending) if pool.pending else (len(pool.pending_jobs) if pool.chunks_done else 0)
-        n = min(self.initial_workers, self.max_workers, max(self.probe.cpu_count(), 1), useful)
+        n = min(self.initial_workers, self.max_workers, max(self.probe.cpu_count(), 1), self._useful(pool))
         if n <= 0:
             return
         if self.available < self.margin:
@@ -402,6 +409,11 @@ class ResourceManager:
         self.estimate = int(peak if proven else peak * self.unmeasured_factor)
 
     def _due(self, pool):
+        """True when a fresh sample is due.
+
+        That is every ``sample_interval``, or early (but not within ``MIN_SAMPLE_GAP``) when a worker became ready,
+        finished a chunk or was spawned.
+        """
         signature = (sum(1 for w in pool.workers if w.setup_seconds is not None), sum(w.chunks for w in pool.workers),
                      len(pool.workers))
         now = self.clock()
@@ -434,6 +446,7 @@ class ResourceManager:
         self.max_live = max(self.max_live, len(self._live(pool)))
 
     def _back_off(self, pool):
+        """Retire workers to cover a memory deficit (see "Back-off" in the class docstring)."""
         active = pool.active
         retiring = sum(1 for w in pool.workers if w.retire and not w.stopped)
         deficit = self.margin - self.available
@@ -444,13 +457,14 @@ class ResourceManager:
                 pool.retire()
             self._t_retire = self.clock()
             self._record('retire', len(active), len(active) - n,
-                         f'available memory {_gb(deficit)} below the margin; stopping at their next chunk boundary')
+                         f'available memory {_gb(deficit)} short of the margin; stopping at their next chunk boundary')
         if len(pool.active) == 1 and retiring == 0 and n <= 0 and not self._warned_one:
             self._warned_one = True
             self._warn(f'available memory {_gb(self.available)} is below the margin {_gb(self.margin)} with one worker left: '
                        f'carrying on with one worker')
 
     def _grow(self, pool):
+        """Spawn the workers memory, CPUs and work allow (see "Growth" in the class docstring)."""
         if self.estimate <= 0 or not any(w.setup_seconds is not None for w in pool.workers):
             return
         if self._t_retire is not None and self.clock() - self._t_retire < self.grow_cooldown:

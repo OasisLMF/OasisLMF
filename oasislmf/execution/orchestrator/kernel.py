@@ -53,7 +53,7 @@ from oasislmf.utils.ping import oasis_ping, platform_progress_configured
 
 from .chunks import read_events
 from .outputs import jobs_for_chunks
-from .progress import ProgressReporter
+from .progress import ProgressReporter, platform_totals
 from .resources import GB, ResourceManager
 
 EXECUTORS = {'inline': 'oasislmf.execution.orchestrator.inline', 'pool': 'oasislmf.execution.orchestrator.pool'}
@@ -73,6 +73,9 @@ def get_executor(name):
 
     Returns:
         module: a module exposing ``run_chunks``.
+
+    Raises:
+        ValueError: ``name`` is not a key of ``EXECUTORS``.
     """
     if name not in EXECUTORS:
         raise ValueError(f'unknown executor {name!r}, expected one of {sorted(EXECUTORS)}')
@@ -88,7 +91,8 @@ def command(mode, script):
     return [RUN_PLAN, mode, script]
 
 
-def _resolve(run_dir, path):
+def _in_run_dir(run_dir, path):
+    """``path``, taken in ``run_dir`` unless absolute."""
     return path if os.path.isabs(path) else os.path.join(run_dir, path)
 
 
@@ -116,7 +120,8 @@ def remove_previous_outputs(output_dir):
                 os.remove(os.path.join(root, name))
 
 
-def _worker_env(log_dir, log_level):
+def _log_env(log_dir, log_level):
+    """``os.environ`` plus the pytools log directory and level the workers and output jobs log at."""
     env = dict(os.environ)
     env['OASIS_PYTOOLS_LOG_DIR'] = log_dir
     if log_level is not None:
@@ -218,14 +223,14 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
         n_workers (int, optional): worker processes; by default one per chunk computed (``max_process_id``, or 1 for
             a single distributed chunk), and for the outputs step one per partition. With the resource manager, the
             hard maximum.
+        progress_interval (float): seconds between two progress reports of a worker.
+        monitor (ResourceMonitor, optional): started with this process's id once the log directory is emptied, and
+            stopped when the run ends.
         resource_manager (bool): with the pool executor, size the pool from measured memory and CPU
             (``resources.ResourceManager``) instead of starting n_workers workers; its decisions are in the run log.
         chunk_factor (int): for a whole run (mode ``all``), split the events into this many chunks per worker
             (``chunk_count``); 1, the default, keeps bash's partitions and so bash's work and output files byte for byte.
         manager_options (dict, optional): keyword arguments of ``ResourceManager`` (``initial_workers``, ``margin``...).
-        progress_interval (float): seconds between two progress reports of a worker.
-        monitor (ResourceMonitor, optional): started with this process's id once the log directory is emptied, and
-            stopped when the run ends.
 
     Returns:
         str: the run log, also written to ``<log_dir>/orchestrator.log``.
@@ -237,7 +242,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
         raise ValueError(f'unknown mode {mode!r}, expected one of {MODES}')
     executor_module = get_executor(executor)
     run_dir = os.path.abspath(plan.spec.run_dir)
-    log_dir = os.path.abspath(_resolve(run_dir, log_dir))
+    log_dir = os.path.abspath(_in_run_dir(run_dir, log_dir))
     empty_dir(log_dir)
     open(os.path.join(log_dir, STDERR_LOG), 'a').close()
 
@@ -246,11 +251,11 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
     chunk_numbers = plan.chunk_numbers if run_chunks else []
     if n_workers is None:
         n_workers = len(chunk_numbers) if run_chunks else plan.n_chunks
-    work_dir = _resolve(run_dir, bash_params.get('work_dir', 'work/'))
+    work_dir = _in_run_dir(run_dir, bash_params.get('work_dir', 'work/'))
     if run_chunks:
-        remove_previous_outputs(_resolve(run_dir, bash_params.get('output_dir', 'output/')))
+        remove_previous_outputs(_in_run_dir(run_dir, bash_params.get('output_dir', 'output/')))
         empty_dir(work_dir)
-        os.makedirs(_resolve(run_dir, bash_params.get('work_kat_dir', 'work/kat/')), exist_ok=True)
+        os.makedirs(_in_run_dir(run_dir, bash_params.get('work_kat_dir', 'work/kat/')), exist_ok=True)
 
     stderr_guard = bool(bash_params.get('stderr_guard', True))
     n_chunks = plan.n_chunks
@@ -269,7 +274,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
     options = {
         'output_jobs': output_jobs,
         'chunk_numbers': chunk_numbers,
-        'env': _worker_env(log_dir, bash_params.get('log_level')),
+        'env': _log_env(log_dir, bash_params.get('log_level')),
         'log_dir': log_dir,
         'progress_interval': progress_interval,
         'stderr_guard': stderr_guard,
@@ -281,7 +286,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
     platform = analysis_pk is not None and platform_progress_configured()
     bar_total = bash_params.get('socket_server_size') if run_chunks else None
     if platform:
-        oasis_ping({'analysis_pk': analysis_pk, **ProgressReporter.totals(plan, mode, len(output_jobs))})
+        oasis_ping({'analysis_pk': analysis_pk, **platform_totals(mode, len(output_jobs))})
     t_start = time.perf_counter()
     if monitor is not None:
         monitor.start(os.getpid())
@@ -290,7 +295,8 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
             options['progress'] = lambda done, _total: reporter.update(done)
             if platform:
                 options['milestone'] = reporter.milestone
-            stats = executor_module.run_chunks(plan.spec, chunks, log_dir, [], max(n_workers, 1), **options)
+            # No taps: nothing is written to out_dir; the plan's files go under the run directory.
+            stats = executor_module.run_chunks(plan.spec, chunks, out_dir=log_dir, taps=[], n_workers=max(n_workers, 1), **options)
     except Exception as exc:
         if stderr_guard:
             append_worker_stderr(log_dir)
@@ -310,8 +316,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
                                log_dir, script, t_start, n_chunks, manager)
 
     if run_outputs:
-        for rename in plan.output_renames:
-            rename.apply(run_dir)
+        plan.apply_output_renames(run_dir)
     if run_outputs and bash_params.get('remove_working_files'):
         empty_dir(work_dir, create=False)
     text = _run_log(plan, mode, stats, chunk_numbers, n_workers, n_chunks=n_chunks, manager=manager)

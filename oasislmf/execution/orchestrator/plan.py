@@ -28,14 +28,14 @@ from dataclasses import asdict, dataclass, field
 from oasislmf.execution.bash import (ORD_ALT_MEANONLY_OUTPUT_SWITCHES, ORD_ALT_OUTPUT_SWITCHES,
                                      ORD_EPT_OUTPUT_SWITCHES, ORD_LECCALC, ORD_PSEPT_OUTPUT_SWITCHES, OUTPUT_SWITCHES,
                                      INTERMEDIATE_INURING_PRIORITY_PREFIX, get_reinsurance_inuring_priorities, ord_enabled)
-from oasislmf.pytools.getmodel.common import SECTION_MERGE_DEFAULT
+from oasislmf.pytools.getmodel.common import DEFAULT_DF_ENGINE, SECTION_MERGE_DEFAULT
 from oasislmf.utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES, EVE_NO_SHUFFLE, EVE_ROUND_ROBIN,
                                      EVE_STD_SHUFFLE)
 
-from .chain import CHUNK_KEY, ChainSpec, fill_chunk
+from .chain import CHUNK_KEY, ChainSpec, fill_chunk, set_feeds_next
 from .chunks import make_chunks
 
-__all__ = ['Unsupported', 'OutputJob', 'Plan', 'plan_from_bash_params', 'render_chunk_commands', 'fill_chunk']
+__all__ = ['Unsupported', 'OutputJob', 'Plan', 'plan_from_bash_params', 'render_chunk_commands']
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ ORD_KIND = {ord_type: switches[next(iter(switches))]['executable'][:3] for ord_t
 """ord_type -> stage kind, 'plt' or 'elt'."""
 
 KAT_FLAGS = {table['table_name']: table['kat_flag'] for switches in OUTPUT_SWITCHES.values() for table in switches.values()}
+"""table name -> katpy flag."""
 
 LEC_KWARGS = {
     'ept_full_uncertainty_aep': 'agg_full_uncertainty',
@@ -66,6 +67,7 @@ LEC_KWARGS = {
 """analysis settings ord_output option -> lecpy ``main`` keyword argument."""
 
 LEGACY_SUMMARY_OUTPUTS = ('eltcalc', 'pltcalc', 'summarycalc', 'aalcalc', 'aalcalcmeanonly', 'lec_output', 'leccalc')
+"""Legacy (non-ORD) summary output options, which genbash ignores."""
 
 OUTPUT_TOOLS = {
     'katpy': 'oasislmf.pytools.kat.manager:main',
@@ -227,6 +229,11 @@ class Plan:
         """Every file chunk k writes (its work and kat files), relative to the run directory as bash names them."""
         return self.spec.chunk_paths(k)
 
+    def apply_output_renames(self, run_dir):
+        """Rename (or copy) the output files as bash does once every output job is done (``output_renames``)."""
+        for rename in self.output_renames:
+            rename.apply(run_dir)
+
     def work_dirs(self):
         """The directories the chunks write into, sorted."""
         return sorted({os.path.dirname(p) for p in self.chunk_paths(1)})
@@ -254,7 +261,7 @@ class Plan:
         return cls.from_dict(json.loads(text))
 
 
-def _check_supported(bash_params, analysis_settings, run_dir):
+def _check_supported(bash_params, analysis_settings):
     """Raise ``Unsupported`` for every setting that changes the pipeline in a way the stages do not reproduce.
 
     Settings that only change how bash spreads the work, not the losses, are ignored with a log message: the
@@ -287,22 +294,29 @@ def _check_supported(bash_params, analysis_settings, run_dir):
         for summary in analysis_settings.get(f'{runtype}_summaries', []):
             legacy = [key for key in LEGACY_SUMMARY_OUTPUTS if summary.get(key)]
             if legacy:
-                logger.info(f"Legacy (non-ORD) outputs {legacy} in {runtype}_summaries id {summary.get('id')} are not produced, "
-                            "as with the bash script")
+                logger.info('Legacy (non-ORD) outputs %s in %s_summaries id %s are not produced, as with the bash script',
+                            legacy, runtype, summary.get('id'))
+
+
+def _gul_sampling_kwargs(bash_params):
+    """The sampling options gulmc and gulpy share: sample size, loss threshold, allocation rule and random generator."""
+    return {
+        'sample_size': int(bash_params['number_of_samples']),
+        'loss_threshold': float(bash_params['gul_threshold']),
+        'alloc_rule': int(bash_params['gul_alloc_rule']),
+        'random_generator': int(bash_params.get('gul_random_generator', 2)),
+    }
 
 
 def _gulmc_kwargs(bash_params):
     """``GulmcStage`` keyword arguments of the ``gulmc`` command ``get_getmodel_cmd`` writes."""
     return {
-        'sample_size': int(bash_params['number_of_samples']),
-        'loss_threshold': float(bash_params['gul_threshold']),
-        'alloc_rule': int(bash_params['gul_alloc_rule']),
+        **_gul_sampling_kwargs(bash_params),
         'debug': 0,
-        'random_generator': int(bash_params.get('gul_random_generator', 2)),
         'peril_filter': list(bash_params.get('peril_filter') or []),
         'effective_damageability': bool(bash_params.get('gulmc_effective_damageability')),
         'max_cached_vuln_cdf_size_MB': int(bash_params.get('gulmc_vuln_cache_size') or DEFAULT_VULN_CACHE_MB),
-        'model_df_engine': bash_params.get('model_df_engine') or 'oasis_data_manager.df_reader.reader.OasisPandasReader',
+        'model_df_engine': bash_params.get('model_df_engine') or DEFAULT_DF_ENGINE,
         'dynamic_footprint': bool(bash_params.get('dynamic_footprint')),
         'section_merge': bash_params.get('section_merge') or SECTION_MERGE_DEFAULT,
     }
@@ -318,13 +332,7 @@ def _modelpy_gulpy_kwargs(bash_params):
     modelpy = {}
     if bash_params.get('peril_filter'):
         modelpy['peril_filter'] = list(bash_params['peril_filter'])
-    gulpy = {
-        'random_generator': int(bash_params.get('gul_random_generator', 2)),
-        'sample_size': int(bash_params['number_of_samples']),
-        'loss_threshold': float(bash_params['gul_threshold']),
-        'alloc_rule': int(bash_params['gul_alloc_rule']),
-    }
-    return {'modelpy': modelpy, 'gulpy': gulpy}
+    return {'modelpy': modelpy, 'gulpy': _gul_sampling_kwargs(bash_params)}
 
 
 def _pla_kwargs(analysis_settings):
@@ -450,6 +458,17 @@ def _output_jobs(bash_params, analysis_settings, nodes, n_chunks):
     return jobs
 
 
+def _ri_final_output(bash_params, analysis_settings, n_ri):
+    """The renaming ``do_ri_final_output`` scripts once the output files are written.
+
+    The final inuring priority's files are written as ``ri_IP<n>_...``, then renamed ``ri_...``, or copied there when
+    ``ri_inuring_priorities`` also asks for that priority on its own.
+    """
+    output_dir = bash_params.get('output_dir', 'output/')
+    return [OutputRename(src=f'{output_dir}ri_{INTERMEDIATE_INURING_PRIORITY_PREFIX}{n_ri}_', dst=f'{output_dir}ri_',
+                         copy=n_ri in analysis_settings.get('ri_inuring_priorities', []))]
+
+
 def plan_from_bash_params(bash_params, run_dir=None):
     """Build the plan of the run ``genbash`` would script from ``bash_params``.
 
@@ -466,7 +485,7 @@ def plan_from_bash_params(bash_params, run_dir=None):
     """
     analysis_settings = bash_params['analysis_settings']
     run_dir = os.path.abspath(run_dir or bash_params.get('model_run_dir') or '.')
-    _check_supported(bash_params, analysis_settings, run_dir)
+    _check_supported(bash_params, analysis_settings)
 
     gul_output = bool(bash_params.get('gul_output'))
     il_output = bool(bash_params.get('il_output'))
@@ -491,17 +510,18 @@ def plan_from_bash_params(bash_params, run_dir=None):
     for i in range(1, n_ri + 1):
         fm.append({'name': 'ri', 'allocation_rule': int(bash_params['ri_alloc_rule']), 'static_path': os.path.join('input', f'RI_{i}'),
                    'gross': False, 'net': i < n_ri or i in ri_levels, **fm_common})
-    for i, step in enumerate(fm):
-        step['feeds_next'] = None if i + 1 == len(fm) else ('gross' if step['name'] == 'il' else 'net')
+    set_feeds_next(fm)
 
     nodes = []
     if gul_output:
-        nodes.append(_summary_node('gul', '', None, None, None, analysis_settings['gul_summaries'], work_dir, kat_dir, low_memory))
+        nodes.append(_summary_node('gul', '', step=None, output=None, static_path=None, summaries=analysis_settings['gul_summaries'],
+                                   work_dir=work_dir, kat_dir=kat_dir, low_memory=low_memory))
     if il_output:
-        nodes.append(_summary_node('il', '', 0, 'gross', None, analysis_settings['il_summaries'], work_dir, kat_dir, low_memory))
+        nodes.append(_summary_node('il', '', step=0, output='gross', static_path=None, summaries=analysis_settings['il_summaries'],
+                                   work_dir=work_dir, kat_dir=kat_dir, low_memory=low_memory))
     for level, text in ri_levels.items():
-        nodes.append(_summary_node('ri', text, level, 'net', os.path.join('input', f'RI_{level}'),
-                                   analysis_settings['ri_summaries'], work_dir, kat_dir, low_memory))
+        nodes.append(_summary_node('ri', text, step=level, output='net', static_path=os.path.join('input', f'RI_{level}'),
+                                   summaries=analysis_settings['ri_summaries'], work_dir=work_dir, kat_dir=kat_dir, low_memory=low_memory))
 
     spec = ChainSpec(run_dir=run_dir, gul=gul, fm=fm, summaries=nodes, pla=_pla_kwargs(analysis_settings), gul_engine=gul_engine)
     n_chunks = int(bash_params.get('max_process_id') or 1)
@@ -513,17 +533,6 @@ def plan_from_bash_params(bash_params, run_dir=None):
     return Plan(spec=spec, output_jobs=_output_jobs(bash_params, analysis_settings, nodes, n_chunks), n_chunks=n_chunks,
                 event_shuffle=bash_params.get('event_shuffle', EVE_DEFAULT_SHUFFLE), process_number=process_number,
                 output_renames=_ri_final_output(bash_params, analysis_settings, n_ri) if ri_output else [])
-
-
-def _ri_final_output(bash_params, analysis_settings, n_ri):
-    """The renaming ``do_ri_final_output`` scripts once the output files are written.
-
-    The final inuring priority's files are written as ``ri_IP<n>_...``, then renamed ``ri_...``, or copied there when
-    ``ri_inuring_priorities`` also asks for that priority on its own.
-    """
-    output_dir = bash_params.get('output_dir', 'output/')
-    return [OutputRename(src=f'{output_dir}ri_{INTERMEDIATE_INURING_PRIORITY_PREFIX}{n_ri}_', dst=f'{output_dir}ri_',
-                         copy=n_ri in analysis_settings.get('ri_inuring_priorities', []))]
 
 
 def _fifo(fifo_dir, runtype, k, consumer=''):
@@ -562,6 +571,7 @@ def _gul_command(spec, k, n_chunks, eve_flag):
 
 
 def _fm_command(step):
+    """``fmpy ...`` as ``get_fm_cmd`` writes it for one step."""
     argv = ['fmpy'] + (['-l'] if step.get('low_memory') else []) + (['--sort-output'] if step.get('sort_output') else [])
     argv.append(f"-a{step['allocation_rule']}")
     if step.get('step_policies'):

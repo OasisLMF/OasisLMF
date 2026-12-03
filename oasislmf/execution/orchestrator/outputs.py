@@ -9,19 +9,14 @@ job only its own ``work/<subfolder>/`` (where it also keeps its scratch files, `
 and none of them reads anything under ``output/`` but the summary-info files the analysis step writes. ALCT is
 written by the same aalpy run as its ALT. With join_summary_info, a job joins the summary info onto its own files
 once its tool is done, as bash does once every tool is done; no other job reads them. They can therefore run in
-any order and in parallel. ``check_independent`` verifies this for a
-list of jobs, so that a planner change that introduces a dependency fails loudly instead of racing.
+any order and in parallel. ``check_independent`` verifies this for a list of jobs, so that a planner change that
+introduces a dependency fails loudly instead of racing.
 
 In-process safety. The tools keep no state between calls in module globals (aalpy reads ``OASIS_AAL_MEMORY`` once
 at import, which a fresh interpreter does too), and their Numba kernels are pure functions, compiled once per
 process and cached on disk. What does leak is process-wide state:
 
-* logging: a tool's ``main`` runs under ``redirect_logging`` (``pytools.utils.pytool_logging``), which captures
-  warnings, re-levels the handlers of the loggers that exist when it starts, adds its log file to the ``oasislmf``
-  and ``py.warnings`` loggers, and on exit restores the loggers it recorded on entry. Loggers created during the call
-  (by a module the tool imports for the first time) are not among those, nor is anything the tool itself changes;
-  ``isolated_logging`` records the root logger and every logger before the call and puts back their levels,
-  handlers, propagation and ``disabled`` flags, and ``warnings.showwarning``;
+* logging: what a tool's ``redirect_logging`` leaves changed, ``isolated_logging`` puts back (see its docstring);
 * the working directory: set to the run directory for the call and restored afterwards, also on error.
 """
 import logging
@@ -179,8 +174,12 @@ def _logging_state():
 def isolated_logging():
     """Undo, on exit, whatever a ``redirect_logging``-decorated tool did to the logging configuration of the process.
 
-    Covers what ``pytool_logging``'s own restore does not: loggers created during the call, the root logger and
-    ``disabled`` flags; handlers added since entry are removed and closed.
+    ``redirect_logging`` (``pytools.utils.pytool_logging``) captures warnings, re-levels the handlers of the loggers
+    that exist when it starts, adds its log file to the ``oasislmf`` and ``py.warnings`` loggers, and on exit
+    restores the loggers it recorded on entry. Loggers created during the call (by a module the tool imports for the
+    first time) are not among those, nor is anything the tool itself changes. This records the root logger and every
+    logger before the call and puts back their levels, handlers, propagation and ``disabled`` flags, and
+    ``warnings.showwarning``; handlers added since entry are removed and closed.
     """
     state, handler_levels, showwarning = _logging_state()
     try:
@@ -234,7 +233,7 @@ def run_job(job, run_dir, index=None):
         raise JobError(f'output job {job_label(job)} failed: {type(exc).__name__}: {exc}', job=job, index=index) from exc
     finally:
         os.chdir(cwd)
-    return {'job': index, 'tool': job.tool, 'outputs': job_outputs(job), 'seconds': time.perf_counter() - t_start}
+    return {'job': index, 'tool': job.tool, 'outputs': job.outputs(), 'seconds': time.perf_counter() - t_start}
 
 
 def run_jobs(jobs, run_dir):

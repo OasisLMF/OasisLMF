@@ -10,7 +10,7 @@ orchestrator knows how many events are done (the pool's ``progress`` callback), 
 The platform also follows the run's two stages: each gul process sends ``{"gul_ready": 1}`` once it has loaded the
 model, and each output process ``{"outputs_complete": 1}`` when it finishes, against the ``gul_processes`` and
 ``outputs_total`` the runner announces. An orchestrated run has one pool rather than a gul process per partition, so
-it announces ``gul_processes`` 1 and one output per output job (``totals``), and sends ``gul_ready`` when the first
+it announces ``gul_processes`` 1 and one output per output job (``platform_totals``), and sends ``gul_ready`` when the first
 worker has built its chain and ``outputs_complete`` per job done (``milestone``).
 """
 import logging
@@ -23,6 +23,24 @@ from oasislmf.utils.rounded_tqdm import rounded_tqdm
 logger = logging.getLogger(__name__)
 
 BAR_DESCRIPTION = 'Gul events completed'
+
+
+def platform_totals(mode, n_output_jobs):
+    """The ``gul_processes`` and ``outputs_total`` the runner announces to the platform for an orchestrated run.
+
+    Args:
+        mode (str): ``all``, ``analysis`` or ``outputs``.
+        n_output_jobs (int): the output jobs the run makes, each sending one ``outputs_complete``.
+
+    Returns:
+        dict: ``gul_processes`` (1) when the run computes chunks, ``outputs_total`` when it runs the output jobs.
+    """
+    totals = {}
+    if mode in ('all', 'analysis'):
+        totals['gul_processes'] = 1
+    if mode in ('all', 'outputs'):
+        totals['outputs_total'] = n_output_jobs
+    return totals
 
 
 class ProgressReporter:
@@ -118,6 +136,7 @@ class ProgressReporter:
                 self._milestones.pop(0)
 
     def _loop(self):
+        """Send what is new every ``interval`` seconds until ``close``."""
         while not self._stop.wait(self.interval):
             self._send()
 
@@ -131,25 +150,6 @@ class ProgressReporter:
         if self._bar is not None:
             self._bar.close()
             self._bar = None
-
-    @staticmethod
-    def totals(plan, mode, n_output_jobs):
-        """The ``gul_processes`` and ``outputs_total`` the runner announces to the platform for an orchestrated run.
-
-        Args:
-            plan (Plan): the plan run.
-            mode (str): ``all``, ``analysis`` or ``outputs``.
-            n_output_jobs (int): the output jobs the run makes, each sending one ``outputs_complete``.
-
-        Returns:
-            dict: ``gul_processes`` (1) when the run computes chunks, ``outputs_total`` when it runs the output jobs.
-        """
-        totals = {}
-        if mode in ('all', 'analysis'):
-            totals['gul_processes'] = 1
-        if mode in ('all', 'outputs'):
-            totals['outputs_total'] = n_output_jobs
-        return totals
 
     def __enter__(self):
         return self

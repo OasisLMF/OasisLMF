@@ -27,17 +27,16 @@ import sys
 import numpy as np
 
 from oasislmf.execution.bash import bash_params as make_bash_params
-from oasislmf.pytools.getmodel.common import SECTION_MERGE_DEFAULT, SECTION_MERGE_OPTIONS
+from oasislmf.pytools.getmodel.common import DEFAULT_DF_ENGINE, SECTION_MERGE_DEFAULT, SECTION_MERGE_OPTIONS
 from oasislmf.utils.data import get_json
 
 from .chain import TAPS, build_chain_spec
 from .chunks import make_chunks, read_events
-from .kernel import EXECUTORS, get_executor
+from .kernel import EVENTS_FILE, EXECUTORS, get_executor
 from .outputs import jobs_for_chunks
 from .plan import Unsupported, plan_from_bash_params
 from .resources import MB, ResourceManager
 
-EVENTS_FILE = os.path.join('input', 'events.bin')
 RI_LAYERS_FILE = os.path.join('input', 'ri_layers.json')
 EXIT_UNSUPPORTED = 3
 
@@ -156,7 +155,7 @@ def build_parser():
     gul.add_argument('--peril-filter', nargs='+', default=[], help='ids of the perils to keep; all if empty')
     gul.add_argument('--random-generator', type=int, default=2,
                      help='0: numpy default (MT19937), 1: Latin Hypercube, 2: Latin Hypercube on Philox4x32-7. Default: 2')
-    gul.add_argument('--model-df-engine', default='oasis_data_manager.df_reader.reader.OasisPandasReader',
+    gul.add_argument('--model-df-engine', default=DEFAULT_DF_ENGINE,
                      help='engine used to load model dataframes')
     gul.add_argument('--dynamic-footprint', action='store_true', default=False, help='apply dynamic footprint logic')
     gul.add_argument('--section-merge', default=SECTION_MERGE_DEFAULT, choices=SECTION_MERGE_OPTIONS,
@@ -340,8 +339,7 @@ def main(argv=None):
         options['resource_manager'] = ResourceManager(args.workers, **manager_options)
     stats = executor.run_chunks(spec, chunks, out_dir, taps, args.workers, **options)
     if 'output_jobs' in options:
-        for rename in plan.output_renames:
-            rename.apply(spec.run_dir)
+        plan.apply_output_renames(spec.run_dir)
     logger.info("executor %s: %d events in %d chunks, %d output jobs, %.2f s (output jobs %.2f s)", args.executor, len(events),
                 n_chunks, len(stats.get('jobs', [])), stats.get('wall_seconds', 0.0), stats.get('output_seconds', 0.0))
     if args.stats_json:
