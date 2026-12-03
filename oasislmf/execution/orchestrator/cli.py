@@ -13,6 +13,9 @@ katpy/aalpy/lecpy output jobs write ``output/``, on the same executor (``--no-ou
 orchestrator does not support exits with status 3 and the reason::
 
     python -m oasislmf.execution.orchestrator.cli --executor pool --run-dir RUN --plan RUN/bash_params.json --workers 8
+
+A plan of one chunk of a distributed run (bash_params with a ``process_number``) is refused: run it with
+``oasislmf model generate-losses-chunk``, which lays out its work files as bash does.
 """
 import argparse
 import importlib
@@ -317,6 +320,9 @@ def main(argv=None):
             plan = load_plan(args)
         except Unsupported as exc:
             parser.exit(EXIT_UNSUPPORTED, f'{parser.prog}: unsupported by the orchestrator, run with bash: {exc.reason}\n')
+        if plan.process_number is not None:
+            parser.error(f'the plan is chunk {plan.process_number} of a distributed run (process_number), which this command '
+                         'does not run: use generate-losses-chunk')
         spec = plan.spec
         n_chunks = args.chunks or plan.n_chunks
     else:

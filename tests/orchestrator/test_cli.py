@@ -143,6 +143,15 @@ def test_plan_option_unsupported_exits_3(run_dir, recorded_runs, capsys):
     assert recorded_runs == []
 
 
+def test_plan_option_refuses_a_chunk_of_a_distributed_run(run_dir, recorded_runs, capsys):
+    params_file = write_bash_params(run_dir, process_number=2)
+    with pytest.raises(SystemExit) as info:
+        cli.main(['--plan', str(params_file), '--run-dir', str(run_dir)])
+    assert info.value.code == 2
+    assert 'the plan is chunk 2 of a distributed run (process_number)' in capsys.readouterr().err
+    assert recorded_runs == []
+
+
 def test_analysis_settings_option(tmp_path, run_dir, recorded_runs):
     settings = {**PLAN_SETTINGS, 'ri_output': True, 'ri_summaries': [{'id': 1, 'ord_output': {'elt_moment': True}}]}
     (run_dir / 'analysis_settings.json').write_text(json.dumps(settings))
