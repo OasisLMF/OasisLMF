@@ -124,7 +124,7 @@ class GenerateFiles(ComputationStep):
                  "complex model is generated with --disaggregation items instead of samples, because a gulcalc "
                  "that ignores the packing would understate every loss by the building count. A model normally "
                  "declares this once, in model_settings.json under computation_settings.boolean_parameters."},
-        {'name': 'model_custom_gulcalc', 'default': None,
+        {'name': 'model_custom_gulcalc', 'admin_only': True, 'default': None,
          'help': 'Custom gulcalc binary name. Declared here too so generation can tell a complex model from the '
                  'built-in pipeline when choosing how to represent buildings.'},
         {'name': 'model_package_dir', 'is_path': True, 'pre_exist': False,
@@ -139,7 +139,7 @@ class GenerateFiles(ComputationStep):
         {'name': 'lookup_complex_config'},
         {'name': 'write_ri_tree', 'default': False},
         {'name': 'write_chunksize', 'type': int, 'default': WRITE_CHUNKSIZE},
-        {'name': 'oasis_files_prefixes', 'default': OASIS_FILES_PREFIXES},
+        {'name': 'oasis_files_prefixes', 'admin_only': True, 'default': OASIS_FILES_PREFIXES},
         {'name': 'profile_loc', 'default': get_default_exposure_profile()},
         {'name': 'profile_acc', 'default': get_default_accounts_profile()},
         {'name': 'profile_fm_agg', 'default': get_default_fm_aggregation_profile()},

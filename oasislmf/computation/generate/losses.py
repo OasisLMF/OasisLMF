@@ -301,7 +301,7 @@ class GenerateLossesDir(GenerateLossesBase):
         # param is silently dropped, which would pre-build the structures of the engine that is not
         # going to run.
         {'name': 'gulmc', 'default': True, 'type': str2bool, 'const': True, 'nargs': '?', 'help': 'use full Monte Carlo gulcalc python version'},
-        {'name': 'model_custom_gulcalc', 'default': None, 'help': 'Custom gulcalc binary name to call in the model losses step'},
+        {'name': 'model_custom_gulcalc', 'admin_only': True, 'default': None, 'help': 'Custom gulcalc binary name to call in the model losses step'},
         # Needed here as well as in generation: the loss step is where a packed input set meets
         # the binary that has to read it, and the two steps can be configured separately.
         {'name': 'custom_gulcalc_supports_packing', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
@@ -558,7 +558,7 @@ class GenerateLossesPartial(GenerateLossesDir):
 
         # New vars for chunked loss generation
         {'name': 'analysis_settings', 'default': None},
-        {'name': 'script_fp', 'default': None},
+        {'name': 'script_fp', 'admin_only': True, 'default': None},
         {'name': 'process_number', 'default': None, 'type': int, 'help': 'Partition number to run, if not set then run all in a single script'},
         {'name': 'max_process_id', 'default': -1, 'type': int, 'help': 'Max number of loss chunks, defaults to `kernel_num_processes` if not set'},
         {'name': 'kernel_fifo_queue_dir', 'default': None, 'is_path': True, 'help': 'Override the path used for fifo processing'},
@@ -655,7 +655,7 @@ class GenerateLossesOutput(GenerateLossesDir):
 
         # New vars for chunked loss generation
         {'name': 'analysis_settings', 'default': None},
-        {'name': 'script_fp', 'default': None},
+        {'name': 'script_fp', 'admin_only': True, 'default': None},
         {'name': 'remove_working_file', 'default': False, 'help': 'Delete files in the "work/" dir onces outputs have completed'},
         {'name': 'max_process_id', 'default': -1, 'type': int, 'help': 'Max number of loss chunks, defaults to `kernel_num_processes` if not set'},
         {'name': 'resource_monitor_interval', 'default': 1.0, 'type': float,
@@ -978,7 +978,7 @@ def _encode_sidx(building, local_sidx, sample_size):
 class GenerateLossesDeterministic(ComputationStep):
     step_params = [
         {'name': 'oasis_files_dir', 'is_path': True, 'pre_exist': True},
-        {'name': 'output_dir', 'default': None},
+        {'name': 'output_dir', 'admin_only': True, 'default': None},
         {'name': 'include_loss_factor', 'default': True},
         {'name': 'loss_factor', 'default': [1.0]},
         {'name': 'net_ri', 'default': False},
