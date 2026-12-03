@@ -59,7 +59,7 @@ from oasislmf.pytools.common.run_types import (RUNTYPE_GROUNDUP_LOSS, RUNTYPE_IN
 from oasislmf.pytools.rlcombine.reader import SENTINEL_SUMMARY_ID
 from oasislmf.utils.defaults import SUMMARY_OUTPUT
 
-# the manager's logger, so the summarypy log reads exactly as it did before the stage was split out of run
+# summarypy's logger name: the stage runs summarypy's event loop, so its records belong in summarypy's log.
 logger = logging.getLogger('oasislmf.pytools.summary.manager')
 
 STREAM_TYPE_ERROR = "unsupported stream type {stream_type}, {agg_type}"
@@ -72,7 +72,7 @@ summary_id_dtype, summary_id_dtype_size = def_to_type_and_size('summary_id')
 
 SPECIAL_SIDX_COUNT = 6  # 0 is included as a special sidx
 SUMMARY_HEADER_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + SPECIAL_SIDX_COUNT * (loss_pair_size)
-SUMMARY_META_SIZE = SUMMARY_STREAM_HEADER_SIZE  # (stream_type, sample size , summary_set_id)
+SUMMARY_META_SIZE = SUMMARY_STREAM_HEADER_SIZE
 SIDX_LOSS_WRITE_SIZE = 2 * (loss_pair_size)
 SENTINEL_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + loss_pair_size
 
@@ -333,11 +333,8 @@ def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id,
                     raise ValueError('summarypy: item_id', item_id, 'has no summaryxref row for summary set index', summary_set_index)
                 loss_index[summary_set_index] = nb_oasis_int(summary_set_index_to_loss_ptr[summary_set_index]
                                                              + item_id_to_summary_id[item_id, summary_set_index] - 1)
-                # print(summary_set_index_to_loss_ptr[summary_set_index], item_id_to_summary_id[item_id, summary_set_index])
-                # print('new_risk', event_id, item_id, new_risk)
-                # print('loss_index[summary_set_index]', loss_index[summary_set_index])
-                # print('loss_summary[loss_index[summary_set_index], NUMBER_OF_AFFECTED_RISK_IDX]', loss_summary[loss_index[summary_set_index], -4])
-                if loss_summary[loss_index[summary_set_index], NUMBER_OF_AFFECTED_RISK_IDX] == 0:  # we use sidx 0 to check if this summary_id has already been seen
+                # sidx 0 tells whether this summary_id has already been seen
+                if loss_summary[loss_index[summary_set_index], NUMBER_OF_AFFECTED_RISK_IDX] == 0:
                     present_summary_id[summary_set_index_to_present_loss_ptr_end[summary_set_index]
                                        ] = item_id_to_summary_id[item_id, summary_set_index]
                     summary_set_index_to_present_loss_ptr_end[summary_set_index] += 1
@@ -591,6 +588,12 @@ def get_summary_xref_info(summary_xref, summary_sets_id, summary_set_id_to_summa
     return summary_set_index_to_loss_ptr, item_id_to_summary_id
 
 
+def defined_summary_set_ids(summary_set_id_to_summary_set_index):
+    """The summary set ids defined in summaryxref, from ``summary_set_id -> summary_set_index``."""
+    return [summary_set_id for summary_set_id, summary_set_index in enumerate(summary_set_id_to_summary_set_index)
+            if summary_set_index != null_index]
+
+
 class SummaryStage:
     """One summarypy step (one run type), set up once and fed events in memory.
 
@@ -627,14 +630,10 @@ class SummaryStage:
         (summary_info, summary_set_id_to_summary_set_index, summary_set_index_to_loss_ptr, item_id_to_summary_id,
          item_id_to_risks_i, risk_i_to_n_buildings) = load_summary_object(static_path, run_type)
 
-        invalid_summary_sets_id = []
-        for summary_set_id in summary_sets_id:
-            if summary_set_id < 1 or summary_set_id >= summary_set_id_to_summary_set_index.shape[0] or summary_set_id_to_summary_set_index[summary_set_id] == null_index:
-                invalid_summary_sets_id.append(summary_set_id)
+        defined = defined_summary_set_ids(summary_set_id_to_summary_set_index)
+        invalid_summary_sets_id = [summary_set_id for summary_set_id in summary_sets_id if summary_set_id < 1 or summary_set_id not in defined]
         if invalid_summary_sets_id:
-            raise ValueError(
-                f'summary_set_ids {invalid_summary_sets_id} not found in summaryxref available summary_set_id '
-                f'{[summary_set_id for summary_set_id, summary_set_index in enumerate(summary_set_id_to_summary_set_index) if summary_set_index != null_index]}')
+            raise ValueError(f'summary_set_ids {invalid_summary_sets_id} not found in summaryxref available summary_set_id {defined}')
 
         self.len_sample = len_sample
         """np.int32: the sample count of the input and output streams."""
@@ -696,8 +695,9 @@ class SummaryStage:
             outs (dict): summary_set_id -> sink for the binary summary stream of that set, for every set.
             idx_outs (dict, optional): summary_set_id -> sink for the ``.idx`` records of that set; required
                 when the stage was built with ``low_memory``, ignored otherwise.
-            row_writers (dict, optional): summary_set_id -> ``manager.SummaryRowWriter``; when given, each set
-                is written as SELT rows instead of a binary stream and ``outs`` is ignored.
+            row_writers (dict, optional): summary_set_id -> row writer (an object with ``rows``, ``row_i`` and
+                ``flush()``, such as ``manager.SummaryRowWriter``); when given, each set is written as SELT rows
+                instead of a binary stream and ``outs`` is ignored.
         """
         self.process_events(self.reader.read_block(block), outs, idx_outs, row_writers)
 
@@ -712,7 +712,7 @@ class SummaryStage:
             events: iterator of event ids loaded by ``self.reader``.
             outs (dict): summary_set_id -> sink for the binary summary stream of that set.
             idx_outs (dict, optional): summary_set_id -> sink for the ``.idx`` records (``low_memory``).
-            row_writers (dict, optional): summary_set_id -> ``manager.SummaryRowWriter`` for csv/parquet output.
+            row_writers (dict, optional): summary_set_id -> row writer (see ``process_block``) for csv/parquet output.
         """
         if row_writers is None:
             if outs is None:
@@ -807,10 +807,10 @@ class SummaryStage:
         self.event_id = None
 
     def close(self):
-        """Release nothing: the stage holds only memory. Present for the stage contract."""
+        """Nothing to release: the stage holds only memory."""
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc, tb):
         self.close()

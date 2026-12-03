@@ -3,6 +3,9 @@
 ``GulmcStage`` holds everything the ``gulmc`` command builds before its event loop and runs the
 loop body for one event on demand. ``oasislmf.pytools.gulmc.manager.run`` (the ``gulmc`` command)
 is built on it: it reads event ids from its input stream and hands each to ``process_event``.
+
+``manager`` imports this module, so it is imported here as a module (``gulmc_manager``) and its names are
+looked up at call time, which works whichever of the two is imported first.
 """
 import atexit
 import json
@@ -18,6 +21,7 @@ from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STR
                                                   check_packed_item_fits, check_packing_supported,
                                                   max_emitted_blocks, stream_header)
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
+from oasislmf.pytools.getmodel.common import DEFAULT_DF_ENGINE
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.gul.common import NUM_IDX
 from oasislmf.pytools.gul.core import HERMITE_TERMS
@@ -32,7 +36,7 @@ from oasislmf.pytools.gulmc.common import (NP_BASE_ARRAY_SIZE,
 from oasislmf.pytools.gulmc.structure import (gulmc_structure_exists, load_gulmc_structure, build_structures,
                                               dynamic_footprint_path)
 
-# the manager's logger, so the gulmc log reads exactly as it did before the stage was split out of run
+# gulmc's logger name: the stage runs gulmc's event loop, so its records belong in gulmc's log.
 logger = logging.getLogger('oasislmf.pytools.gulmc.manager')
 
 
@@ -86,7 +90,7 @@ class GulmcStage:
     def __init__(self, run_dir, sample_size, loss_threshold, alloc_rule, debug, random_generator,
                  ignore_file_type=(), peril_filter=(), data_server=None, ignore_correlation=False,
                  ignore_haz_correlation=False, effective_damageability=False,
-                 max_cached_vuln_cdf_size_MB=200, model_df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
+                 max_cached_vuln_cdf_size_MB=200, model_df_engine=DEFAULT_DF_ENGINE,
                  dynamic_footprint=False, section_merge=None):
         ignore_file_type = set(ignore_file_type)
 
@@ -115,24 +119,8 @@ class GulmcStage:
                max_cached_vuln_cdf_size_MB, model_df_engine, dynamic_footprint, section_merge):
         """Build the structures, footprint, random generator state and buffers the event loop uses.
 
-        Args:
-            stack (ExitStack): receives the resources the stage holds until ``close``.
-            run_dir (str): as for the constructor.
-            sample_size (int): as for the constructor.
-            loss_threshold (float): as for the constructor.
-            alloc_rule (int): as for the constructor.
-            debug (int): as for the constructor.
-            random_generator (int): as for the constructor.
-            ignore_file_type (set(str)): as for the constructor, as a set.
-            peril_filter (Iterable[int]): as for the constructor.
-            data_server (bool): as for the constructor.
-            ignore_correlation (bool): as for the constructor.
-            ignore_haz_correlation (bool): as for the constructor.
-            effective_damageability (bool): as for the constructor.
-            max_cached_vuln_cdf_size_MB (int): as for the constructor.
-            model_df_engine (str): as for the constructor.
-            dynamic_footprint (bool): as for the constructor.
-            section_merge (str or None): as for the constructor.
+        The arguments are the constructor's (``ignore_file_type`` as a set), and ``stack``, which receives the
+        resources the stage holds until ``close``.
         """
         # --- load or build read-only structures --------------------------------
         # the dynamic footprint's hazard is memory-mapped when create_gulmc_structure saved it
@@ -625,5 +613,5 @@ class GulmcStage:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type, exc, tb):
         self.close()

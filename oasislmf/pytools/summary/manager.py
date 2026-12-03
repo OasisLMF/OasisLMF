@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from oasislmf.pytools.common.data import write_ndarray_to_fmt_csv
 from oasislmf.pytools.common.event_stream import init_streams_in, stream_header
 from oasislmf.pytools.common.stage import StreamSink
+# The run types and the stage's names below stay importable from summary.manager, where other modules and model code import them.
 from oasislmf.pytools.common.run_types import (RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_GROSS_LOSS,  # noqa: F401
                                                RUNTYPE_REINSURANCE_LOSS)
 from oasislmf.pytools.elt.data import SELT_dtype, SELT_fmt, SELT_headers, VALID_EXT

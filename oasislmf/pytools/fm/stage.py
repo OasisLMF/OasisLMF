@@ -23,7 +23,7 @@ from .compute_sparse import load_net_value
 from .financial_structure import load_financial_structure
 from .stream_sparse import FMReader, EventWriterSparse, EventWriterOrderedOutputSparse
 
-# the manager's logger, so the fmpy log reads exactly as it did before the stage was split out of run
+# fmpy's logger name: the stage runs fmpy's event loop, so its records belong in fmpy's log.
 logger = logging.getLogger('oasislmf.pytools.fm.manager')
 
 STREAM_TYPE_ERROR = 'unsupported stream_type {stream_type} (most probable cause is that the up stream data are incorrect)'
@@ -115,6 +115,7 @@ class FmStage:
             raise
 
     def _setup(self, max_sidx_val, allocation_rule, static_path, low_memory, sort_output):
+        """Load the financial structure and allocate the computation arrays, reader and writer."""
         compute_info, nodes_array, node_parents_array, node_profiles_array, output_array, fm_profile = load_financial_structure(
             allocation_rule, static_path)
 
@@ -286,7 +287,7 @@ class FmStage:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc, tb):
         if exc_type is not None:
             self._failed = True
         self.close()

@@ -8,6 +8,9 @@ hands each event to ``process_cdf_event``.
 ``ModelpyGulpyStage`` chains a ``ModelpyStage`` and a ``GulpyStage`` in one process: for each event id it
 computes the event's CDF records into an in-memory block, reads the block as gulpy reads its stream, and
 writes the ground up losses. It has the interface of ``GulmcStage``, so a chain can use either.
+
+``manager`` imports this module, so it is imported here as a module (``gul_manager``) and its names are
+looked up at call time, which works whichever of the two is imported first.
 """
 import logging
 
@@ -27,7 +30,7 @@ from oasislmf.pytools.gul.core import HERMITE_TERMS
 from oasislmf.pytools.gul.io import read_getmodel_block
 from oasislmf.pytools.gul.random import cdf_min, generate_correlated_hash_vector, get_random_generator, inv_factor, norm_factor, x_min
 
-# the manager's logger, so the gulpy log reads exactly as it did before the stage was split out of run
+# gulpy's logger name: the stage runs gulpy's event loop, so its records belong in gulpy's log.
 logger = logging.getLogger('oasislmf.pytools.gul.manager')
 
 
@@ -37,8 +40,9 @@ class GulpyStage:
     The constructor does everything the ``gulpy`` command does before its first event: it loads or builds the
     structures, checks the building packing, sets up the random generator and correlation, and allocates the
     reusable buffers. ``process_cdf_event`` computes one event, as read from the getmodel stream by
-    ``read_getmodel_stream`` (given the stage's arrays) or from an in-memory block by ``read_block``, and writes exactly the bytes ``gulpy`` writes
-    for it. ``header`` is the stream header ``gulpy`` writes before its first event.
+    ``read_getmodel_stream`` (given the stage's arrays) or from an in-memory block by ``read_block``, and
+    writes exactly the bytes ``gulpy`` writes for it. ``header`` is the stream header ``gulpy`` writes before
+    its first event.
 
     The defaults are those of the ``gulpy`` command line.
 
@@ -260,12 +264,12 @@ class GulpyStage:
         logger.info(f"event {event_id} DONE")
 
     def close(self):
-        """Nothing to release: the stage holds no file or connection."""
+        """Nothing to release: the stage holds only memory."""
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type, exc, tb):
         self.close()
 
 
@@ -330,5 +334,5 @@ class ModelpyGulpyStage:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type, exc, tb):
         self.close()

@@ -9,6 +9,15 @@ import numpy as np
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY, write_mv_to_stream
 
 
+def as_int8(data):
+    """Return ``data`` as a 1-D C-contiguous ``int8`` array (a copy only when ``data`` is not contiguous)."""
+    if not isinstance(data, np.ndarray):
+        data = np.asarray(memoryview(data))
+    if not data.flags.c_contiguous:
+        data = np.ascontiguousarray(data)
+    return data.reshape(-1).view(np.int8)
+
+
 class EventBlock:
     """Growable byte buffer holding whole events.
 
@@ -33,15 +42,6 @@ class EventBlock:
         """int: number of bytes the block can hold before it grows."""
         return self._buf.shape[0]
 
-    @staticmethod
-    def _as_bytes(data):
-        """Return ``data`` as a 1-D C-contiguous ``int8`` array (a copy only when ``data`` is not contiguous)."""
-        if not isinstance(data, np.ndarray):
-            data = np.asarray(memoryview(data))
-        if not data.flags.c_contiguous:
-            data = np.ascontiguousarray(data)
-        return data.reshape(-1).view(np.int8)
-
     def _reserve(self, needed):
         """Grow the buffer, by doubling, until it holds at least ``needed`` bytes."""
         capacity = self._buf.shape[0]
@@ -63,7 +63,7 @@ class EventBlock:
         Returns:
             int: the number of bytes appended.
         """
-        src = self._as_bytes(data)
+        src = as_int8(data)
         n = src.shape[0]
         if n:
             end = self.size + n
@@ -102,6 +102,12 @@ class StreamSink:
     """
 
     def __init__(self, stream):
+        """Wrap a stream.
+
+        Args:
+            stream: a binary stream with a file descriptor (stdout, a pipe, a fifo or a file), as
+                ``write_mv_to_stream`` needs.
+        """
         self.stream = stream
 
     def write(self, data):
@@ -114,6 +120,6 @@ class StreamSink:
         Returns:
             int: the number of bytes written.
         """
-        src = EventBlock._as_bytes(data)
+        src = as_int8(data)
         write_mv_to_stream(self.stream, src, src.shape[0])
         return src.shape[0]

@@ -3,7 +3,7 @@ import logging
 from contextlib import ExitStack
 
 from .financial_structure import create_financial_structure
-from .stage import FmStage, resolve_allocation_rule, _dump_fm_profile  # noqa: F401
+from .stage import FmStage, resolve_allocation_rule
 from oasislmf.pytools.common.stage import StreamSink
 from oasislmf.pytools.utils import redirect_logging
 from oasislmf.pytools.common.event_stream import init_streams_in, stream_header
@@ -23,8 +23,8 @@ def run(create_financial_structure_files, **kwargs):
 def run_synchronous(allocation_rule, files_in, files_out, net_loss, storage_method, **kwargs):
     """Run fmpy over ``files_in`` (stdin if None), see ``run_synchronous_sparse`` for the outputs.
 
-    ``resolve_allocation_rule`` is called only for its check, so that net loss with allocation rule 0 fails before
-    any input is read, as it always has; its result is not needed, since ``FmStage`` resolves the rule itself.
+    ``resolve_allocation_rule`` is called for its check only, so that net loss with allocation rule 0 fails before
+    any input is read; ``FmStage`` resolves the rule itself.
     """
     resolve_allocation_rule(allocation_rule, net_loss is not None)
 
@@ -69,14 +69,14 @@ def run_synchronous_sparse(input_header, allocation_rule, static_path, streams_i
         storage_method (str): only 'sparse' is supported.
         **kwargs: remaining fmpy options, unused.
     """
-    if net_loss is None:  # stream out need to provide gross loss
+    # path False: output not written; None: stdout.
+    if net_loss is None:
         gross_path, net_path = files_out, False
-    elif net_loss == '':  # stream out need to provide net_loss instead of gross loss
+    elif net_loss == '':
         gross_path, net_path = False, files_out
-    elif net_loss == '-':  # double stream out, net_loss written to stdout
-        # gross loss written out only if files_out path given
+    elif net_loss == '-':
         gross_path, net_path = (False if files_out is None else files_out), None
-    else:  # double stream out, net_loss is the extra path to write the net to
+    else:
         gross_path, net_path = files_out, net_loss
 
     stage = stack.enter_context(FmStage(input_header, allocation_rule, static_path,

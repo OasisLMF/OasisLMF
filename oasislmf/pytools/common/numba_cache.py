@@ -36,6 +36,7 @@ def _index_file_lock(index_path):
     with open(f'{index_path}.lock', 'a+b') as lock_file:
         if os.name == 'nt':
             lock_file.seek(0)
+            # LK_LOCK gives up after 10 one-second retries; loop to block as flock does.
             while True:
                 try:
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)

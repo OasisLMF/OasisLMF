@@ -87,12 +87,11 @@ def redirect_logging(exec_name, log_dir='./log'):
     """
     def inner(func):
         def wrapper(*args, **kwargs):
-            with pytool_logging(exec_name, log_dir, kwargs.get('logging_level', None)) as logger:
+            with pytool_logging(exec_name, log_dir, kwargs.get('logging_level')) as logger:
                 try:
                     logger.info(kwargs)
                     logger.info('starting process')
 
-                    # Run the wrapped function
                     retval = func(*args, **kwargs)
                     logger.info('finishing process')
                     return retval
@@ -130,10 +129,7 @@ def pytool_logging(exec_name, log_dir='./log', log_level=None):
     lock_cache_saves_if_requested()
     _tmp_dir = tempfile.mkdtemp(prefix=f'oasis_{exec_name}_', dir=os.environ.get('OASIS_TMPDIR')) \
         if os.environ.get('OASIS_PYTEST_REDIRECT_LOGS') else None
-    # OASIS_PYTOOLS_LOG_DIR lets the invoking bash script isolate each
-    # chunk's pytool logs into its own directory (e.g. log/<process_number>)
-    # instead of every concurrently-running chunk sharing the same flat
-    # './log', which is what `log_dir` would otherwise always resolve to.
+    # OASIS_PYTOOLS_LOG_DIR lets each chunk's bash script isolate its pytool logs in log/<process_number>.
     _log_dir = _tmp_dir or os.environ.get('OASIS_PYTOOLS_LOG_DIR') or log_dir
     os.makedirs(_log_dir, exist_ok=True)
     logging_config = list(logging.root.manager.loggerDict.keys())
@@ -144,7 +140,6 @@ def pytool_logging(exec_name, log_dir='./log', log_level=None):
     log_file = f'{exec_name}_{os.getpid()}_{uuid.uuid4()}.log'
 
     log_level = os.environ.get('OASIS_PYTOOLS_LOG_LEVEL', log_level)
-    # convert to int representation
     if isinstance(log_level, str):
         if log_level.isdigit():
             log_level = int(log_level)
@@ -154,33 +149,30 @@ def pytool_logging(exec_name, log_dir='./log', log_level=None):
 
     log_level = logging.WARNING if log_level is None else log_level
 
-    childFileHandler = logging.FileHandler(os.path.join(_log_dir, log_file))
-    childFileHandler.setLevel(log_level)
-    childFileHandler.setFormatter(formatter)
+    child_handler = logging.FileHandler(os.path.join(_log_dir, log_file))
+    child_handler.setLevel(log_level)
+    child_handler.setFormatter(formatter)
 
-    rootFileHandler = logging.FileHandler(os.path.join(_log_dir, log_file))
-    rootFileHandler.setLevel(logging.INFO)
-    rootFileHandler.setFormatter(formatter)
+    root_handler = logging.FileHandler(os.path.join(_log_dir, log_file))
+    root_handler.setLevel(logging.INFO)
+    root_handler.setFormatter(formatter)
 
-    # Set all logger handlers to level ERROR
     for lg_name in logging_config:
-        logging_set_handlers(lg_name, childFileHandler, log_level)
+        logging_set_handlers(lg_name, child_handler, log_level)
 
-    # Set root oasislmf logger to INFO
     logger = logging.getLogger('oasislmf')
     logger.setLevel(logging.INFO)
-    logger.addHandler(rootFileHandler)
+    logger.addHandler(root_handler)
 
-    # Set warning log handler if not in debug
     warn_logger = logging.getLogger('py.warnings')
-    warn_logger.addHandler(rootFileHandler)
+    warn_logger.addHandler(root_handler)
 
     try:
         yield logger
     finally:
         logging_restore(logging_state)
-        childFileHandler.close()
-        rootFileHandler.close()
+        child_handler.close()
+        root_handler.close()
         if warnings.showwarning is not previous_showwarning:
             logging.captureWarnings(False)
         if _tmp_dir:

@@ -43,6 +43,7 @@ class PlaStage:
             self.items_amps = read_amplifications(os.path.join(run_dir, input_path))
             self.plafactors = get_post_loss_amplification_factors(model_storage, secondary_factor)
             self._kernel = read_buffer
+        # As plapy: the factor of a loss with no factor of its own, the uniform factor unless that is 0.
         self.default_factor = 1.0 if uniform_factor == 0.0 else uniform_factor
         self._cursor = np.empty(1, dtype='i4')
 

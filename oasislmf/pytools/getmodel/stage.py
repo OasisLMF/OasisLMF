@@ -3,6 +3,9 @@
 ``ModelpyStage`` holds everything the ``modelpy`` command builds before its event loop and runs the
 loop body for one event on demand. ``oasislmf.pytools.getmodel.manager.run`` (the ``modelpy``
 command) is built on it: it reads event ids from its input stream and hands each to ``process_event``.
+
+``manager`` imports this module, so it is imported here as a module (``getmodel_manager``) and its names are
+looked up at call time, which works whichever of the two is imported first.
 """
 import atexit
 import logging
@@ -15,13 +18,13 @@ from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel import manager as getmodel_manager
+from oasislmf.pytools.getmodel.common import DEFAULT_DF_ENGINE
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.getmodel import structure as getmodel_structure
 
-# the manager's logger, so the modelpy log reads exactly as it did before the stage was split out of run
+# modelpy's logger name: the stage runs modelpy's event loop, so its records belong in modelpy's log.
 logger = logging.getLogger('oasislmf.pytools.getmodel.manager')
 
-DEFAULT_DF_ENGINE = "oasis_data_manager.df_reader.reader.OasisPandasReader"
 CDF_STREAM_HEADER = np.uint32(1).tobytes()
 
 
@@ -92,7 +95,7 @@ class ModelpyStage:
                                areaperil_ids=list(unique_areaperil_ids)))
 
             if data_server:
-                num_intensity_bins: int = FootprintLayerClient.get_number_of_intensity_bins()
+                num_intensity_bins = FootprintLayerClient.get_number_of_intensity_bins()
                 logger.info(f"got {num_intensity_bins} intensity bins from server")
             self.num_intensity_bins = num_intensity_bins
 
@@ -146,5 +149,5 @@ class ModelpyStage:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type, exc, tb):
         self.close()

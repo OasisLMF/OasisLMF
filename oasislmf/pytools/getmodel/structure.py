@@ -6,6 +6,10 @@ Follows the same pattern as ``oasislmf.pytools.gulmc.structure``:
   - ``load_getmodel_structure`` memory-maps them via ``np.load(mmap_mode='r')``,
     allowing multiple modelpy processes to share physical memory pages through
     the OS page cache.
+
+``manager`` imports this module (through ``stage``), so it is imported here as a module
+(``getmodel_manager``) and its names are looked up at call time, which works whichever of the
+modules is imported first.
 """
 import logging
 import os

@@ -795,7 +795,7 @@ class EventReader:
         yield_event = True
         while yield_event:
             try:
-                cursor, event_id, item_id, yield_event = self.read_buffer(byte_mv, cursor, valid_buff, 0, 0, file_idx=0)
+                cursor, event_id, _item_id, yield_event = self.read_buffer(byte_mv, cursor, valid_buff, 0, 0, file_idx=0)
                 if event_id:
                     self.item_exit()
             except Exception as e:
