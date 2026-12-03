@@ -33,10 +33,11 @@ or shrinks the pool from measured memory and CPU, never above ``n_workers``; its
 events are split into ``max_process_id`` chunks as bash's partitions, so the files are bash's whatever the pool size;
 ``chunk_factor`` splits a whole run more finely.
 
-Progress is reported while the chunks run as ``gulmc --socket-server`` reports it in the script: pings to the platform
-when bash_params has an ``analysis_pk``, else the local progress bar (``progress.ProgressReporter``). With a platform
-target configured, the run also announces its ``gul_processes`` and ``outputs_total`` and sends ``gul_ready`` and one
-``outputs_complete`` per output job, as the script's tools do.
+Progress is reported while the chunks run as ``gulmc --socket-server`` reports it in the script
+(``progress.ProgressReporter``): pings to the platform when bash_params has an ``analysis_pk`` and a platform target
+is configured (``platform_progress_configured``), the local progress bar when it has a ``socket_server_size``, else
+nothing. With a platform target configured, the run also announces its ``gul_processes`` and ``outputs_total`` and
+sends ``gul_ready`` and one ``outputs_complete`` per output job, as the script's tools do.
 """
 import fnmatch
 import glob
@@ -271,7 +272,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
     if monitor is not None:
         monitor.start(os.getpid())
     try:
-        with ProgressReporter(analysis_pk=analysis_pk if run_chunks or platform else None, bar_total=bar_total) as reporter:
+        with ProgressReporter(analysis_pk=analysis_pk if platform else None, bar_total=bar_total) as reporter:
             options['progress'] = lambda done, _total: reporter.update(done)
             if platform:
                 options['milestone'] = reporter.milestone

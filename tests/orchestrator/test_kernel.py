@@ -177,6 +177,44 @@ def run_fake(run_dir, monkeypatch, executor, params, mode='analysis', process_nu
     return kernel.run_plan(fake_plan(run_dir, process_number=process_number), params, mode, 'log', 'run_kernel.sh')
 
 
+PLATFORM_ENV = ('OASIS_ANALYSIS_STATUS_URL', 'OASIS_WEBSOCKET_URL', 'OASIS_WEBSOCKET_PORT')
+
+
+@pytest.fixture
+def pings(monkeypatch):
+    """Messages ``oasis_ping`` would send, from the kernel and the progress reporter; no platform target configured."""
+    sent = []
+    for name in PLATFORM_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for target in ('oasislmf.execution.orchestrator.kernel.oasis_ping', 'oasislmf.execution.orchestrator.progress.oasis_ping'):
+        monkeypatch.setattr(target, lambda data: sent.append(dict(data)) or True)
+    return sent
+
+
+class ProgressExecutor(FakeExecutor):
+    """Reports every event done and one milestone, as the pool does when it is given the callbacks."""
+
+    def run_chunks(self, spec, chunks, out_dir, taps, n_workers, **options):
+        n_events = sum(len(c) for c in chunks)
+        options['progress'](n_events, n_events)
+        if 'milestone' in options:
+            options['milestone']('gul_ready')
+        return super().run_chunks(spec, chunks, out_dir, taps, n_workers, **options)
+
+
+@pytest.mark.parametrize('platform', [False, True])
+def test_run_plan_pings_only_with_a_platform_target(run_dir, monkeypatch, pings, platform):
+    if platform:
+        monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
+    executor = ProgressExecutor()
+    run_fake(run_dir, monkeypatch, executor, {'analysis_pk': 7}, mode='all')
+    if platform:
+        assert pings == [{'analysis_pk': 7, 'gul_processes': 1, 'outputs_total': 0}, {'events_complete': 4, 'analysis_pk': 7},
+                         {'gul_ready': 1, 'analysis_pk': 7}]
+    else:
+        assert pings == [] and 'milestone' not in executor.options
+
+
 def test_run_plan_stderr_guard_appends_worker_stderr(run_dir, monkeypatch):
     executor = FakeExecutor(stderr=['/a.py:1: UserWarning: w\n', '', 'x.py:2: FutureWarning: f\n'])
     run_fake(run_dir, monkeypatch, executor, {})
@@ -410,9 +448,8 @@ def run_chunked(full_kernel_run, path, chunk_engines, outputs_orchestrator, remo
     return run
 
 
-def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchestrated_whole_run, tmp_path, monkeypatch):
-    pinged = []
-    monkeypatch.setattr('oasislmf.execution.orchestrator.progress.oasis_ping', lambda data: pinged.append(data) or True)
+def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchestrated_whole_run, tmp_path, monkeypatch, pings):
+    monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
     run = run_chunked(full_kernel_run, tmp_path / 'run', [True, True], outputs_orchestrator=True, remove_working_files=True)
     report = output_report(orchestrated_whole_run, run)
     assert report.ok, report.summary()
@@ -421,12 +458,11 @@ def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchest
         assert (run / 'log' / str(k) / kernel.RUN_LOG).is_file()
         assert (run / 'log' / str(k) / kernel.STDERR_LOG).read_text() == ''
     assert os.listdir(run / 'work') == []
-    assert sum(p['events_complete'] for p in pinged) == len(read_events(str(full_kernel_run / 'input' / 'events.bin')))
+    assert sum(p.get('events_complete', 0) for p in pings) == len(read_events(str(full_kernel_run / 'input' / 'events.bin')))
 
 
-def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kernel_run, bash_whole_run, tmp_path, monkeypatch):
-    pinged = []
-    monkeypatch.setattr('oasislmf.execution.orchestrator.progress.oasis_ping', lambda data: pinged.append(data) or True)
+def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kernel_run, bash_whole_run, tmp_path, monkeypatch, pings):
+    monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
     run_a = run_chunked(full_kernel_run, tmp_path / 'a', [False, True], outputs_orchestrator=True, remove_working_files=False)
     run_b = run_chunked(full_kernel_run, tmp_path / 'b', [True, False], outputs_orchestrator=False, remove_working_files=True)
 
@@ -447,8 +483,8 @@ def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kerne
 
     events = read_events(str(full_kernel_run / 'input' / 'events.bin'))
     chunks = make_chunks(events, K)
-    assert {p['analysis_pk'] for p in pinged} == {7}
-    assert sum(p['events_complete'] for p in pinged) == len(chunks[0]) + len(chunks[1])
+    assert {p['analysis_pk'] for p in pings} == {7}
+    assert sum(p.get('events_complete', 0) for p in pings) == len(chunks[0]) + len(chunks[1])
 
 
 @pytest.mark.requires_bash
