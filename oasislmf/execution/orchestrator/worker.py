@@ -45,8 +45,8 @@ import time
 import traceback
 from multiprocessing.connection import Client
 
+from oasislmf.pytools.common.numba_cache import lock_cache_saves
 from oasislmf.pytools.utils import pytool_logging
-from oasislmf.warmup import lock_cache_saves
 
 from .chain import Chain, ChainSpec, import_factories
 from .chunks import ChunkWriter

@@ -1055,5 +1055,7 @@ Main brought four changes that the stages and the planner had to follow.
   different variants of `merge_plt_data` / `merge_elt_data` (lists of memory maps, or with an
   ndarray for an empty file) and could save them under the same `.nbc` name, leaving the index
   pointing at the wrong code (the intermittent Windows "can't unbox array" failure). Each worker
-  calls `warmup.lock_cache_saves()`, which holds a lock file next to the function's index while
-  Numba saves.
+  calls `lock_cache_saves()` (`pytools/common/numba_cache.py`), which holds a lock file next to
+  the function's index while Numba saves. `oasislmf warmup` uses the same lock: its pool workers
+  take it, and it sets `OASIS_NUMBA_CACHE_LOCK=1` so that the pytools it starts as commands take
+  it too (`pytool_logging` checks the variable).

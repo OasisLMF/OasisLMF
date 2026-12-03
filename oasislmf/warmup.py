@@ -26,7 +26,6 @@ Disable (when using NUMBA_DISABLE_JIT):
 
 import contextlib
 import functools
-import multiprocessing
 import os
 import shutil
 import subprocess
@@ -36,12 +35,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from numba.core.caching import IndexDataCacheFile
-
-if os.name == 'nt':
-    import msvcrt
-else:
-    import fcntl
+from oasislmf.pytools.common.numba_cache import CACHE_LOCK_ENV, lock_cache_saves
 
 
 # ---------------------------------------------------------------------------
@@ -72,79 +66,6 @@ vulnerability_rel_path = Path("static", "vulnerability.bin")
 lossfactors_rel_path = Path("static", "lossfactors.bin")
 
 summary_rel_path = Path("work", "gul", "summarypy.bin")
-
-
-# ---------------------------------------------------------------------------
-# Numba cache index lock.
-#
-# Numba saves a new compiled variant by loading the function's .nbi index, taking the first
-# unused .<n>.nbc data file name, writing the index back and then the data file. Two processes
-# adding different variants of the same function at once pick the same name: one variant's
-# data overwrites the other's, and the index then maps a signature to code compiled for another
-# one (e.g. mv_read returning a float32 where an int32 was asked for). The pool workers hold one
-# lock across each save, and across each tool run in a subprocess, which the patch cannot reach.
-# ---------------------------------------------------------------------------
-
-_cache_lock = None
-_unlocked_cache_save = IndexDataCacheFile.save
-
-
-def _locked_cache_save(self, key, data):
-    """``IndexDataCacheFile.save`` holding the warmup's cache lock, when the process has one."""
-    with _cache_lock if _cache_lock is not None else contextlib.nullcontext():
-        _unlocked_cache_save(self, key, data)
-
-
-def _init_worker(lock):
-    """Pool worker initializer: share the parent's cache lock and make Numba's cache saves take it.
-
-    Args:
-        lock (multiprocessing.synchronize.Lock): lock shared by all the warmup's workers.
-    """
-    global _cache_lock
-    _cache_lock = lock
-    IndexDataCacheFile.save = _locked_cache_save
-
-
-@contextlib.contextmanager
-def _index_file_lock(index_path):
-    """Hold an exclusive lock on ``<index_path>.lock``, across processes that share nothing but the file system."""
-    with open(f'{index_path}.lock', 'a+b') as lock_file:
-        if os.name == 'nt':
-            lock_file.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    continue
-            try:
-                yield
-            finally:
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
-
-
-def _file_locked_cache_save(self, key, data):
-    """``IndexDataCacheFile.save`` holding a lock file next to the function's index."""
-    with _index_file_lock(self._index_path):
-        _unlocked_cache_save(self, key, data)
-
-
-def lock_cache_saves():
-    """Make this process's Numba cache saves take a lock file next to each function's ``.nbi`` index.
-
-    For processes started independently, which cannot share the warmup's ``multiprocessing`` lock: the
-    orchestrator's pool workers, which run the same jitted functions with different argument types at the same
-    time (katpy jobs over memory-mapped and empty files, for example).
-    """
-    IndexDataCacheFile.save = _file_locked_cache_save
 
 
 def _copy_rel_path(src, dest):
@@ -192,8 +113,6 @@ def _run_stage(cmd, stdin_path=None, stdout_path=None, cwd=None, timeout=300):
     .nbi index that silently drop type variants from the cache.
     """
     with contextlib.ExitStack() as stack:
-        if _cache_lock is not None:
-            stack.enter_context(_cache_lock)
         stdin_fh = stack.enter_context(open(stdin_path, 'rb')) if stdin_path else subprocess.DEVNULL
         stdout_fh = stack.enter_context(open(stdout_path, 'wb')) if stdout_path else subprocess.DEVNULL
         result = subprocess.run(
@@ -493,6 +412,11 @@ ALL_SILENT_TASKS = {
 def warmup(max_workers=None):
     """Run all JIT compilations in parallel.
 
+    Every process of the warmup saves to the Numba cache under the file lock of ``pytools.common.numba_cache``, so
+    that concurrent compilations of one function keep each variant with its own code: the pool workers take it
+    themselves, and ``CACHE_LOCK_ENV`` is set while the pool runs so that the pytools they start as commands (the
+    bash kernel of ``_compile_fmpy``, the ``_run_stage`` runs) take it too.
+
     Args:
         max_workers: Max parallel processes. Defaults to cpu_count.
 
@@ -513,22 +437,29 @@ def warmup(max_workers=None):
         has_tqdm = False
 
     errors = {}
-    cache_lock = multiprocessing.Lock()
-    with ProcessPoolExecutor(max_workers=max_workers, initializer=_init_worker, initargs=(cache_lock,)) as pool:
-        futures = {pool.submit(fn): name for name, fn in ALL_SILENT_TASKS.items()}
-        pbar = tqdm(total=len(futures), desc="warmup", unit="task",
-                    bar_format="{desc}: {bar} {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if has_tqdm else None
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                errors[name] = e
+    previous_lock_env = os.environ.get(CACHE_LOCK_ENV)
+    os.environ[CACHE_LOCK_ENV] = '1'
+    try:
+        with ProcessPoolExecutor(max_workers=max_workers, initializer=lock_cache_saves) as pool:
+            futures = {pool.submit(fn): name for name, fn in ALL_SILENT_TASKS.items()}
+            pbar = tqdm(total=len(futures), desc="warmup", unit="task",
+                        bar_format="{desc}: {bar} {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if has_tqdm else None
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    errors[name] = e
+                if pbar:
+                    pbar.set_postfix_str(name)
+                    pbar.update(1)
             if pbar:
-                pbar.set_postfix_str(name)
-                pbar.update(1)
-        if pbar:
-            pbar.close()
+                pbar.close()
+    finally:
+        if previous_lock_env is None:
+            os.environ.pop(CACHE_LOCK_ENV, None)
+        else:
+            os.environ[CACHE_LOCK_ENV] = previous_lock_env
     return errors
 
 

@@ -8,6 +8,8 @@ import tempfile
 import uuid
 import warnings
 
+from oasislmf.pytools.common.numba_cache import lock_cache_saves_if_requested
+
 
 def logging_set_handlers(logger_name, handler, log_level):
     logger = logging.getLogger(logger_name)
@@ -110,6 +112,9 @@ def pytool_logging(exec_name, log_dir='./log', log_level=None):
     the ``oasislmf`` logger (and with it every ``oasislmf.*`` logger created later) and ``py.warnings`` at INFO, and
     the handlers other loggers had are raised to ERROR. Everything is put back on exit.
 
+    With ``OASIS_NUMBA_CACHE_LOCK=1`` in the environment (``oasislmf warmup`` sets it), the process's Numba cache
+    saves are also made to take a file lock from then on (``pytools.common.numba_cache``).
+
     The log directory is a temporary one when ``OASIS_PYTEST_REDIRECT_LOGS`` is set (removed on exit), else
     ``OASIS_PYTOOLS_LOG_DIR``, else ``log_dir``. The log level is ``OASIS_PYTOOLS_LOG_LEVEL``, else ``log_level``,
     else WARNING.
@@ -122,6 +127,7 @@ def pytool_logging(exec_name, log_dir='./log', log_level=None):
     Yields:
         logging.Logger: the ``oasislmf`` logger.
     """
+    lock_cache_saves_if_requested()
     _tmp_dir = tempfile.mkdtemp(prefix=f'oasis_{exec_name}_', dir=os.environ.get('OASIS_TMPDIR')) \
         if os.environ.get('OASIS_PYTEST_REDIRECT_LOGS') else None
     # OASIS_PYTOOLS_LOG_DIR lets the invoking bash script isolate each
