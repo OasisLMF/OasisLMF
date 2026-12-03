@@ -1,9 +1,10 @@
-# Event-worker orchestrator: design plan
+# Event-worker orchestrator: design
 
-Status: phases 1 to 3 built (sections 8 and 9); phase 4 package 13, integration into the
-generate-losses steps, built (section 10); packages 14 and 15 open.
-Branch: `feature/event-worker-orchestrator`, from `main`. PR #2294 is closed; its branch
-`feature/kernel-orchestrator` is kept as a source to port from (section 5, phase 4).
+Design, decisions and measurements for the event-worker orchestrator (PR #2304): an opt-in
+alternative to the generated bash kernel script, in which a pool of worker processes runs the
+kernel tools in-process as stages and is handed chunks of events. Phases 1 to 4 are built
+(sections 8 to 10); package 15, a run manifest, is left open in case it is wanted (10.4). Parts of
+the closed PR #2294 (branch `feature/kernel-orchestrator`) were ported (section 10).
 
 ## 1. What this responds to
 
@@ -18,7 +19,7 @@ own, and that the orchestrator should change how the kernel works so that it als
    shared-memory `byte_mv`, and the orchestrator adds or removes processes according to
    workload and available resources.
 
-## 2. Where the time goes today (measured)
+## 2. Where the time goes with bash (measured)
 
 PiWind, 12,598 locations, 1,447 events, 10 samples, GUL + IL + RI with every ORD output, 12
 partitions, warm Numba cache. CPU time sampled per process with `psutil`. The machine is an
@@ -93,7 +94,7 @@ Three layers. Layer 1 is needed whichever way events are dispatched, so it is bu
 the alternatives in layer 3 are compared on top of it.
 
 ```
-layer 3  executor      ray | pool (fused or split)        who runs which stage on which event
+layer 3  executor      pool (fused); inline for tests     who runs which stage on which event
 layer 2  plan          stage graph from bash_params       gul -> il -> ri, with taps
 layer 1  stages        GulmcStage, FmStage, ...           setup once, then one event at a time
 ```
@@ -101,7 +102,7 @@ layer 1  stages        GulmcStage, FmStage, ...           setup once, then one e
 ### 4.1 Layer 1: stages
 
 Each tool's `run()` is split at its event loop into a class that sets up once and then
-processes events one at a time.
+processes events one at a time. In outline (the full signatures are in 8.1 and 8.2):
 
 ```python
 # oasislmf/pytools/common/stage.py
@@ -110,19 +111,19 @@ class EventBlock:
 
 class GulmcStage:                      # oasislmf/pytools/gulmc/stage.py
     header: bytes                      # the 8 bytes gulmc writes before the first event
-    def __init__(self, run_dir, sample_size, alloc_rule, ...): ...
+    def __init__(self, run_dir, sample_size, loss_threshold, alloc_rule, debug, random_generator, ...): ...
     def process_event(self, event_id, out): ...          # out.write(bytes) zero or more times
 
 class FmStage:                         # oasislmf/pytools/fm/stage.py
     header: bytes
-    def __init__(self, static_path, allocation_rule, net_loss, ...): ...
-    def process_block(self, block, gross_out, net_out): ...   # block holds one or more events
+    def __init__(self, input_header, allocation_rule, static_path, gross=True, net=False, ...): ...
+    def process_block(self, block, gross_out=None, net_out=None): ...   # block holds one or more events
 ```
 
 - **The unit of exchange is the event block**: exactly the bytes a tool writes for an event
-  today, without the stream header. A stream is its header followed by its event blocks, so
-  any stage boundary can be written to a file and compared byte for byte with what the bash
-  pipeline produces at the same point.
+  in its stream, without the stream header. A stream is its header followed by its event
+  blocks, so any stage boundary can be written to a file and compared byte for byte with what
+  the bash pipeline produces at the same point.
 - **The Numba kernels do not change.** Writers already call `stream.write(byte_mv[:cursor])`;
   they are given an `EventBlock` instead of stdout. Readers get one new method,
   `EventReader.read_block(byte_mv, n)`, which runs the existing `read_buffer` kernel over an
@@ -200,7 +201,7 @@ configuration too.
 | Data between stages | object store (shared memory) | shared-memory arenas | local memory |
 | Cost per event besides compute | task and object bookkeeping | 2 messages per stage, cold cache | none |
 | Balancing between stages | pool sizes to tune | pool sizes to tune | automatic |
-| Working memory | per stage, per pool member | per stage, per pool member | every stage in every worker (as today) |
+| Working memory | per stage, per pool member | per stage, per pool member | every stage in every worker (as with bash) |
 | Stages overlap within one event | yes | yes | no (13% on PiWind, see section 2) |
 | Add or remove workers mid-run | actor pool resize | spawn or retire, per stage | spawn or retire |
 | New dependency | `ray`, 79 MB wheel | none | none |
@@ -208,15 +209,17 @@ configuration too.
 | Other platform limits | no macOS x86_64 wheel; Python 3.14 experimental; needs `--shm-size` in Docker | shared-memory cleanup differs by OS | none known |
 | Code to write and maintain | least | most | little |
 
-**Decided.** Build layer 1, then A and C side by side, and measure. They share
-everything except a few hundred lines each, so doing both costs little and answers the
-question the review asks ("does Ray perform?") against a concrete alternative. Build B only
-if the numbers call for it: if working memory per worker is the limit on a large portfolio, or
-if runs with fewer events than CPUs matter enough that stage overlap is worth having.
+**Decided.** A and C were built side by side on top of layer 1 and measured. They share
+everything except a few hundred lines each, so building both cost little and answered the
+question the review asks ("does Ray perform?") against a concrete alternative. B was to be built
+only if the numbers called for it: if working memory per worker limited a large portfolio, or if
+runs with fewer events than CPUs mattered enough for stage overlap to be worth having. Neither
+was the case, and C is the executor (section 7).
 
-The reason to expect C to be the fastest is section 2: the cost today is in process count and
-idle CPUs, not in moving bytes. C removes both without adding any transport. Its two
-weaknesses are listed in the table and should be measured, not argued.
+The reason to expect C to be the fastest is section 2: the cost is in process count and idle
+CPUs, not in moving bytes. C removes both without adding any transport. Its two weaknesses in
+the table, working memory and no overlap within an event, were measured rather than argued
+(section 7).
 
 ### 4.5 The pool executor (B and C)
 
@@ -227,34 +230,41 @@ weaknesses are listed in the table and should be measured, not argued.
   replies with a chunk (its number and event ids) or `stop`; the worker replies `done` with
   counters and timings. Because workers pull, the fastest ones take the most chunks.
 - **Elasticity**: a new worker simply connects and starts pulling; a worker is retired by
-  answering its next `ready` with `stop`. The policy starts as "W = min(CPUs, K)". The
-  mechanism is in place from the start so that a policy using `psutil` (free memory, idle CPU)
-  can be added without touching workers. That policy is the resource manager of section 10.5.
+  answering its next `ready` with `stop`. Without a policy W is fixed. The mechanism needs
+  nothing from the workers, so a policy using `psutil` (free memory, idle CPU) sits in the
+  orchestrator alone: the resource manager of section 10.5.
 - **Progress**: the orchestrator knows how many events are complete, so it sends the progress
   pings itself and gulmc's `--socket-server` flag is not needed.
 - **Failure**: a worker that exits non-zero or reports an exception stops the run. The
   termination, stderr log and `CalledProcessError` handling from PR #2294's executor are
   reused, and the error names the stage and the event id.
-- **Output**: for the proof of concept each chunk's final block is written to
-  `work/<runtype>_P<k>.bin` with its stream header, to be compared with bash.
+- **Output**: in the proof of concept each chunk writes its tap streams to
+  `<out_dir>/<tap>_P<k>.bin` with their stream headers, to be compared with bash (8.3); the full
+  kernel writes bash's own work files (9.2).
 
-Shared memory, needed only for the split configuration: one arena per producing worker, used
+Shared memory, for the split configuration (B, not built): one arena per producing worker, used
 as a ring of blocks; the consumer attaches to a segment once and acknowledges each block so
 the space is reused; a producer waits when its arena is full; an event larger than the arena
-gets its own segment. Known hazard to check: before Python 3.13 the resource tracker can
-unlink a segment when a process that merely attached to it exits.
+gets its own segment. Known hazard: before Python 3.13 the resource tracker can unlink a
+segment when a process that merely attached to it exits.
 
-### 4.6 The Ray executor (A)
+### 4.6 The Ray executor (A): evaluated, not built
+
+Ray was built for the phase 2 comparison only and is not part of the orchestrator. It was
+evaluated as follows:
 
 - `ray.init(num_cpus=W, include_dashboard=False)`, local only.
 - Two topologies, to separate the cost of Ray from the cost of the topology: a pool per stage
   (the review's picture), and one actor running the whole chain (C on Ray).
-- Blocks are returned as numpy arrays so that large ones go to the object store without a
-  copy. Arrays read from the object store are read-only; to verify that the Numba readers
-  accept them without a second compilation.
-- `ray` becomes an optional extra (`oasislmf[ray]`), never a hard dependency.
-- To measure in addition to throughput: `ray.init` time, memory, behaviour with a small
-  `/dev/shm` as in a default Docker or Kubernetes container.
+- Blocks returned as numpy arrays, so that large ones go to the object store without a copy.
+  Arrays read from the object store are read-only, which makes Numba compile a second version
+  of each reader kernel (8.2).
+- `ray` as an optional extra (`oasislmf[ray]`), never a hard dependency.
+- Measured besides throughput: `ray.init` time and memory.
+
+Result (section 7): Ray on the whole chain does the same work as the fused pool but pays about
+10 s of fixed cost; Ray with a pool per stage never wins and runs out of memory with whole-chunk
+blocks. Neither topology was kept.
 
 ## 5. Phases
 
@@ -266,10 +276,10 @@ Benchmarks. The PiWind variants in OasisModels have the same portfolio, events a
 count as the run in section 2, so they add coverage of features, not size. Two larger
 workloads:
 
-- PiWind at 100 samples: same data, about ten times the per-event work, available now.
+- PiWind at 100 samples: same data, about ten times the per-event work.
 - UKWind (OasisModels): 10,000 events and a 20 million location exposure. Its footprint and
-  exposure are downloaded by `get_large_data.sh`, and those URLs currently return 404, so it
-  needs the files from another source.
+  exposure are downloaded by `get_large_data.sh`, whose URLs return 404, so it needs the files
+  from another source (open question 1, section 7).
 
 **Phase 1: stages.** `stage.py`, `GulmcStage`, `FmStage`, `EventReader.read_block`, the command
 line tools rebuilt on them. Done when the existing gulmc and fm test suites pass unchanged.
@@ -278,7 +288,7 @@ line tools rebuilt on them. Done when the existing gulmc and fm test suites pass
 executor, in parallel. Done when both are byte-identical to bash per chunk and both are
 benchmarked against the numbers to beat:
 
-| Scope | Samples | bash today, 12 partitions | One pipeline, all events |
+| Scope | Samples | bash, 12 partitions | One pipeline, all events |
 |---|---|---|---|
 | eve, gulmc, fm (IL) | 10 | 20.8 s wall, 192 CPU-s | 61.5 s wall, 71 CPU-s |
 | plus fm (RI) | 10 | 29.1 s wall, 273 CPU-s | not measured |
@@ -294,24 +304,22 @@ times, which invalidates the Numba cache, and a run that recompiles is two to th
 slower (168 s against 65 s for the 100-sample IL case).
 
 **Decision point.** Choose the executor from the measurements. Build the split configuration
-only if they call for it.
+only if they call for it. The outcome is in section 7: the fused pool, no split configuration.
 
 **Phase 3: the rest of the kernel.** Summary, ELT and PLT stages and the work files for aal and
 lec, then the output stage. This is where most of the fixed cost in section 2 is (eltpy, pltpy
 and summarypy are 144 of the 192 Python processes), so it is where most of the gain on small runs
-will come from. A rough estimate for the PiWind run above is 25 to 30 seconds against 73; it
-is an estimate from the measured per-event work, not a result.
+was expected. The estimate for the PiWind run above, from the measured per-event work, was 25 to
+30 seconds against 73; the result was 24.0 s (9.7).
 
 **Phase 4: integration.** The `--orchestrator` option, fallback rules, chunked platform runs
-(`generate-losses-chunk`), a manifest for `rerun`, Windows and macOS CI. Ported from
-`feature/kernel-orchestrator`: the option and fallback in `runner.py` and `losses.py`, process
-termination and the stderr guard from `executor.py`, and the `NO_SELECT` change to the
-pytools. Not ported: the pipe transport, `teepy` and `stream_ref`.
+(`generate-losses-chunk`), Windows and macOS CI, and a manifest for `rerun` if needed. What was
+ported from `feature/kernel-orchestrator` and what was not is listed in section 10.
 
 ## 6. Work packages for implementation
 
-The stage and block interfaces in 4.1 are fixed first; after that the packages touch different
-files and can be done in parallel.
+The stage and block interfaces (section 8) were fixed first; after that the packages touch
+different files and can be done in parallel.
 
 | # | Package | Files | Depends on |
 |---|---|---|---|
@@ -320,7 +328,7 @@ files and can be done in parallel.
 | 2 | `GulmcStage`, `gulmc` CLI on top of it | `pytools/gulmc/` | - |
 | 3 | `FmStage`, `EventReader.read_block`, `fmpy` CLI on top of it | `pytools/fm/`, `pytools/common/event_stream.py` | - |
 | 4 | Pool executor and worker (fused) | `execution/orchestrator/{pool,worker}.py` | 1 |
-| 5 | Ray executor | `execution/orchestrator/ray_executor.py` | 1 |
+| 5 | Ray executor (comparison only, not kept: 4.6) | `execution/orchestrator/ray_executor.py` | 1 |
 | 6 | Benchmarks and report | scripts | 2 to 5 |
 
 Packages 4 and 5 can be developed against fake stages that echo bytes, then joined with 2
@@ -330,31 +338,30 @@ and 3.
 
 Decided:
 
-- Ray and the fused pool are built side by side, not one after the other.
+- Ray and the fused pool were built side by side, not one after the other.
 - The requirement is the same numeric results as bash, not the same bytes (4.3).
 - PR #2294 is closed. This work is on its own branch from `main` and ports what it needs.
-- **The fused pool (C) is the executor** (2026-11-16). Phase 2 benchmarks
-  (`~/GitHub/runs/orch-bench-piwind/bench/REPORT.md`): fastest or tied in every scope
-  (1.10x to 1.45x over bash x12), least memory, no new dependency. Ray fused does the same
-  work but pays about 10 s of fixed cost; Ray staged never wins and runs out of memory with
-  whole-chunk blocks. The split configuration (B) is not built. The Ray executor is kept, as
-  the record of the comparison, on branch `feature/event-worker-orchestrator-ray` and is not
-  part of this branch.
-- **Runs with fewer events than CPUs** (formerly open question 2): measured, not a problem. A
-  fused worker is about 22% faster than the bash pipeline on a single event (14 s against
-  18 s at 1,000 samples) because the pipe boundaries cost more CPU than the overlap saves.
+- **The fused pool (C) is the executor.** Phase 2 benchmarks (the scopes and sample counts of
+  the phase 2 table): fastest or tied in every scope (1.10x to 1.45x over bash x12), least
+  memory, no new dependency. Ray fused does the same work but pays about 10 s of fixed cost;
+  Ray staged never wins and runs out of memory with whole-chunk blocks. The split configuration
+  (B) is not built. The Ray executor is kept, as the record of the comparison, on branch
+  `feature/event-worker-orchestrator-ray` and is not part of the orchestrator.
+- **Runs with fewer events than CPUs**: measured, not a problem. A fused worker is about 22%
+  faster than the bash pipeline on a single event (14 s against 18 s at 1,000 samples) because
+  the pipe boundaries cost more CPU than the overlap saves.
 
 Open:
 
-3. **UKWind data.** Where to get the footprint and exposure now that the download URLs fail.
-4. **Complex models.** A supplier's gulcalc binary cannot be loaded as a stage. Either an
+1. **UKWind data.** Where to get the footprint and exposure now that the download URLs fail.
+2. **Complex models.** A supplier's gulcalc binary cannot be loaded as a stage. Either an
    adapter that reads its stream and cuts it into blocks (static partitions for that stage),
-   or those runs keep using bash.
+   or those runs keep using bash (as they do now, 10.6).
 
 ## 8. Interface contract for the proof of concept
 
-Fixed before implementation so that the work packages can proceed in parallel. A package may
-add to its own module but must not change a signature below without updating this section.
+Fixed before implementation so that the work packages could proceed in parallel. A change to a
+signature below must update this section; later phases extended some of them, as noted.
 
 ### 8.1 Blocks and sinks
 
@@ -385,7 +392,8 @@ class GulmcStage:
     def __init__(self, run_dir, sample_size, loss_threshold, alloc_rule, debug, random_generator,
                  ignore_file_type=(), peril_filter=(), data_server=None, ignore_correlation=False,
                  ignore_haz_correlation=False, effective_damageability=False,
-                 max_cached_vuln_cdf_size_MB=200, model_df_engine=..., dynamic_footprint=False): ...
+                 max_cached_vuln_cdf_size_MB=200, model_df_engine=..., dynamic_footprint=False,
+                 section_merge=None): ...
     header: bytes                               # what gulmc writes before its first event
     def process_event(self, event_id, out): ... # zero or more out.write() calls for this event
     def close(self): ...                        # also usable as a context manager
@@ -430,17 +438,19 @@ class EventReader:
 ```python
 # oasislmf/execution/orchestrator/chain.py                                      (package 1)
 @dataclass
-class ChainSpec:           # JSON-serialisable: sent to worker processes and Ray actors
+class ChainSpec:           # JSON-serialisable: sent to worker processes
     run_dir: str
     gul: dict              # GulmcStage keyword arguments
     fm: list               # one dict per fm step, in order: FmStage keyword arguments (without
                            # input_header) plus 'name' ('il', 'ri') and 'feeds_next' ('gross'|'net')
+                           # later fields: summaries (9.5), pla (10.6), gul_engine (10.7)
 
 class Chain:
     def __init__(self, spec, factories=None): ...   # factories replace the real stages in tests
     headers: dict                                   # tap name -> stream header bytes
     def run_event(self, event_id, taps): ...        # taps: dict tap name -> sink
-    def reset(self): ...                            # reset() every stage that has it; called at each chunk start
+    def reset(self): ...                            # reset() every stage that has it; called at each chunk
+                                                    # start (through start_chunk(k) since phase 3, 9.5)
     def close(self): ...
 
 # oasislmf/execution/orchestrator/chunks.py                                     (package 1)
@@ -457,12 +467,13 @@ class ChunkWriter: ...                   # writes <out_dir>/<tap>_P<k>.bin = hea
   `run_chunks(spec, chunks, out_dir, taps, n_workers, **options) -> dict` which writes
   `<out_dir>/<tap>_P<k>.bin` for every chunk and requested tap and returns statistics (wall
   time, per-chunk and per-worker timings). `inline.py` (package 1) runs the chunks in the
-  calling process; `pool.py` with `worker.py` (package 4) and `ray_executor.py` (package 5)
-  are the two candidates.
+  calling process; `pool.py` with `worker.py` (package 4) is the fused pool.
 - `cli.py` (package 1): `python -m oasislmf.execution.orchestrator.cli --executor
-  inline|pool|ray --run-dir D --chunks K --workers W --out-dir O --taps gul,il,ri` plus the gul
-  and fm options, building the `ChainSpec` from its arguments. Executors are looked up by name
-  so that `ray` is imported only when asked for.
+  inline|pool --run-dir D --chunks K --workers W --out-dir O --taps gul,il,ri` plus the gul and
+  fm options, building the `ChainSpec` from its arguments; `--plan BASH_PARAMS_JSON` runs a full
+  kernel plan instead (9.6), and `--resource-manager on|off` sizes the pool (10.5). Executors are
+  registered by name in `kernel.EXECUTORS` and imported only when asked for
+  (`kernel.get_executor`).
 - `inline.run_chunks` also takes `chunk_order` (1-based chunk numbers, a permutation of 1..K),
   exposed as `cli.py --chunk-order reverse|shuffle:<seed>|<k,k,...>` for the inline executor
   only. It changes the order the chunks run in through the one chain, never which file a chunk
@@ -471,15 +482,16 @@ class ChunkWriter: ...                   # writes <out_dir>/<tap>_P<k>.bin = hea
 
 ### 8.4 Reference data
 
-`~/GitHub/runs/orch-bench-piwind` is a prepared PiWind run directory (12,598 locations, 1,447
-events). `ref-bin/` holds wrappers that run `evepy`, `gulmc` and `fmpy` from a pristine checkout
-of `main` (`~/GitHub/OasisLMF-ref`), and `make_refs.sh K SAMPLES` writes the reference streams
-`ref/K<K>_S<SAMPLES>/{gul,il,ri}_P<k>.bin` with them. `ref/K12_S10` exists. An executor run with
-K chunks must reproduce those files byte for byte.
+The stream references come from a prepared PiWind run directory (12,598 locations, 1,447
+events). `tests/orchestrator/tools/reference_streams.py` runs the pipeline of 8.3 per chunk,
+without a shell, with `evepy`, `gulmc` and `fmpy` from a pristine checkout of `main` (wrappers
+given with `--tools-dir`) and writes `{gul,il,ri}_P<k>.bin` for K chunks and a sample count;
+the references are named `K<K>_S<samples>` (K12_S10 for phase 2). An executor run with K chunks
+must reproduce those files byte for byte.
 
-## 9. Phase 3 plan: summaries, ELT, PLT and the output stage (draft, for discussion)
+## 9. Phase 3: summaries, ELT, PLT and the output stage
 
-### 9.1 What bash does after fm today
+### 9.1 What bash does after fm
 
 Per partition k and per run type (gul, il, ri), for each summary set n:
 
@@ -523,7 +535,7 @@ gul -> fm(il) -> fm(ri)
   of an orchestrated run interchangeable with a bash one.
 - **Output stage.** After the last chunk, the katpy/aalpy/lecpy jobs (one per output file,
   about 25 for PiWind) run as tasks on the same pool: the worker protocol gains a `job`
-  message beside `chunk`, and each job calls the tool's `run()` in-process. No new processes.
+  message beside `chunk`, and each job calls the tool's `main()` in-process. No new processes.
 - **What is not covered** falls back to bash, as decided for phase 4 (narrowed in 10.6): the legacy ktools C++
   outputs (if `genbash` still emits any for some settings), supplier gulcalc binaries, and
   anything the planner does not recognise. The planner says why it fell back.
@@ -546,21 +558,23 @@ gul -> fm(il) -> fm(ri)
 | 9 | `EltStage`, `PltStage`, eltpy/pltpy CLIs on them | `pytools/elt/`, `pytools/plt/` | - |
 | 10 | Chain as a tree, per-chunk file stages, planner from `bash_params` | `execution/orchestrator/{chain,plan}.py` | 8, 9 interfaces |
 | 11 | Output stage: katpy/aalpy/lecpy jobs on the pool | `execution/orchestrator/{pool,worker,outputs}.py` | 10 |
-| 12 | Benchmark: full PiWind kernel (73 s today, estimate 25 to 30 s) | `bench/` | 7 to 11 |
+| 12 | Benchmark: full PiWind kernel (bash 73 s, estimate 25 to 30 s; result in 9.7) | `bench/` | 7 to 11 |
 
-7, 8 and 9 run in parallel once the 9.2 interfaces are written into section 8; 10 starts
-against fake stages.
+7, 8 and 9 can run in parallel once the interfaces of 9.5 are fixed; 10 can start against fake
+stages.
 
 ### 9.5 Interface contract for phase 3
 
-Same rules as section 8: a package may add to its own module but must not change a signature
-below without updating this section. Blocks and sinks are as in 8.1.
+Same rules as section 8: a change to a signature below must update this section. Blocks and
+sinks are as in 8.1.
 
 ```python
 # oasislmf/pytools/summary/stage.py                                             (package 8)
 class SummaryStage:
     def __init__(self, input_header, static_path, run_type, summary_set_ids, low_memory=False,
-                 output_zeros=False, **kwargs): ...
+                 output_zeros=False, sentinel_event=False, **kwargs): ...
+                                                   # sentinel_event: summarypy -s; run_type also
+                                                   # takes 'rl' (rlsummaryxref)
     headers: dict                                  # summary_set_id -> the 12-byte header summarypy
                                                    # writes to that set (it carries the set id);
                                                    # `header` works only with a single set
@@ -595,7 +609,8 @@ class PltStage:                                    # as EltStage, with 'splt'|'m
     def close(self): ...
 
 # oasislmf/execution/orchestrator/plan.py                                       (package 10)
-def plan_from_bash_params(bash_params) -> 'Plan': ...   # raises Unsupported(reason) when a
+def plan_from_bash_params(bash_params, run_dir=None) -> 'Plan': ...
+                                                        # raises Unsupported(reason) when a
                                                         # setting needs the bash path
 @dataclass
 class Plan:
@@ -604,7 +619,13 @@ class Plan:
                            # or net), SummaryStage kwargs, and per summary set the Elt/Plt stage
                            # kwargs, plain work files and .idx files, as path templates
                            # containing '{k}' that equal the names bash uses
-    output_jobs: list      # OutputJob(tool, kwargs): katpy/aalpy/lecpy runs, in any order
+    output_jobs: list      # OutputJob(tool, kwargs, summary_info): katpy/aalpy/lecpy runs, in
+                           # any order (summary_info: 10.6)
+    n_chunks: int          # bash's partition count, max_process_id
+    event_shuffle: int     # evepy's partitioning rule
+    process_number: int    # the one chunk of a distributed run (10.1), None for all
+    output_renames: list   # OutputRename(src, dst, copy): files bash renames or copies after
+                           # the output jobs (10.6)
 ```
 
 - `Chain` gains `start_chunk(k)` and `finish_chunk()`. `start_chunk(k)` resets every stage that
@@ -615,23 +636,24 @@ class Plan:
   `tee` writes them: the summary header, then the blocks.
 - The gul/il/ri taps of 8.3 stay, for testing.
 - Output jobs run after every chunk is done (package 11); the pool sends them as `job` messages
-  and the worker calls the tool's `run()` with the job's kwargs, the run directory as cwd.
+  and the worker calls the tool's `main()` with the job's kwargs, the run directory as cwd.
 
 ### 9.6 Full-kernel reference data
 
-`~/GitHub/runs/orch-bench-piwind-full` holds the same PiWind portfolio prepared for a full
-kernel with every ORD output (summary sets S1 to S3, ELT, PLT, ALT, mean-only ALT, EPT/PSEPT,
-parquet for one set). `make_refs.sh K S` writes `ref/K<K>_S<S>/` with pristine `main`; each
-reference is a runnable run directory with its `bash_params.json`, `run_kernel.sh`, `work/`
-and `output/`. `ref/K4_S10` exists (K = 4 because a bash full kernel starts about 15 Python
-processes per partition; K4 peaks at 8.5 GB). bash runs gulmc there with `-a0`, so these
-references are not interchangeable with the stream references of 8.4 (`-a1`). A run with
-`summarypy_low_memory` needs a low-memory reference: lecpy sums differently when `.idx` files
-exist and EPT/PSEPT differ in the last digits. `tests/orchestrator/tools/compare_outputs.py
-bytes|rows` compares two run directories.
+The full-kernel references use the same PiWind portfolio prepared for a full kernel with every
+ORD output (summary sets S1 to S3, ELT, PLT, ALT, mean-only ALT, EPT/PSEPT, parquet for one
+set). `tests/orchestrator/tools/kernel_reference.py reference RUN_DIR K OUT_DIR --samples S`
+writes one with the tools of a pristine checkout of `main` (`--source` or
+`OASIS_ORCH_REF_SOURCE`); each reference is a runnable run directory with its
+`bash_params.json`, `run_kernel.sh`, `work/` and `output/`. The one used below is K4_S10 (K = 4
+because a bash full kernel starts about 15 Python processes per partition; K4 peaks at 8.5 GB).
+bash runs gulmc there with `-a0`, so these references are not interchangeable with the stream
+references of 8.4 (`-a1`). A run with `summarypy_low_memory` needs a low-memory reference: lecpy
+sums differently when `.idx` files exist and EPT/PSEPT differ in the last digits.
+`tests/orchestrator/tools/compare_outputs.py bytes|rows` compares two run directories.
 
-Result so far: the pool executor, 4 workers, `--plan ref/K4_S10/bash_params.json`, writes all
-216 per-partition work files byte-identical to the reference.
+Result: the pool executor, 4 workers, `--plan` with the K4_S10 reference's `bash_params.json`,
+writes all 216 per-partition work files byte-identical to the reference.
 
 Output stage, as built (package 11): executors take `output_jobs`; after the last chunk the
 pool answers `ready` with `job` messages (index, tool, kwargs), and a worker closes its chain
@@ -639,15 +661,14 @@ before its first job to free the chain's memory. `outputs.run_job` calls the too
 in-process with the run directory as cwd and logging isolated per job. `check_independent`
 rejects jobs that share outputs, read each other's outputs or share a `work/` subfolder,
 before any chunk runs. Stats gain `jobs`, `output_seconds` and per-worker `job_seconds`.
-PiWind K4 through the pool, 4 workers: `work/` and `output/` byte-identical to `ref/K4_S10`
-(288 files); 54 output jobs take 1.3 s.
+PiWind K4 through the pool, 4 workers: `work/` and `output/` byte-identical to the K4_S10
+reference (288 files); 54 output jobs take 1.3 s.
 
 ### 9.7 Phase 3 result: full PiWind kernel
 
-Package 12 (`~/GitHub/runs/orch-bench-piwind-full/bench/REPORT.md`, 2026-11-17, every run
-capped at 14 GB). Full kernel, S10: the pool with 12 workers and 12 chunks takes 24.0 s,
-218 CPU-s and 2.9 GB, within the 25 to 30 s estimate above; DESIGN section 2's bash K12 took
-73 s and 699 CPU-s. Under the cap bash K8 and K12 run out of memory (about 1.9 GB per
+Package 12, on the machine of section 2, every run capped at 14 GB of memory. Full kernel, S10:
+the pool with 12 workers and 12 chunks takes 24.0 s, 218 CPU-s and 2.9 GB, within the 25 to 30 s
+estimate of section 5; section 2's bash K12 took 73 s and 699 CPU-s. Under the cap bash K8 and K12 run out of memory (about 1.9 GB per
 partition, about 15 Python processes each), so the largest bash that fits is K6: 67.7 s,
 669 CPU-s, 11.7 GB. At S100: pool 66.9 s / 5.3 GB against bash K6 135.1 s / 12.5 GB. At the
 same process count (pool W4 K4 against bash K4) the pool is 1.76x faster at S10 with a
@@ -656,16 +677,16 @@ bash (bytes at K4 and K6, sorted rows at K12 and K48).
 
 Remaining time at S10 (24 s): about 8 s fixed cost (driver, then twelve workers importing
 Numba and building chains), 1 s of output jobs, and about 4 s of end-of-run imbalance between
-P- and E-cores. K48 did not remove the imbalance; handing out the largest chunks first, or
-reusing workers' setup, are the next things to try.
+P- and E-cores. K48 did not remove the imbalance. Handing out the largest chunks first and
+reusing workers' setup are discussed in 10.5.
 
 ## 10. Phase 4: integration
 
 | # | Package | Files | State |
 |---|---|---|---|
 | 13 | `orchestrator` option on the generate-losses steps; `runner` builds the plan from the same `bash_params` and runs it with the pool executor (W = K = `max_process_id`), falling back to bash with a logged warning on `Unsupported`; chunked platform runs (`process_number` = one chunk, outputs step = the output jobs); progress pings from the orchestrator; logs and exit codes as bash | `computation/generate/losses.py`, `execution/runner.py`, `execution/bash.py`, `execution/orchestrator/{kernel,progress}.py` | done |
-| 14 | CI: the orchestrator suites on Linux, Windows and macOS; stderr guard, chunk output check and resource monitor mirrored | `.github/workflows/`, `tests/`, `execution/orchestrator/{pool,kernel}.py`, `execution/resource_monitor.py` | done, CI unverified (10.4) |
-| 15 | Manifest for `rerun`, if still needed once 13 exists | - | not needed so far, see 10.3 |
+| 14 | CI: the orchestrator suites on Linux, Windows and macOS; stderr guard, chunk output check and resource monitor mirrored | `.github/workflows/`, `tests/`, `execution/orchestrator/{pool,kernel}.py`, `execution/resource_monitor.py` | done (10.3) |
+| 15 | Manifest for `rerun`, if still needed once 13 exists | - | not needed for `rerun()` (10.1); open (10.4) |
 | 16 | Resource manager: the pool sized from measured memory and CPU (10.5) | `execution/orchestrator/{resources,pool,kernel,cli}.py` | done |
 
 Ported from `feature/kernel-orchestrator`: the option and fallback wiring in `runner.py` and
@@ -681,7 +702,7 @@ manifest.
   `runner.run(orchestrator=True)`, or `bash_params['orchestrator']` for `run_analysis` and
   `run_outputs`, only when set, so supplier runners see nothing new.
 - **Same parameters as bash.** `bash.genbash_params` returns the dict `genbash` writes its script
-  from (`genbash` now calls it). `runner.run` builds it with exactly the arguments it gives
+  from (`genbash` calls it). `runner.run` builds it with exactly the arguments it gives
   `genbash`; `run_analysis` and `run_outputs` already receive bash_params. The planner runs on
   that dict with the script's directory as run directory.
 - **Fallback.** `runner.orchestrator_plan` returns None on `Unsupported` after logging
@@ -697,12 +718,11 @@ manifest.
   mode `all` (every chunk, then the output jobs), `analysis` (every chunk, or chunk
   `process_number` alone; no jobs) or `outputs` (jobs only, workers are job-only). Pool executor,
   W = K = `max_process_id`; W = 1 for one distributed chunk; W = `max_process_id` job workers for
-  the outputs step. Since package 16 these W are the hard maximum of the resource manager (10.5). Side effects as the scripts: the log directory is emptied
-  (`bash_wrapper`), the analysis removes earlier output files except summary-info and JSON and
-  empties its work directory, the outputs empty `work/` afterwards when
-  `remove_working_files` is set (`genbash` always sets it; `GenerateLossesOutput` still passes
-  the misspelt `remove_working_file`, which #2292 fixes on main; the bash_params value is what
-  counts).
+  the outputs step. These W are the hard maximum of the resource manager (10.5). Side effects as
+  the scripts: the log directory is emptied (`bash_wrapper`), the analysis removes earlier output
+  files except summary-info and JSON and empties its work directory, the outputs empty `work/`
+  afterwards when `remove_working_files` is set in bash_params (`genbash` always sets it;
+  `GenerateLossesOutput` sets it from its `remove_working_file` option).
 - **Logs.** In the step's log directory (`log`, `log/<k>`, `log/out`):
   `orchestrator_worker_<n>.out` and `orchestrator_worker_<n>.err` (each worker's stdout and
   stderr, kept: pool option `log_dir`), `orchestrator_worker_<n>_<pid>_<uuid>.log` (each worker's
@@ -719,7 +739,7 @@ manifest.
   `log/.../stderror.err` and raise the same `OasisException` as for a failed script, and
   `runner.run`'s caller calls `rerun()` as before. The pytools-log completeness check runs after
   an orchestrated step too.
-- **Distributed chunks.** The planner no longer rejects `process_number`: the plan of
+- **Distributed chunks.** The planner accepts `process_number`: the plan of
   generate-losses-chunk k uses bash_params' `work_dir` (`<k>.work/`), so its templates name
   exactly bash's files for partition k (`<k>.work/kat/*_P<k>`, `<k>.work/*_summary*/P<k>.bin`),
   and `Plan.chunk_numbers` is `[k]`. The executors take `chunk_numbers` (run only those chunks of
@@ -729,20 +749,27 @@ manifest.
 - **Progress** (`orchestrator/progress.py`). bash's `gulmc --socket-server` sends
   `{"events_complete": <new events>, "analysis_pk": pk}` through `oasis_ping` at most every
   `SERVER_UPDATE_TIME` s and once at its end; without an `analysis_pk` it pings the local
-  `socket-server`, which draws the "Gul events completed" bar. Workers now send `progress`
+  `socket-server`, which draws the "Gul events completed" bar. Workers send `progress`
   messages (events done in the current chunk, at most every `progress_interval` s; the pool
   counts them against the chunk's `done`), and `ProgressReporter` in the orchestrator process
   sends the same pings from a background thread (a failed ping is retried with the next, so
   the platform's sum is exact) when bash_params has an `analysis_pk`, or draws the same bar
   in-process when it has `socket_server_size` (local runs; no socket server is started). The
-  initial `events_total` ping stays in `losses.py`, unchanged.
+  initial `events_total` ping stays in `losses.py`, unchanged. The platform also follows two
+  milestones (#2224): gul tools send `gul_ready` once the model is loaded and output tools
+  `outputs_complete` when they finish, against the `gul_processes` and `outputs_total` the runner
+  announces. With a platform target an orchestrated run announces `gul_processes` 1 and one
+  output per output job, and the pool's `milestone` callback sends `gul_ready` when the first
+  worker has built its chain and `outputs_complete` per job done. The runner announces bash's
+  totals only when the script runs.
 
 ### 10.2 Results
 
-- Tests: `tests/orchestrator` 298 passed (2 strict xfails, #2300), `tests/model_execution` all
-  pass (two `CheckConversionTools` tests need a `python` executable on PATH, environment only),
-  `tests/computation/test_generate_losses.py` + `test_computation.py` pass except five
-  bash-only `test_losses__run_*` runs at K = CPU count that exceed the 8 GB test cap here.
+- Tests: `tests/orchestrator` passes, with two strict xfails that record the fmpy chance-of-loss
+  leak of 8.2 (#2300); `tests/model_execution` and `tests/computation/test_generate_losses.py` +
+  `test_computation.py` pass. Environment limits seen locally: two `CheckConversionTools` tests
+  need a `python` executable on PATH, and five bash-only `test_losses__run_*` runs at K = CPU
+  count need more than 8 GB of memory.
 - Fixture (tests/orchestrator, K = 2): `runner.run` with the option on and off, `output/`
   byte-identical (`test_kernel.py`). Chunked: chunk 1 by bash and chunk 2 by the orchestrator,
   and the reverse, each chunk's `k.work/` byte-identical between the two, outputs (one run's by
@@ -753,10 +780,10 @@ manifest.
   off (RI, RI + RL multi-layer) byte-identical, the 3-chunk platform workflow on and off
   byte-identical, an unsupported setting falls back with the warning, a failed output job
   raises the usual kernel `OasisException`.
-- PiWind (`~/GitHub/runs/orch-bench-piwind-full`, full kernel, K = 4, S10): `runner.run` with
-  the option on (4 workers, 4 chunks), `output/` byte-identical to `ref/K4_S10` (72 files),
-  31.9 s for the whole step including 54 output jobs (1.3 s) and 4.6 s of worker setup. The run
-  directory is `phase4/K4_S10`: the reference's `input` and `static`, its summary-info files, and
+- PiWind (the full-kernel portfolio of 9.6, K = 4, S10): `runner.run` with the option on (4
+  workers, 4 chunks), `output/` byte-identical to the K4_S10 reference (72 files), 31.9 s for the
+  whole step including 54 output jobs (1.3 s) and 4.6 s of worker setup. The run directory holds
+  the reference's `input` and `static` and its summary-info files, and is run with
   `runner.run(settings, number_of_processes=4, num_reinsurance_iterations=1, orchestrator=True)`.
 
 ### 10.3 What was built (package 14 and the package 13 gaps)
@@ -766,7 +793,7 @@ manifest.
   and kills the script (exit status 143 through the trap) when it holds a line other than a blank
   line, a Python warning header (`<file>:<line>: <Category>Warning:`) or an indented
   `warnings.warn` source line, and a chunk script checks it once more before it exits (exit 1,
-  `Error detected in $LOG_DIR/stderror.err`). The orchestrator now does the same with the pool:
+  `Error detected in $LOG_DIR/stderror.err`). The orchestrator does the same with the pool:
   each worker's stderr goes to `orchestrator_worker_<n>.err`, the pool checks those files every
   2 s and once after the last worker exits with the same pattern (`pool.stderr_errors`), and a
   line it keeps fails the run (`WorkerError`, "pool worker n wrote to stderr: <line>", with the
@@ -792,12 +819,12 @@ manifest.
   `select` on them, which Windows only allows on sockets), applied explicitly or through the
   fixtures `kernel_reference`, `full_kernel_reference` and `bash_whole_run`, and skipped on
   Windows, on macOS (a pytool whose output is a regular file fails there, 10.4) or with
-  `OASIS_TEST_NO_BASH` set. 18 of the 324 tests in the CI selection are marked; two more ask for
-  `kernel_reference` only when `bash_available()`, so they compare with bash on Linux alone.
-  Still run without bash: the runner's orchestrated whole run and a fully orchestrated chunked run
-  compared with it, pool against inline streams with real stages, plans from `bash_params`,
-  chunking, fake-stage executor tests. The fixture's run directory no longer needs the bash tool
-  wrappers, and links `input`/`static` or copies them where symbolic links are not allowed.
+  `OASIS_TEST_NO_BASH` set. Two more tests ask for `kernel_reference` only when
+  `bash_available()`, so they compare with bash on Linux alone. Still run without bash: the
+  runner's orchestrated whole run and a fully orchestrated chunked run compared with it, pool
+  against inline streams with real stages, plans from `bash_params`, chunking, fake-stage executor
+  tests. The fixture's run directory does not need the bash tool wrappers, and links
+  `input`/`static` or copies them where symbolic links are not allowed.
 - **CI.** Linux: `unittest.yml` already runs every test, the bash comparisons included, on
   Python 3.10 to 3.14 (JIT on) and 3.12 (JIT off). macOS and Windows: an `Orchestrator tests`
   step in `test-macos.yml` and `test-windows.yml` (Python 3.12, against the built wheel):
@@ -821,16 +848,24 @@ manifest.
   FIFO, `/dev/shm` or `select`). Nothing found needed a change in the executor; the test fixture
   did (bash wrappers, symbolic links), as above. ELT/PLT CSVs are written in text mode, so on
   Windows they end lines with CRLF, as the pytools CLIs there do.
-
-### 10.4 What remains
-
-- **First macOS and Windows runs.** Everything that failed was in the tests or the test
+- **What the macOS and Windows runs found.** Everything that failed was in the tests or the test
   fixture, except the resource monitor on macOS: path separators in path assertions (the cli,
   the planner and genbash join with `os.sep`); the fixture's OED read through
-  `oasis_data_manager`'s `file://<path>` URL, which has an empty path on Windows (the fixture now
+  `oasis_data_manager`'s `file://<path>` URL, which has an empty path on Windows (the fixture
   passes an `OedExposure` read from Path objects); the leftover-process check seeing
   multiprocessing's resource tracker, which tqdm's lock starts under spawn; and psutil denying
-  the USS on macOS, which emptied `resource_monitor.csv` (now the RSS stands in).
+  the USS on macOS, which emptied `resource_monitor.csv` (the RSS stands in). All are fixed.
+- **Numba cache saves.** Pool workers running katpy jobs side by side on a cold cache compile
+  different variants of `merge_plt_data` / `merge_elt_data` (lists of memory maps, or with an
+  ndarray for an empty file) and could save them under the same `.nbc` name, leaving the index
+  pointing at the wrong code (an intermittent "can't unbox array" failure, seen on Windows). Each
+  worker calls `lock_cache_saves()` (`pytools/common/numba_cache.py`), which holds a lock file
+  next to the function's index while Numba saves. `oasislmf warmup` uses the same lock: its pool
+  workers take it, and it sets `OASIS_NUMBA_CACHE_LOCK=1` so that the pytools it starts as
+  commands take it too (`pytool_logging` checks the variable).
+
+### 10.4 Known limitations and open items
+
 - **OED paths on Windows (not fixed here).** `LocalStorage.get_storage_url` in
   `oasis_data_manager` returns `f"file://{Path(root_dir, filename)}"`, which on Windows is
   `file://C:\...`: urllib takes `C:` as the host and opens an empty path (`URLError`, WinError 3).
@@ -851,15 +886,15 @@ manifest.
 - **Platform.** OasisPlatform must pass `orchestrator` in the params of
   `generate_losses_chunk` / `generate_losses_output` (or `run_analysis`) to use it; nothing in
   OasisLMF changes for that. Mixed chunks are interchangeable, so a partial rollout is safe.
-- **W for local runs.** Done by package 16 (10.5): W is sized by the resource manager, K stays
-  `max_process_id` unless `chunk_factor` is set.
 
 ### 10.5 Resource manager (package 16)
 
-Why: this machine (31 GB) ran out of memory twice during the project; a bash full kernel at K12 needs
-about 23 GB (9.7). The pool uses about 240 MB per worker at S10 and 440 MB at S100 on PiWind, but a
-bigger model or portfolio can need far more per worker, and other things run on the machine. So the
-pool is sized from what it measures, not from the CPU count alone.
+Why: running out of memory is the failure that takes a machine down, and the kernel's memory need
+is not proportional to the CPU count: a bash full kernel of PiWind at K12 needs about 23 GB (9.7).
+The pool uses about 240 MB per worker at S10 and 440 MB at S100 on PiWind, but a bigger model or
+portfolio can need far more per worker, and other things run on the machine. So the pool is sized
+from what it measures, not from the CPU count alone. For local runs W is sized by the manager and
+K stays `max_process_id` unless `chunk_factor` is set (below).
 
 - **Policy** (`orchestrator/resources.py`, `ResourceManager`, a `WorkerPool` policy). Starts
   `initial_workers` (2) workers. Samples, every `sample_interval` (1 s) and as soon as a worker
@@ -889,9 +924,9 @@ pool is sized from what it measures, not from the CPU count alone.
   limit is seen. A worker's size is `rss - shared` from `memory_info` on Linux (anonymous memory: the
   libraries and memory-mapped model files are page cache shared by every worker and reclaimable, so
   this is what one more worker costs), private bytes on Windows, RSS elsewhere, summed over its
-  descendants found from one snapshot of the process table. The first version used USS
-  (`memory_full_info`) and a `children(recursive=True)` per worker: about 20 ms per worker, which on
-  PiWind slowed the output-job phase from 1.3 to 3.8 s because every finished job triggered a sample.
+  descendants found from one snapshot of the process table. USS (`memory_full_info`) with a
+  `children(recursive=True)` per worker was tried and dropped: about 20 ms per worker, which on PiWind
+  slowed the output-job phase from 1.3 to 3.8 s because every finished job triggered a sample.
 - **Where it is used.** `kernel.run_plan` (every orchestrated generate-losses step): on by default
   (`resource_manager=False` keeps W fixed), with `n_workers` (`max_process_id` = `ktools_num_processes`,
   the CPU count by default; 1 for a distributed chunk) as the hard maximum. On by default because an
@@ -899,7 +934,7 @@ pool is sized from what it measures, not from the CPU count alone.
   plentiful is small (below). The command line tool: `--resource-manager on|off`, default off, since it
   is the benchmarking tool where a fixed W is the point; `--workers` is then the maximum, with
   `--initial-workers` and `--memory-margin-mb`. `run_chunks(resource_manager=...)` takes an instance or
-  True; it is exclusive with `policy`. The pool now calls its policy on every pass of its loop, not only
+  True; it is exclusive with `policy`. The pool calls its policy on every pass of its loop, not only
   after messages, so pressure is seen while every worker is busy in a long chunk.
 - **Logs and statistics.** Every decision goes to the logger and to `orchestrator.log` with what it
   was based on, e.g. `resource manager: 2.8 s: spawn 2 -> 4 workers (room for 20 more after reserving
@@ -931,13 +966,13 @@ fixture's full kernel through `runner.run`: manager on (the default, also what t
 runs) and off byte-identical, `chunk_factor=3` with one initial worker rows-equal. `test_cli.py`: the
 options.
 
-**PiWind** (`~/GitHub/runs/orch-bench-piwind-full/phase4/K4_S10_rm`, as `phase4/K4_S10`: `runner.run`,
-4 processes, 1 RI iteration, orchestrator on, under an 8 GB cap): `output/` byte-identical to
-`ref/K4_S10` (72/72). Decisions: start 2 workers (available 7.89 GB, the cgroup's, margin 1.00 GB);
-at 2.8 s, once the first worker had built its chain (0.15 GB, estimate 0.31 GB doubled), spawn 2 -> 4
-(room for 20 more). Largest worker 0.25 GB. Wall 40.7 s against 31.9 s for the fixed W4 run: about
-2.8 s of the late start of workers 3 and 4, and 2.5 s of the output-job phase slowed by the USS
-sampling fixed afterwards (that fix was not re-run on PiWind; the machine was also busier, load 5 to 6).
+**PiWind** (the K = 4 run of 10.2: `runner.run`, 4 processes, 1 RI iteration, orchestrator on, under an
+8 GB cap): `output/` byte-identical to the K4_S10 reference (72/72). Decisions: start 2 workers
+(available 7.89 GB, the cgroup's, margin 1.00 GB); at 2.8 s, once the first worker had built its chain
+(0.15 GB, estimate 0.31 GB doubled), spawn 2 -> 4 (room for 20 more). Largest worker 0.25 GB. Wall
+40.7 s against 31.9 s for the fixed W4 run: about 2.8 s of the late start of workers 3 and 4, and 2.5 s
+of the output-job phase slowed by the USS sampling described above. The run had a load average of 5 to 6
+from other work and was not repeated after the sampling change.
 
 Open: expose `resource_manager`/`chunk_factor`/margin as run settings (now `run_plan` arguments only);
 start more workers blind when the machine obviously has room (each later worker costs the first one's
@@ -966,10 +1001,20 @@ Five of the nine fallbacks of package 13 were settings the stages can reproduce:
   worker count during a run. The output equals a bash run without them.
 
 Still falling back: a custom gulcalc and `custom_args` (an external binary or arguments of the
-getmodel command) and full correlation. gulpy (`modelpy | gulpy`) has stages since, see 10.7. Full
-correlation is broken in bash too (issue #2311): genbash creates the `full_correlation/gul_fc_P<k>`
-FIFOs and reads them, but nothing writes them since `get_getmodel_cmd` ignores `correlated_output`
-and gulpy has no `-j`.
+getmodel command), full correlation, and `rl_output`. gulpy (`modelpy | gulpy`) no longer falls
+back, see 10.7. Full correlation is broken in bash too (issue #2311): genbash creates the
+`full_correlation/gul_fc_P<k>` FIFOs and reads them, but nothing writes them since
+`get_getmodel_cmd` ignores `correlated_output` and gulpy has no `-j`. The reinsurer's loss
+(`rl_output`) is summarised per RI level by `summarypy -t rl -s` and combined across inuring
+priorities by `rlcombine`, which reads several summary streams at once and has no stage.
+
+Reinsurance inuring priorities (#2242). bash writes the final RI inuring priority's files as
+`ri_IP<n>_...` and renames them `ri_...` once the outputs are written (copies them when
+`ri_inuring_priorities` also asks for that priority). The planner takes the levels from
+`get_reinsurance_inuring_priorities`, and the plan carries the renames (`Plan.output_renames`),
+which `run_plan` and the cli apply after the output jobs. summarypy reads `risummaryxref` for ri;
+`SummaryStage` follows it, and has summarypy's `rl` run type and sentinel events (`-s`). aalpy
+gets `meanonly` (`-M`) for `alt_meanonly` (#2303).
 
 Tests: `test_plan.py` compares the plan with genbash's commands for pla (three factor cases),
 join_summary_info (option and setting) and legacy outputs, and checks that the ignored settings
@@ -1022,40 +1067,7 @@ commands against the reference checkout of `tests/orchestrator/tools/kernel_refe
 `test_plan.py` compares the plan with genbash's commands for gulpy alone, gul+il+ri with a peril
 filter and gulmc-only options, and with pla; `test_kernel.py` runs the fixture's full kernel with
 gulpy (and with gulpy and pla) under bash and the orchestrator and compares `output/` byte for
-byte. `custom_args` is now the setting the fallback test uses.
+byte. `custom_args` is the setting the fallback test uses.
 
 Timing, the test fixture's full kernel (30 events, 2 processes, every ORD output), whole
 `runner.run` wall time: gulpy 32 s with bash, 9 s with the orchestrator (gulmc: 29 s and 6 s).
-
-### 10.8 Merging release 2.5.10
-
-Main brought four changes that the stages and the planner had to follow.
-
-- Reinsurance outputs (#2242). The final RI inuring priority's files are now written as
-  `ri_IP<n>_...` and renamed `ri_...` once the outputs are written (copied instead when
-  `ri_inuring_priorities` also asks for that priority). The planner takes its levels from
-  `get_reinsurance_inuring_priorities`, and the plan carries the rename (`Plan.output_renames`,
-  `OutputRename`), which `run_plan` and the cli apply after the output jobs. summarypy reads
-  `risummaryxref` for ri, and gained the `rl` run type (`rlsummaryxref`) and sentinel events
-  (`-s`); both are in `SummaryStage`. The reinsurer's loss (`rl_output`) is now summarised per RI
-  level by `summarypy -t rl -s` and combined across inuring priorities by `rlcombine`, which reads
-  several summary streams at once. That has no stage yet, so `rl_output` raises `Unsupported` and
-  the run falls back to bash; the fm steps no longer produce gross output for rl.
-- Progress (#2224). gul tools report `gul_ready` once the model is loaded and output tools
-  `outputs_complete` when they finish, against the `gul_processes` and `outputs_total` the runner
-  announces. With a platform target, an orchestrated run announces `gul_processes` 1 and one
-  output per output job, and the pool's `milestone` callback sends `gul_ready` when the first
-  worker has built its chain and `outputs_complete` per job done. The runner announces bash's
-  totals only when the script runs.
-- aalpy mean only (#2303). The planner passes `meanonly` to aalpy for `alt_meanonly`, and the
-  rendered command has `-M`.
-- pytools logging (#2253). `pytool_logging` restores the loggers it changes from a snapshot
-  (`logging_snapshot` / `logging_restore`), as `redirect_logging` now does.
-- Numba cache saves. Pool workers running katpy jobs side by side on a cold cache compile
-  different variants of `merge_plt_data` / `merge_elt_data` (lists of memory maps, or with an
-  ndarray for an empty file) and could save them under the same `.nbc` name, leaving the index
-  pointing at the wrong code (the intermittent Windows "can't unbox array" failure). Each worker
-  calls `lock_cache_saves()` (`pytools/common/numba_cache.py`), which holds a lock file next to
-  the function's index while Numba saves. `oasislmf warmup` uses the same lock: its pool workers
-  take it, and it sets `OASIS_NUMBA_CACHE_LOCK=1` so that the pytools it starts as commands take
-  it too (`pytool_logging` checks the variable).
