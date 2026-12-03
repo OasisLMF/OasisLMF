@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from oasis_data_manager.filestore.backends.local import LocalStorage
 
-from oasislmf.pytools.common.data import correlations_dtype, item_adjustment_dtype, items_dtype
+from oasislmf.pytools.common.data import correlations_dtype, footprint_event_dtype, item_adjustment_dtype, items_dtype
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.converters.csvtobin.utils.common import df_to_ndarray
 from oasislmf.pytools.getmodel.common import Event_dtype
@@ -206,15 +206,26 @@ def test_footprint_csv_out_of_range(tmp_path):
     # areaperil 4294967298 used to be read as 2 and so matched item areaperil 2
     Path(tmp_path, 'footprint.csv').write_text(
         f'event_id,areaperil_id,intensity_bin_id,probability\n1,2,1,1.0\n1,{AREAPERIL_TOO_BIG},2,1.0\n')
-    with FootprintCsv(LocalStorage(root_dir=str(tmp_path), cache_dir=None)) as footprint:
-        with pytest.raises(OasisException, match=f'areaperil_id value {AREAPERIL_TOO_BIG}'):
-            footprint.get_event(1)
+    # checked once when the footprint is opened, not on each event
+    with pytest.raises(OasisException, match=f'footprint.csv: areaperil_id value {AREAPERIL_TOO_BIG}'):
+        with FootprintCsv(LocalStorage(root_dir=str(tmp_path), cache_dir=None)):
+            pass
 
 
 def test_footprint_csv_in_range(tmp_path):
     Path(tmp_path, 'footprint.csv').write_text('event_id,areaperil_id,intensity_bin_id,probability\n1,4294967295,1,1.0\n')
     with FootprintCsv(LocalStorage(root_dir=str(tmp_path), cache_dir=None)) as footprint:
         assert footprint.get_event(1)['areaperil_id'].tolist() == [4294967295]
+
+
+def test_footprint_csv_keeps_narrow_dtypes(tmp_path):
+    # the reader holds the whole frame while the footprint is open, so it must not stay at 64 bits
+    Path(tmp_path, 'footprint.csv').write_text('event_id,areaperil_id,intensity_bin_id,probability\n1,2,1,1.0\n2,3,4,0.5\n')
+    with FootprintCsv(LocalStorage(root_dir=str(tmp_path), cache_dir=None)) as footprint:
+        dtypes = footprint.reader.df.dtypes
+        for name in footprint_event_dtype.names:
+            assert dtypes[name] == footprint_event_dtype[name], name
+        assert footprint.get_event(2)['intensity_bin_id'].tolist() == [4]
 
 
 def test_dynamic_footprint_return_period_out_of_range():

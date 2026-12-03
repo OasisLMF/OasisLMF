@@ -33,7 +33,7 @@ from .common import (
 from oasislmf.pytools.common.data import (
     footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed
 )
-from oasislmf.utils.integer_narrowing import raise_if_out_of_range, widen_int_dtypes
+from oasislmf.utils.integer_narrowing import astype_in_range, raise_if_out_of_range, widen_int_dtypes
 from oasislmf.pytools.getmodel.dynamic_footprint import (
     LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, collapse, interpolate_brackets, is_sorted, merge_sections)
 
@@ -310,9 +310,14 @@ class FootprintCsv(Footprint):
     footprint_filenames = [csvfootprint_filename]
 
     def __enter__(self):
-        # integers are read as 64 bits and range-checked when narrowed to Event in
-        # prepare_df_data, as pandas may wrap them when read straight into 32 bits (#2197)
+        # integers are read as 64 bits, as pandas may wrap them when read straight into 32 bits,
+        # then range-checked and narrowed once here (#2197). The reader keeps the whole frame for
+        # as long as the footprint is open, so leaving it at 64 bits would hold ~75% more memory.
         self.reader = self.get_df_reader("footprint.csv", dtype=widen_int_dtypes(footprint_event_dtype))
+        df = self.reader.df
+        if isinstance(df, pd.DataFrame):  # other engines (e.g. dask) are checked per event in prepare_df_data
+            self.reader.df = astype_in_range(
+                df, {name: footprint_event_dtype[name] for name in footprint_event_dtype.names}, source=csvfootprint_filename)
 
         self.num_intensity_bins = self.reader.query(lambda df: df['intensity_bin_id'].max())
 
