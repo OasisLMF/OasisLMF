@@ -53,6 +53,13 @@ from ..common.data import null_index
 
 logger = logging.getLogger(__name__)
 
+# Optional limit on how many integer intensities, lowest to largest, an intensity_bin_dict.csv may
+# span: the lookup table has one column per intensity, so a huge span is most likely a stray row.
+# Off by default (-1), so tables that loaded before still load; set the OASIS_MAX_INTENSITY_SPAN
+# environment variable to a positive integer to turn it on.
+MAX_INTENSITY_SPAN_ENV = 'OASIS_MAX_INTENSITY_SPAN'
+DEFAULT_MAX_INTENSITY_SPAN = -1
+
 buff_size = PIPE_CAPACITY
 
 buff_int_size = buff_size // oasis_int_size
@@ -206,16 +213,37 @@ def get_intensity_bin_dict(input_path):
     """Loads the intensity bin dictionary file and creates arrays to map intensities to bins.
     Used in the dynamic footprint generation as intensities can be adjusted for defences at runtime.
 
+    The lookup table is dense, one column per integer intensity from ``intensity_min``, the lowest
+    intensity of the file, to its largest, so that gulmc finds a bin with one array read: the column
+    of an intensity is ``intensity - intensity_min``, clamped to the table. Intensities can be
+    negative, for instance flood depths below a datum.
+
+    A listed intensity is where its bin starts: it holds up to the next listed intensity of the
+    peril. So each peril's row gives an intensity the bin of the largest listed intensity at or
+    below it, and one below the peril's lowest listed intensity the bin of that lowest one, which
+    stands for that little or less, as the largest stands for that much or more. A table listing
+    every integer intensity from 0 to its largest gives the same bins as when only those were
+    supported (see #2165, #2239). Bin 0 means no damage (see gulmc's build_vuln_pdf).
+
+    If the environment variable ``OASIS_MAX_INTENSITY_SPAN`` is a positive integer, the span, from
+    the lowest intensity to the largest, is limited to that many intensities. It is unset (no
+    limit) by default; -1 or 0 also mean no limit.
+
     Args:
         input_path (str): the path pointing to the file
 
+    Raises:
+        FileNotFoundError: if there is no intensity_bin_dict.csv in ``input_path``.
+        ValueError: if the file lists one intensity of a peril twice with different bins, if it
+            spans more intensities than a set ``OASIS_MAX_INTENSITY_SPAN``, or if that variable is not
+            an integer.
+
     Returns:
-        Tuple[np.array[int32], np.array[int32, 2d]]: intensity_bin_peril_ids, a 1-d array of
-            unique encoded peril_ids (length n_perils), and intensity_bins, a 2-d array of shape
-            (n_perils, max_intensity + 1) mapping [peril_idx, intensity_value] ->
-            intensity_bin_id. Slots not present in the CSV are pre-filled with the fallback bin
-            for intensity=0 of that peril, except those above the peril's largest intensity, which
-            take its bin: the last intensity of the table stands for that much or more.
+        Tuple[np.array[int32], np.array[int32, 2d], int]: intensity_bin_peril_ids, a 1-d array of
+            unique encoded peril_ids (length n_perils); intensity_bins, a 2-d array of shape
+            (n_perils, largest intensity - intensity_min + 1) mapping
+            [peril_idx, intensity_value - intensity_min] -> intensity_bin_id; and intensity_min,
+            the intensity of the table's first column.
     """
     input_files = set(os.listdir(input_path))
     if "intensity_bin_dict.csv" not in input_files:
@@ -231,28 +259,53 @@ def get_intensity_bin_dict(input_path):
     # unique peril_ids (typically 1-3)
     unique_perils = np.unique(data[:, 0])
     n_perils = len(unique_perils)
-    max_intensity = int(data[:, 1].max())
+    intensity_min = int(data[:, 1].min())
+    n_intensities = int(data[:, 1].max()) - intensity_min + 1
+    max_span = os.environ.get(MAX_INTENSITY_SPAN_ENV, str(DEFAULT_MAX_INTENSITY_SPAN))
+    try:
+        max_span = int(max_span)
+    except ValueError:
+        raise ValueError(f"the environment variable {MAX_INTENSITY_SPAN_ENV} must be an integer (a positive limit, "
+                         f"or -1 for none), not {max_span!r}") from None
+    if 0 < max_span < n_intensities:
+        raise ValueError(
+            f"{os.path.join(input_path, 'intensity_bin_dict.csv')} spans intensities {intensity_min} to "
+            f"{int(data[:, 1].max())}, {n_intensities} values, more than the {max_span} allowed: check for a "
+            f"stray row, or set the environment variable {MAX_INTENSITY_SPAN_ENV} to a larger limit")
 
     # build peril_id -> peril_idx mapping (small linear scan is fine)
     intensity_bin_peril_ids = unique_perils.astype(np.int32)
 
-    # allocate and pre-fill with fallback (bin for intensity=0 per peril)
-    intensity_bins = np.zeros((n_perils, max_intensity + 1), dtype=np.int32)
+    # one intensity of a peril listed twice, with different bins: which one holds is not for file order to decide
+    keys, inverse = np.unique(data[:, :2], axis=0, return_inverse=True)
+    for k in np.flatnonzero(np.bincount(inverse.reshape(-1)) > 1):
+        bins = np.unique(data[inverse.reshape(-1) == k, 2])
+        if len(bins) > 1:
+            raise ValueError(f"{os.path.join(input_path, 'intensity_bin_dict.csv')} lists intensity {keys[k, 1]} of "
+                             f"peril {decode_peril_id(keys[k, 0])} with different bins: {bins.tolist()}")
+
+    intensity_bins = np.zeros((n_perils, n_intensities), dtype=np.int32)
+    listed = np.zeros((n_perils, n_intensities), dtype=np.bool_)
     for d in data:
         peril_id, intensity_val, bin_id = d[0], d[1], d[2]
         peril_idx = np.searchsorted(intensity_bin_peril_ids, peril_id)
-        intensity_bins[peril_idx, intensity_val] = bin_id
+        intensity_bins[peril_idx, intensity_val - intensity_min] = bin_id
+        listed[peril_idx, intensity_val - intensity_min] = True
 
-    # pre-fill missing slots with the fallback value (bin for intensity=0), and those above a
-    # peril's largest intensity with its bin, as gulmc clamps any larger intensity to the last slot
+    # every other column takes the bin of the peril's largest listed intensity below it, or of its
+    # lowest one if none is
+    columns = np.arange(n_intensities)
     for pi in range(n_perils):
-        fallback = intensity_bins[pi, 0]
-        peril_max = int(data[data[:, 0] == intensity_bin_peril_ids[pi], 1].max())
-        for i in range(max_intensity + 1):
-            if intensity_bins[pi, i] == 0 and i != 0:
-                intensity_bins[pi, i] = fallback if i < peril_max else intensity_bins[pi, peril_max]
+        source = np.maximum.accumulate(np.where(listed[pi], columns, -1))
+        source[source < 0] = np.argmax(listed[pi])
+        intensity_bins[pi] = intensity_bins[pi, source]
 
-    return intensity_bin_peril_ids, intensity_bins
+    return intensity_bin_peril_ids, intensity_bins, intensity_min
+
+
+def decode_peril_id(encoded):
+    """The peril code ``encode_peril_id`` encoded, for messages."""
+    return ''.join(chr((int(encoded) >> (8 * i)) & 0xFF) for i in range(4)).rstrip('\x00')
 
 
 def encode_peril_id(peril_id):
