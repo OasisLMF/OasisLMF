@@ -210,7 +210,7 @@ def test_modelpy_gulpy_stage_writes_nothing_for_an_event_without_footprint(model
     run_dir = models['plain']
     with ModelpyGulpyStage(str(run_dir), gulpy={'sample_size': 10}) as stage:
         out = io.BytesIO()
-        assert stage.process_event(int(read_event_ids(run_dir).max()) + 1000, out) is False
+        stage.process_event(int(read_event_ids(run_dir).max()) + 1000, out)
         assert out.getvalue() == b''
 
 

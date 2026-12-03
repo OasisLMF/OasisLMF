@@ -18,31 +18,26 @@ from pathlib import Path
 import numpy as np
 
 from oasislmf.pytools.common.data import write_ndarray_to_fmt_csv
-from oasislmf.pytools.common.event_stream import STREAM_HEADER_SIZE, SUMMARY_STREAM_ID, bytes_to_stream_types, stream_info_to_bytes
+from oasislmf.pytools.common.event_stream import (STREAM_HEADER_SIZE, SUMMARY_STREAM_HEADER_SIZE, SUMMARY_STREAM_ID,
+                                                  bytes_to_stream_types, stream_info_to_bytes)
 from oasislmf.pytools.common.parquet import BufferedParquetWriter
 from oasislmf.pytools.elt import manager as elt_manager
-from oasislmf.pytools.elt.data import MELT_fmt, MELT_headers, QELT_fmt, QELT_headers, SELT_fmt, SELT_headers
+from oasislmf.pytools.elt.data import (MELT_dtype, MELT_fmt, MELT_headers, QELT_dtype, QELT_fmt, QELT_headers, SELT_dtype, SELT_fmt,
+                                       SELT_headers)
 
-SUMMARY_STREAM_HEADER_SIZE = 12
 
-
-def summary_stream_header(stream_source_type, stream_agg_type, len_sample, summary_set_id=None):
-    """Build the header of a summary stream.
+def summary_stream_header(stream_source_type, stream_agg_type, len_sample):
+    """Build the 8-byte stream header ``init_streams_in`` reads from a summary stream (no summary set id).
 
     Args:
         stream_source_type (int): stream type (``SUMMARY_STREAM_ID`` for a summary stream).
         stream_agg_type (int): stream aggregation type.
         len_sample (int): sample count.
-        summary_set_id (int, optional): summary set id; the 8-byte header ``init_streams_in`` reads
-            is returned when None.
 
     Returns:
-        bytes: the 8-byte stream header, or the 12-byte summary stream header summarypy writes.
+        bytes: the 8-byte stream header.
     """
-    header = stream_info_to_bytes(stream_source_type, stream_agg_type) + np.array([len_sample], '<i4').tobytes()
-    if summary_set_id is not None:
-        header += np.array([summary_set_id], '<i4').tobytes()
-    return header
+    return stream_info_to_bytes(stream_source_type, stream_agg_type) + np.array([len_sample], '<i4').tobytes()
 
 
 def parse_summary_header(input_header):
@@ -53,7 +48,7 @@ def parse_summary_header(input_header):
             sample count, summary set id), or its first 8 bytes.
 
     Returns:
-        tuple: ``(len_sample, summary_set_id)``; summary_set_id is None for an 8-byte header.
+        int: the sample count.
 
     Raises:
         ValueError: the header is neither 8 nor 12 bytes long.
@@ -67,10 +62,7 @@ def parse_summary_header(input_header):
     len_sample = np.frombuffer(input_header[4:8], dtype=np.int32)[0]
     if stream_source_type != SUMMARY_STREAM_ID:
         raise Exception(f"unsupported stream type {stream_source_type}, {stream_agg_type}")
-    summary_set_id = None
-    if len(input_header) == SUMMARY_STREAM_HEADER_SIZE:
-        summary_set_id = int(np.frombuffer(input_header[8:], dtype=np.int32)[0])
-    return len_sample, summary_set_id
+    return len_sample
 
 
 def check_output_paths(paths, output_format):
@@ -98,26 +90,26 @@ def check_output_paths(paths, output_format):
 class TableStage:
     """Shared body of ``EltStage`` and ``PltStage``: a summary stream reader writing table rows to per-chunk files.
 
-    Subclasses set ``out_types``, ``headers`` and ``fmts`` and implement ``_make_reader``.
+    Subclasses set ``out_types``, ``headers``, ``fmts`` and ``dtypes`` and implement ``_make_reader``.
 
-    The reader used for blocks keeps one state row (blocks hold no summary set id, which is in
-    the stream header). That state is clean at every event boundary: every per-summary field is
-    cleared when a summary's closing record is read, and the only thing left behind is the id of
-    the last event, which makes the next block's first read yield that id once more with no rows.
-    ``start_chunk`` nevertheless restores the reader's initial state, so a chunk abandoned in the
-    middle of an event cannot leak into the next.
+    The reader used for blocks (``reader``, built on first use, so the tool's stream path never builds
+    it) keeps one state row (blocks hold no summary set id, which is in the stream header). That state
+    is clean at every event boundary: every per-summary field is cleared when a summary's closing
+    record is read, and the only thing left behind is the id of the last event, which makes the next
+    block's first read yield that id once more with no rows. ``start_chunk`` nevertheless restores the
+    reader's initial state, so a chunk abandoned in the middle of an event cannot leak into the next.
 
     Attributes:
         len_sample (int): sample count of the input stream.
-        summary_set_id (int | None): summary set id from a 12-byte header, else None.
     """
 
     out_types = ()
     headers = {}
     fmts = {}
+    dtypes = {}
 
     def __init__(self, run_dir, input_header, computes, output_format='bin', noheader=False):
-        """Validate the header and set up the output formats; subclasses then call ``_init_reader``.
+        """Validate the header and set up the output formats.
 
         Args:
             run_dir (str | os.PathLike | None): run directory (input files are read from its ``input``
@@ -127,15 +119,14 @@ class TableStage:
             output_format (str): 'bin', 'csv' or 'parquet'.
             noheader (bool): do not write the csv header line.
         """
-        self.len_sample, self.summary_set_id = parse_summary_header(input_header)
+        self.len_sample = parse_summary_header(input_header)
         self.run_dir = './work' if run_dir is None else run_dir
         self.output_format = output_format
         self.output_binary = output_format == "bin"
         self.output_parquet = output_format == "parquet"
         self.noheader = noheader
         self.computes = {out_type: bool(computes[out_type]) for out_type in self.out_types}
-        self.reader = None
-        """EventReader: the reader blocks are parsed with, built by ``_init_reader``."""
+        self._reader = None
         self._fresh_state = None
         self._stack = None
         self._files = {}
@@ -145,11 +136,14 @@ class TableStage:
         """Return a new reader with ``n_files`` state rows (implemented by subclasses)."""
         raise NotImplementedError
 
-    def _init_reader(self):
-        """Build the block reader once the input files are loaded."""
-        self.reader = self._make_reader(1)
-        self.reader.state["read_summary_set_id"] = True
-        self._fresh_state = self.reader.state.copy()
+    @property
+    def reader(self):
+        """EventReader: the reader blocks are parsed with, built on first use."""
+        if self._reader is None:
+            self._reader = self._make_reader(1)
+            self._reader.state["read_summary_set_id"] = True
+            self._fresh_state = self._reader.state.copy()
+        return self._reader
 
     @property
     def active_types(self):
@@ -157,10 +151,12 @@ class TableStage:
         return [out_type for out_type in self.out_types if self.computes[out_type]]
 
     def reset(self):
-        """Restore the reader's initial state and empty its row buffers."""
-        self.reader.state[:] = self._fresh_state
+        """Restore the block reader's initial state and empty its row buffers (nothing to do before it is built)."""
+        if self._reader is None:
+            return
+        self._reader.state[:] = self._fresh_state
         for out_type in self.out_types:
-            self.reader.get_data_idx(out_type)[0] = 0
+            self._reader.get_data_idx(out_type)[0] = 0
 
     def start_chunk(self, paths):
         """Open this chunk's output files and write their headers as the tool does.
@@ -177,9 +173,9 @@ class TableStage:
             raise ValueError(f"paths must be given for exactly {self.active_types}, got {sorted(paths)}")
         check_output_paths(paths.values(), self.output_format)
         self.reset()
-        self._open(paths, self.reader)
+        self._open(paths)
 
-    def _open(self, paths, reader):
+    def _open(self, paths):
         """Open the output files in ``paths`` (out_type -> path), writing csv headers as the tool does."""
         stack = ExitStack()
         files = {}
@@ -190,8 +186,7 @@ class TableStage:
                 if self.output_binary:
                     files[out_type] = stack.enter_context(open(paths[out_type], 'wb'))
                 elif self.output_parquet:
-                    dtype = reader.get_data(out_type).dtype
-                    files[out_type] = stack.enter_context(BufferedParquetWriter(paths[out_type], dtype))
+                    files[out_type] = stack.enter_context(BufferedParquetWriter(paths[out_type], self.dtypes[out_type]))
                 else:
                     out_file = stack.enter_context(open(paths[out_type], 'w'))
                     if not self.noheader:
@@ -291,12 +286,12 @@ class EltStage(TableStage):
     out_types = ("selt", "melt", "qelt")
     headers = {"selt": SELT_headers, "melt": MELT_headers, "qelt": QELT_headers}
     fmts = {"selt": SELT_fmt, "melt": MELT_fmt, "qelt": QELT_fmt}
+    dtypes = {"selt": SELT_dtype, "melt": MELT_dtype, "qelt": QELT_dtype}
 
     def __init__(self, run_dir, input_header, selt=False, melt=False, qelt=False, output_format='bin', noheader=False):
         super().__init__(run_dir, input_header, {"selt": selt, "melt": melt, "qelt": qelt}, output_format, noheader)
         self.file_data = elt_manager.read_input_files(self.run_dir, self.computes["melt"], self.computes["qelt"],
                                                       self.len_sample)
-        self._init_reader()
 
     def _make_reader(self, n_files):
         return elt_manager.ELTReader(

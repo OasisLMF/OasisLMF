@@ -21,8 +21,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 
-import numpy as np
-
+from oasislmf.pytools.common.event_stream import summary_set_stream_header
 from oasislmf.pytools.common.stage import EventBlock
 
 STAGES_MODULE = 'oasislmf.execution.orchestrator.stages'
@@ -249,7 +248,7 @@ def summary_set_header(stage, summary_set_id):
     headers = getattr(stage, 'headers', None)
     if isinstance(headers, dict):
         return bytes(headers[summary_set_id])
-    return bytes(stage.header) + np.int32(summary_set_id).tobytes()
+    return summary_set_stream_header(stage.header, summary_set_id)
 
 
 class SummaryNode:

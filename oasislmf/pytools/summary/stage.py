@@ -53,13 +53,14 @@ from oasislmf.pytools.common.event_stream import (EventReader, parse_loss_stream
                                                   mv_read, mv_write_summary_header, mv_write_sidx_loss,
                                                   SUMMARY_STREAM_ID, ITEM_STREAM, PIPE_CAPACITY,
                                                   MEAN_IDX, TIV_IDX, NUMBER_OF_AFFECTED_RISK_IDX, MAX_LOSS_IDX,
-                                                  NUM_SPECIAL_SIDX, decode_local_sidx)
+                                                  NUM_SPECIAL_SIDX, SUMMARY_STREAM_HEADER_SIZE, decode_local_sidx, summary_set_stream_header)
 from oasislmf.pytools.common.run_types import (RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_GROSS_LOSS,
                                                RUNTYPE_REINSURANCE_LOSS, LOSS_RUNTYPES)
 from oasislmf.pytools.rlcombine.reader import SENTINEL_SUMMARY_ID
 from oasislmf.utils.defaults import SUMMARY_OUTPUT
 
-logger = logging.getLogger(__name__)
+# the manager's logger, so the summarypy log reads exactly as it did before the stage was split out of run
+logger = logging.getLogger('oasislmf.pytools.summary.manager')
 
 STREAM_TYPE_ERROR = "unsupported stream type {stream_type}, {agg_type}"
 
@@ -71,7 +72,7 @@ summary_id_dtype, summary_id_dtype_size = def_to_type_and_size('summary_id')
 
 SPECIAL_SIDX_COUNT = 6  # 0 is included as a special sidx
 SUMMARY_HEADER_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + SPECIAL_SIDX_COUNT * (loss_pair_size)
-SUMMARY_META_SIZE = 4 + 4 + summaryset_id_dtype_size  # (stream_type, sample size , summary_set_id)
+SUMMARY_META_SIZE = SUMMARY_STREAM_HEADER_SIZE  # (stream_type, sample size , summary_set_id)
 SIDX_LOSS_WRITE_SIZE = 2 * (loss_pair_size)
 SENTINEL_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + loss_pair_size
 
@@ -667,11 +668,9 @@ class SummaryStage:
 
         self.out_byte_mv = np.frombuffer(buffer=memoryview(bytearray(PIPE_CAPACITY)), dtype='b')
 
-        self.headers = {
-            summary_set_id: (stream_info_to_bytes(SUMMARY_STREAM_ID, ITEM_STREAM) + len_sample.tobytes()
-                             + summaryset_id_dtype.type(summary_set_id).tobytes())
-            for summary_set_id in self.summary_set_ids
-        }
+        stream_header = stream_info_to_bytes(SUMMARY_STREAM_ID, ITEM_STREAM) + len_sample.tobytes()
+        self.headers = {summary_set_id: summary_set_stream_header(stream_header, summary_set_id)
+                        for summary_set_id in self.summary_set_ids}
         """dict: summary_set_id -> the 12-byte summary stream header summarypy writes before the first event of that
         set (it carries the set id, so it differs per set)."""
 

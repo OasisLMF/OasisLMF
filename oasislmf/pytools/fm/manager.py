@@ -23,6 +23,11 @@ def run(create_financial_structure_files, **kwargs):
 
 @redirect_logging(exec_name='fmpy')
 def run_synchronous(allocation_rule, files_in, files_out, net_loss, storage_method, **kwargs):
+    """Run fmpy over ``files_in`` (stdin if None), see ``run_synchronous_sparse`` for the outputs.
+
+    ``resolve_allocation_rule`` is called only for its check, so that net loss with allocation rule 0 fails before
+    any input is read, as it always has; its result is not needed, since ``FmStage`` resolves the rule itself.
+    """
     resolve_allocation_rule(allocation_rule, net_loss is not None)
 
     if files_out is not None:

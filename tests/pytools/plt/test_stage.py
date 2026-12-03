@@ -149,7 +149,7 @@ def test_header_validation():
     run_dir = ASSETS_DIR / "all_files"
     header = SUMMARY_STREAM.read_bytes()[:SUMMARY_HEADER_SIZE]
     with make_stage(run_dir, header[:8], ("splt",)) as stage:
-        assert stage.len_sample == 100 and stage.summary_set_id is None
+        assert stage.len_sample == 100
     with pytest.raises(ValueError):
         make_stage(run_dir, header[:10], ("splt",))
     gul_header = stream_info_to_bytes(GUL_STREAM_ID, 1) + header[4:]

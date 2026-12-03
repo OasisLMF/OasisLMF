@@ -15,7 +15,8 @@ them; this module looks them up through the ``manager`` module at call time.
 """
 from oasislmf.pytools.elt.stage import TableStage
 from oasislmf.pytools.plt import manager as plt_manager
-from oasislmf.pytools.plt.data import MPLT_fmt, MPLT_headers, QPLT_fmt, QPLT_headers, SPLT_fmt, SPLT_headers
+from oasislmf.pytools.plt.data import (MPLT_dtype, MPLT_fmt, MPLT_headers, QPLT_dtype, QPLT_fmt, QPLT_headers, SPLT_dtype, SPLT_fmt,
+                                       SPLT_headers)
 
 
 class PltStage(TableStage):
@@ -39,11 +40,11 @@ class PltStage(TableStage):
     out_types = ("splt", "mplt", "qplt")
     headers = {"splt": SPLT_headers, "mplt": MPLT_headers, "qplt": QPLT_headers}
     fmts = {"splt": SPLT_fmt, "mplt": MPLT_fmt, "qplt": QPLT_fmt}
+    dtypes = {"splt": SPLT_dtype, "mplt": MPLT_dtype, "qplt": QPLT_dtype}
 
     def __init__(self, run_dir, input_header, splt=False, mplt=False, qplt=False, output_format='bin', noheader=False):
         super().__init__(run_dir, input_header, {"splt": splt, "mplt": mplt, "qplt": qplt}, output_format, noheader)
         self.file_data = plt_manager.read_input_files(self.run_dir, self.computes["qplt"], self.len_sample)
-        self._init_reader()
 
     def _make_reader(self, n_files):
         return plt_manager.PLTReader(

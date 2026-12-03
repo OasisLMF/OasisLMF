@@ -17,6 +17,8 @@ from .data import def_to_type_and_size, sidx as sidx_definition
 # streams
 PIPE_CAPACITY = 65536  # bytes
 STREAM_HEADER_SIZE = 8  # bytes: stream type and sample count
+summaryset_id_dtype, summaryset_id_dtype_size = def_to_type_and_size('summaryset_id')
+SUMMARY_STREAM_HEADER_SIZE = STREAM_HEADER_SIZE + summaryset_id_dtype_size  # bytes: stream header and summary set id
 
 # stream source type
 CDF_STREAM_ID = 0
@@ -267,6 +269,19 @@ def stream_info_to_bytes(stream_source_type, stream_agg_type):
         return bytes
     """
     return np.array([stream_agg_type], '<i4').tobytes()[:3] + np.int8(stream_source_type).tobytes()
+
+
+def summary_set_stream_header(stream_header, summary_set_id):
+    """The header summarypy writes before the stream of one summary set: the stream header, then the set id.
+
+    Args:
+        stream_header (bytes): the ``STREAM_HEADER_SIZE``-byte stream header (stream type and sample count).
+        summary_set_id (int): the summary set id.
+
+    Returns:
+        bytes: the ``SUMMARY_STREAM_HEADER_SIZE``-byte summary stream header.
+    """
+    return bytes(stream_header) + summaryset_id_dtype.type(summary_set_id).tobytes()
 
 
 def bytes_to_stream_types(stream_header):

@@ -227,9 +227,9 @@ def test_header_validation(elt_run_dir):
     data = SUMMARY_STREAM.read_bytes()
     header = data[:SUMMARY_HEADER_SIZE]
     with make_stage(elt_run_dir, header[:8], ("selt",)) as stage:
-        assert stage.len_sample == 100 and stage.summary_set_id is None
+        assert stage.len_sample == 100
     with make_stage(elt_run_dir, header, ("selt",)) as stage:
-        assert stage.len_sample == 100 and stage.summary_set_id == 1
+        assert stage.len_sample == 100
     with pytest.raises(ValueError):
         make_stage(elt_run_dir, header[:10], ("selt",))
     gul_header = stream_info_to_bytes(GUL_STREAM_ID, 1) + header[4:]
@@ -267,3 +267,17 @@ def test_stage_lifecycle_errors(elt_run_dir, tmp_path):
     stage.close()
     with pytest.raises(ValueError, match="stage is closed"):
         stage.start_chunk({"selt": tmp_path / "c.csv", "qelt": tmp_path / "d.csv"})
+
+
+def test_eltpy_builds_only_the_reader_of_its_streams(elt_run_dir, tmp_path, monkeypatch):
+    """The command reads streams with a reader of its own; the stage's block reader is never built."""
+    built = []
+    make_reader = EltStage._make_reader
+
+    def counting_make_reader(self, n_files):
+        built.append(n_files)
+        return make_reader(self, n_files)
+
+    monkeypatch.setattr(EltStage, '_make_reader', counting_make_reader)
+    eltpy_outputs(elt_run_dir, SUMMARY_STREAM, ("selt", "qelt"), "csv", False, tmp_path, "cli")
+    assert built == [1]

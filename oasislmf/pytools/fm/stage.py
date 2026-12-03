@@ -23,7 +23,8 @@ from .compute_sparse import load_net_value
 from .financial_structure import load_financial_structure
 from .stream_sparse import FMReader, EventWriterSparse, EventWriterOrderedOutputSparse
 
-logger = logging.getLogger(__name__)
+# the manager's logger, so the fmpy log reads exactly as it did before the stage was split out of run
+logger = logging.getLogger('oasislmf.pytools.fm.manager')
 
 STREAM_TYPE_ERROR = 'unsupported stream_type {stream_type} (most probable cause is that the up stream data are incorrect)'
 

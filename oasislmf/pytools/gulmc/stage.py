@@ -459,11 +459,6 @@ class GulmcStage:
             event_id (int): the event to compute.
             out: sink with a ``write(data)`` method, ``data`` being a ``memoryview`` of bytes.
 
-        Returns:
-            bool: False if the event was skipped because its footprint touches no item, True otherwise
-            (including an event with no footprint). ``run`` skips its progress-ping check after
-            the former, as gulmc always has.
-
         Raises:
             RuntimeError: if the compute kernel asks to be resumed without having made progress.
         """
@@ -474,7 +469,7 @@ class GulmcStage:
 
         if event_footprint is None:
             logger.info(f"event {event_id} SKIPPED - no footprint")
-            return True
+            return
 
         Nhaz_arr_this_event, haz_pdf = gulmc_manager.process_areaperils_in_footprint(
             event_footprint,
@@ -485,7 +480,7 @@ class GulmcStage:
             self.fp_haz_arr_ptr)
         if Nhaz_arr_this_event == 0:
             logger.info(f"event {event_id} SKIPPED - no items")
-            return False
+            return
 
         self.items_event_data, rng_index, hazard_rng_index, self.byte_mv = gulmc_manager.reconstruct_coverages(
             compute_info,

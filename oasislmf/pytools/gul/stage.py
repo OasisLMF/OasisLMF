@@ -310,21 +310,18 @@ class ModelpyGulpyStage:
     def process_event(self, event_id, out):
         """Compute the ground up losses of one event and write its bytes to ``out``.
 
+        An event modelpy writes no record for (no footprint) writes nothing, as gulpy never sees it.
+
         Args:
             event_id (int): the event to compute.
             out: sink with a ``write(data)`` method.
-
-        Returns:
-            bool: False if modelpy wrote no record for the event (so nothing is written), True otherwise.
         """
         block = self._cdf_block
         block.clear()
         self.modelpy.process_event(event_id, block)
         event_data = self.gulpy.read_block(block.view())
-        if event_data is None:
-            return False
-        self.gulpy.process_cdf_event(event_data, out)
-        return True
+        if event_data is not None:
+            self.gulpy.process_cdf_event(event_data, out)
 
     def close(self):
         """Release the footprint."""
