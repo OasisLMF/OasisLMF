@@ -18,15 +18,15 @@ so you will need to install a newer version.
 **Option A — Homebrew (recommended):**
 
 ```bash
-brew install python@3.12
+brew install python@3.15
 ```
 
 **Option B — pyenv:**
 
 ```bash
 brew install pyenv
-pyenv install 3.12
-pyenv local 3.12
+pyenv install 3.15
+pyenv local 3.15
 ```
 
 Verify your Python version:
@@ -194,7 +194,7 @@ functions are defined at module level (not as class static methods or lambdas).
 - **ktools C binaries** are not distributed via pip for macOS ARM64. Use the
   Python-based kernel tools or build ktools from source.
 - **macOS < 12 (Monterey)**: scipy ARM64 wheels require macOS 12+.
-- **Python versions**: CI installs and smoke-tests the macOS arm64 wheel on Python 3.12
+- **Python versions**: CI installs and smoke-tests the macOS arm64 wheel on Python 3.11
   and 3.15. Wheels are built for 3.11–3.15.
 
 ## Architecture Verification

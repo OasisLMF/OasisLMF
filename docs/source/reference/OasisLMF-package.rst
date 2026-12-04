@@ -156,7 +156,7 @@ macOS Apple Silicon (M1/M2/M3/M4)
 
 OasisLMF installs natively on Apple Silicon Macs via ``pip install oasislmf``. Ensure you have:
 
-* **Python 3.11+** — the system Python on macOS is 3.9; install a newer version via ``brew install python@3.12`` or ``pyenv``.
+* **Python 3.11+** — the system Python on macOS is 3.9; install a newer version via ``brew install python@3.15`` or ``pyenv``.
 * **macOS 12 (Monterey) or later** — required for scipy ARM64 wheels.
 
 For the optional spatial packages (``pip install "oasislmf[spatial]"``), also install:
