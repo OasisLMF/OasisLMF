@@ -940,7 +940,10 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         if hasattr(self, step_name):
             step_function = getattr(self, step_name)
         else:
-            if step_config['type'] == 'combine':  # we need to build the child function
+            step_type = step_config['type']
+            logger.info("%sCreating '%s' (%s) lookup step...", self._step_log_prefix(), step_name, step_type)
+            start = time.perf_counter()
+            if step_type == 'combine':  # we need to build the child function
                 if function_being_set is None:  # make sure we catch cyclic strategy definition
                     function_being_set = {step_name}
                 elif step_name in function_being_set:
@@ -955,13 +958,39 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                         step_name=child_step_name,
                         step_config=child_step_config,
                         function_being_set=function_being_set)
-                    functions.append({'name': child_step_name, 'function': child_fct,
+                    functions.append({'name': child_step_name,
+                                      'function': self._logged_step_function(child_step_name, child_step_config['type'], child_fct),
                                       'columns': set(child_step_config.get("columns", []))})
                 step_config['parameters']['strategy'] = functions
 
-            step_function = getattr(self, f"build_{step_config['type']}")(**step_config['parameters'])
+            step_function = getattr(self, f"build_{step_type}")(**step_config['parameters'])
+            logger.info("%sCreated '%s' (%s) lookup step in %.2fs.",
+                        self._step_log_prefix(), step_name, step_type, time.perf_counter() - start)
             setattr(self, step_name, step_function)
         return step_function
+
+    def _step_log_prefix(self):
+        """Prefix of the step log lines naming this lookup's worker (its lookup_id), so the lines of
+        multiprocess lookups can be told apart. Empty for a single process lookup (lookup_id None).
+        """
+        lookup_id = self.config.get('lookup_id')
+        return '' if lookup_id is None else f'[lookup {lookup_id}] '
+
+    def _run_step(self, step_name, step_type, step_function, locations):
+        """Run step_function on locations, logging the step and how long it took."""
+        level = getattr(self, '_step_run_log_level', logging.INFO)
+        prefix = self._step_log_prefix()
+        logger.log(level, "%sRunning '%s' (%s) lookup step on %d rows...", prefix, step_name, step_type, len(locations))
+        start = time.perf_counter()
+        locations = step_function(locations)
+        logger.log(level, "%sCompleted '%s' (%s) lookup step in %.2fs.", prefix, step_name, step_type, time.perf_counter() - start)
+        return locations
+
+    def _logged_step_function(self, step_name, step_type, step_function):
+        """Wrap the function of a combine's child step so that it logs its runs like the top level steps."""
+        def logged_step_function(locations):
+            return self._run_step(step_name, step_type, step_function, locations)
+        return logged_step_function
 
     def process_locations(self, locations):
         missing = [key for key in ('step_definition', 'strategy') if not self.config.get(key)]
@@ -985,7 +1014,10 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
         locations['status'] = OASIS_KEYS_STATUS['success']['id']
         locations['message'] = ''
 
-        # process each step of the strategy
+        # process each step of the strategy. Steps run once per location chunk, so step timings are
+        # logged at INFO for the first chunk this lookup processes and at DEBUG after that.
+        self._step_run_log_level = logging.DEBUG if getattr(self, '_logged_step_runs', False) else logging.INFO
+        self._logged_step_runs = True
         for step_name in self.config["strategy"]:
             step_config = self.config['step_definition'][step_name]
             needed_column = set(step_config.get("columns", []))
@@ -993,7 +1025,7 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                 raise OasisException(
                     f"Key Server Issue: missing columns {needed_column.difference(locations.columns)} for step {step_name}")
             step_function = self.set_step_function(step_name, step_config)
-            locations = step_function(locations)
+            locations = self._run_step(step_name, step_config['type'], step_function, locations)
 
         key_columns = [
             'loc_id', 'peril_id', 'coverage_type', 'area_peril_id',
