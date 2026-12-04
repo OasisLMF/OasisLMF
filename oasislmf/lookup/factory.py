@@ -331,7 +331,7 @@ class BasicKeyServer:
         lookup_config['lookup_id'] = lookup_id
         lookup_interface_version = getattr(lookup_cls, 'interface_version', '0')
         if lookup_interface_version == '1':
-            return lookup_cls(config,
+            return lookup_cls(lookup_config,
                               config_dir=config_dir,
                               user_data_dir=user_data_dir,
                               output_dir=output_dir)
