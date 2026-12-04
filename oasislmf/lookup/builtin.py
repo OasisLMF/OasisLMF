@@ -1265,7 +1265,11 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                 # Keep each row's status and message from before the combine. A child that fails a row can
                 # set them (e.g. a merge's on_missing), but the next child gets another go at that row, so
                 # each child starts from the earlier steps' values, and only the last child's failure sticks.
-                prior = {col: f'_oasis_or_prior_{col}' for col in ('status', 'message') if col in locations.columns}
+                # An 'or' nested in another 'or' gets its own column names, so it can't drop the outer one's.
+                level = 0
+                while any(f'_oasis_or_prior{level}_{col}' in locations.columns for col in ('status', 'message')):
+                    level += 1
+                prior = {col: f'_oasis_or_prior{level}_{col}' for col in ('status', 'message') if col in locations.columns}
                 for col, prior_col in prior.items():
                     locations[prior_col] = locations[col]
                 initial_columns = locations.columns
