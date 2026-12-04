@@ -1954,6 +1954,41 @@ def test_merge_on_missing_in_or_combine_is_cleared_when_a_fallback_matches(tmp_p
     assert keys["area_peril_id"].tolist() == [1, 3, 2, OASIS_UNKNOWN_ID]
 
 
+def test_merge_on_missing_in_nested_or_combines(tmp_path, modelled_countries_path):
+    """An 'or' combine inside another keeps its saved status apart from the outer one's, so each level
+    restores its own rows, and none of the saved-status columns reach the keys."""
+    fallback_path, last_path = tmp_path / "fallback_countries.csv", tmp_path / "last_countries.csv"
+    pd.DataFrame({"countrycode": ["US"], "area_peril_id": [3]}).to_csv(fallback_path, index=False)
+    pd.DataFrame({"countrycode": ["JP"], "area_peril_id": [4]}).to_csv(last_path, index=False)
+
+    def merge_step(path, message):
+        return {"type": "merge", "columns": ["countrycode"],
+                "parameters": {"file_path": str(path), "id_columns": ["area_peril_id"],
+                               "on_missing": {"status": "notmodelled", "message": message}}}
+
+    def or_step(*strategy):
+        return {"type": "combine", "columns": ["countrycode"],
+                "parameters": {"id_columns": ["area_peril_id"], "strategy": list(strategy)}}
+
+    config = {"strategy": ["country", "vulnerability"], "step_definition": {
+        "country": or_step("inner", "last"),
+        "inner": or_step("main", "fallback"),
+        "main": merge_step(modelled_countries_path, "not in main"),
+        "fallback": merge_step(fallback_path, "not in fallback"),
+        "last": merge_step(last_path, "not in last"),
+        "vulnerability": {"type": "prepare", "columns": ["peril_id", "coverage_type"],
+                          "parameters": {"vulnerability_id": {"default": 1}}},
+    }}
+    locations = pd.DataFrame({"loc_id": [1, 2, 3, 4, 5], "peril_id": ["WTC"] * 5, "coverage_type": [1] * 5,
+                              "countrycode": ["FR", "US", "DE", "JP", "GB"]})
+    keys = Lookup(config=config).process_locations(locations).sort_values("loc_id")
+    success, notmodelled = OASIS_KEYS_STATUS["success"]["id"], OASIS_KEYS_STATUS["notmodelled"]["id"]
+    assert keys["status"].tolist() == [success] * 4 + [notmodelled]
+    assert keys["message"].tolist() == ["", "", "", "", "not in last"]
+    assert keys["area_peril_id"].tolist() == [1, 3, 2, 4, OASIS_UNKNOWN_ID]
+    assert not [col for col in keys.columns if col.startswith("_oasis_or_prior")]
+
+
 # --- sorted_lookup (#2284 item 6) ---------------------------------------------
 
 @pytest.fixture
