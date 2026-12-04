@@ -35,6 +35,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from oasislmf.pytools.common.numba_cache import CACHE_LOCK_ENV, lock_cache_saves
+
 
 # ---------------------------------------------------------------------------
 # Locate bundled warmup assets inside the installed package.
@@ -410,6 +412,11 @@ ALL_SILENT_TASKS = {
 def warmup(max_workers=None):
     """Run all JIT compilations in parallel.
 
+    Every process of the warmup saves to the Numba cache under the file lock of ``pytools.common.numba_cache``, so
+    that concurrent compilations of one function keep each variant with its own code: the pool workers take it
+    themselves, and ``CACHE_LOCK_ENV`` is set while the pool runs so that the pytools they start as commands (the
+    bash kernel of ``_compile_fmpy``, the ``_run_stage`` runs) take it too.
+
     Args:
         max_workers: Max parallel processes. Defaults to cpu_count.
 
@@ -430,21 +437,29 @@ def warmup(max_workers=None):
         has_tqdm = False
 
     errors = {}
-    with ProcessPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(fn): name for name, fn in ALL_SILENT_TASKS.items()}
-        pbar = tqdm(total=len(futures), desc="warmup", unit="task",
-                    bar_format="{desc}: {bar} {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if has_tqdm else None
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                errors[name] = e
+    previous_lock_env = os.environ.get(CACHE_LOCK_ENV)
+    os.environ[CACHE_LOCK_ENV] = '1'
+    try:
+        with ProcessPoolExecutor(max_workers=max_workers, initializer=lock_cache_saves) as pool:
+            futures = {pool.submit(fn): name for name, fn in ALL_SILENT_TASKS.items()}
+            pbar = tqdm(total=len(futures), desc="warmup", unit="task",
+                        bar_format="{desc}: {bar} {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if has_tqdm else None
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    errors[name] = e
+                if pbar:
+                    pbar.set_postfix_str(name)
+                    pbar.update(1)
             if pbar:
-                pbar.set_postfix_str(name)
-                pbar.update(1)
-        if pbar:
-            pbar.close()
+                pbar.close()
+    finally:
+        if previous_lock_env is None:
+            os.environ.pop(CACHE_LOCK_ENV, None)
+        else:
+            os.environ[CACHE_LOCK_ENV] = previous_lock_env
     return errors
 
 
