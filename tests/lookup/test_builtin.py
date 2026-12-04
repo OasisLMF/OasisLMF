@@ -24,6 +24,7 @@ from oasislmf.lookup.builtin import (
     z_index_to_normal,
     write_sorted_lookup,
 )
+from oasislmf.lookup.factory import BasicKeyServer
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.utils.status import (
     OASIS_KEYS_STATUS,
@@ -1842,27 +1843,68 @@ def _step_logging_config():
     }
 
 
+def _step_log_messages(caplog):
+    return [(r.levelname, r.getMessage()) for r in caplog.records if "lookup step" in r.getMessage()]
+
+
+def _timed(message):
+    """Replace the timing of a Created/Completed step log line so it can be compared exactly."""
+    return re.sub(r" in \d+\.\d\ds\.$", " in <t>s.", message)
+
+
 def test_process_locations_logs_step_creation_and_runs(caplog):
-    """Each step logs when it is built (with combine children) and when it runs, with timings (#2202)."""
+    """Each step logs when it is built and when it runs, with timings, combine children included (#2202)."""
     lookup = Lookup(config=_step_logging_config())
     locations = pd.DataFrame({"loc_id": [1, 2, 3]})
 
     with caplog.at_level("DEBUG", logger="oasislmf.lookup.builtin"):
         lookup.process_locations(locations)
-    messages = [(r.levelname, r.getMessage()) for r in caplog.records if "lookup step" in r.getMessage()]
+    messages = _step_log_messages(caplog)
 
-    assert [m for _, m in messages] == [
+    assert [_timed(m) for _, m in messages] == [
         "Creating 'area' (combine) lookup step...",
         "Creating 'pivot' (simple_pivot) lookup step...",
-        messages[2][1],
-        messages[3][1],
+        "Created 'pivot' (simple_pivot) lookup step in <t>s.",
+        "Created 'area' (combine) lookup step in <t>s.",
         "Running 'area' (combine) lookup step on 3 rows...",
-        messages[5][1],
+        "Running 'pivot' (simple_pivot) lookup step on 3 rows...",
+        "Completed 'pivot' (simple_pivot) lookup step in <t>s.",
+        "Completed 'area' (combine) lookup step in <t>s.",
     ]
-    assert re.fullmatch(r"Created 'pivot' \(simple_pivot\) lookup step in \d+\.\d\ds\.", messages[2][1])
-    assert re.fullmatch(r"Created 'area' \(combine\) lookup step in \d+\.\d\ds\.", messages[3][1])
-    assert re.fullmatch(r"Completed 'area' \(combine\) lookup step in \d+\.\d\ds\.", messages[5][1])
     assert {level for level, _ in messages} == {"INFO"}
+
+
+def test_process_locations_logs_nested_combine_child_runs(caplog):
+    """The children of a combine nested in another combine log their runs too, on the rows they get."""
+    def pivot(area_peril_id):
+        return {"type": "simple_pivot", "parameters": {"pivots": [{"new_cols": {
+            "peril_id": "WTC", "coverage_type": 1, "area_peril_id": area_peril_id, "vulnerability_id": 1}}]}}
+
+    config = {
+        "step_definition": {
+            "known": pivot(1),
+            "unknown": pivot(OASIS_UNKNOWN_ID),
+            "inner": {"type": "combine", "parameters": {"id_columns": ["area_peril_id"], "strategy": ["unknown"]}},
+            "outer": {"type": "combine", "parameters": {"id_columns": ["area_peril_id"], "strategy": ["inner", "known"]}},
+        },
+        "strategy": ["outer"],
+    }
+    lookup = Lookup(config=config)
+
+    with caplog.at_level("INFO", logger="oasislmf.lookup.builtin"):
+        lookup.process_locations(pd.DataFrame({"loc_id": [1, 2]}))
+    runs = [_timed(m) for _, m in _step_log_messages(caplog) if m.startswith(("Running", "Completed"))]
+
+    assert runs == [
+        "Running 'outer' (combine) lookup step on 2 rows...",
+        "Running 'inner' (combine) lookup step on 2 rows...",
+        "Running 'unknown' (simple_pivot) lookup step on 2 rows...",
+        "Completed 'unknown' (simple_pivot) lookup step in <t>s.",
+        "Completed 'inner' (combine) lookup step in <t>s.",
+        "Running 'known' (simple_pivot) lookup step on 2 rows...",
+        "Completed 'known' (simple_pivot) lookup step in <t>s.",
+        "Completed 'outer' (combine) lookup step in <t>s.",
+    ]
 
 
 def test_process_locations_logs_later_chunk_runs_at_debug(caplog):
@@ -1873,8 +1915,30 @@ def test_process_locations_logs_later_chunk_runs_at_debug(caplog):
 
     with caplog.at_level("DEBUG", logger="oasislmf.lookup.builtin"):
         lookup.process_locations(pd.DataFrame({"loc_id": [3, 4, 5, 6]}))
-    messages = [(r.levelname, r.getMessage()) for r in caplog.records if "lookup step" in r.getMessage()]
+    messages = _step_log_messages(caplog)
 
-    assert not any(m.startswith("Creat") for _, m in messages)
-    assert messages[0] == ("DEBUG", "Running 'area' (combine) lookup step on 4 rows...")
-    assert messages[1][0] == "DEBUG" and messages[1][1].startswith("Completed 'area' (combine) lookup step in ")
+    assert [(level, _timed(m)) for level, m in messages] == [
+        ("DEBUG", "Running 'area' (combine) lookup step on 4 rows..."),
+        ("DEBUG", "Running 'pivot' (simple_pivot) lookup step on 4 rows..."),
+        ("DEBUG", "Completed 'pivot' (simple_pivot) lookup step in <t>s."),
+        ("DEBUG", "Completed 'area' (combine) lookup step in <t>s."),
+    ]
+
+
+def test_step_log_lines_name_the_multiprocess_lookup_worker(caplog):
+    """A lookup made for a multiprocess worker prefixes its step log lines with its lookup_id, so the
+    workers' lines can be told apart; a single process lookup (lookup_id None) has no prefix."""
+    worker_lookup = BasicKeyServer.create_lookup(Lookup, _step_logging_config(), None, None, None, lookup_id=2)
+    single_lookup = BasicKeyServer.create_lookup(Lookup, _step_logging_config(), None, None, None, lookup_id=None)
+
+    with caplog.at_level("INFO", logger="oasislmf.lookup.builtin"):
+        worker_lookup.process_locations(pd.DataFrame({"loc_id": [1]}))
+    worker_messages = [_timed(m) for _, m in _step_log_messages(caplog)]
+    caplog.clear()
+    with caplog.at_level("INFO", logger="oasislmf.lookup.builtin"):
+        single_lookup.process_locations(pd.DataFrame({"loc_id": [1]}))
+    single_messages = [_timed(m) for _, m in _step_log_messages(caplog)]
+
+    assert len(worker_messages) == 8 and all(m.startswith("[lookup 2] ") for m in worker_messages)
+    assert "[lookup 2] Running 'pivot' (simple_pivot) lookup step on 1 rows..." in worker_messages
+    assert single_messages == [m[len("[lookup 2] "):] for m in worker_messages]
