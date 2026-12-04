@@ -572,7 +572,7 @@ def _loadtxt_whole_number_ints(file_in, filepath, use_dtype, usecols):
         if not np.isfinite(values).all() or (values != np.floor(values)).any():
             bad = values[~np.isfinite(values) | (values != np.floor(values))][0]
             raise OasisException(f"{filepath}: {name} has a value that is not a whole number: {bad}")
-        if len(values) and np.abs(values).max() > 2 ** 53:  # beyond float64's exact integers
+        if len(values) and np.abs(values).max() >= 2 ** 53:  # 2**53 + 1 reads as 2**53, so from 2**53 up the float may not be exact
             file_in.seek(start)
             column = usecols[use_dtype.names.index(name)]
             text = np.atleast_1d(np.loadtxt(file_in, delimiter=',', dtype='U32', usecols=[column]))

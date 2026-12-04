@@ -104,6 +104,12 @@ def _load_big(tmp_path, values, dtype=BIG_DTYPE):
     return load_as_ndarray(str(tmp_path), "big", dtype)
 
 
+def test_load_as_ndarray__csv_just_above_2_53_with_a_float_row(tmp_path):
+    """2**53 + 1 reads as the float 2**53, so the 2**53 bound itself must send the column to the text path."""
+    result = _load_big(tmp_path, ["5.0", "9007199254740993"])
+    assert result["AreaPerilID"].tolist() == [5, 9007199254740993]
+
+
 def test_load_as_ndarray__csv_beyond_float64_precision_exponent_and_trailing_zeros(tmp_path):
     result = _load_big(tmp_path, ["1.8446744073709551615e19", "9007199254740993.000", "+9007199254740995"])
     assert result["AreaPerilID"].tolist() == [18446744073709551615, 9007199254740993, 9007199254740995]
