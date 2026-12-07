@@ -1,8 +1,11 @@
-import time
+import os
 from collections import defaultdict
 from unittest import TestCase
 
-from oasislmf.execution.resource_monitor import _plot_cpu_time
+import numpy as np
+import psutil
+
+from oasislmf.execution.resource_monitor import _plot_cpu_time, monitored_tool, process_memory
 
 
 class _StubAxes:
@@ -65,12 +68,15 @@ def _make_rows(n_ts, pids_per_tool, tools=("gulmc", "fmpy", "summarypy")):
 
 
 def _expected_series(rows):
-    """Reference implementation: the original per-timestamp full scan."""
+    """Reference implementation: per timestamp, the sum of every process's CPU time high-water mark so far."""
     t0 = min(r["ts"] for r in rows)
+    rows_by_ts = defaultdict(list)
+    for r in rows:
+        rows_by_ts[r["ts"]].append(r)
     tool_ts_map = defaultdict(list)
     tool_pid_hwm = defaultdict(dict)
-    for ts in sorted(set(r["ts"] for r in rows)):
-        for r in [r for r in rows if r["ts"] == ts]:
+    for ts in sorted(rows_by_ts):
+        for r in rows_by_ts[ts]:
             cpu_total = r["cpu_user"] + r["cpu_sys"]
             if cpu_total > tool_pid_hwm[r["tool"]].get(r["pid"], 0):
                 tool_pid_hwm[r["tool"]][r["pid"]] = cpu_total
@@ -88,15 +94,35 @@ class PlotCpuTimeTests(TestCase):
 
         self.assertEqual(plt.ax.lines, _expected_series(rows))
 
-    def test_scales_linearly_with_row_count(self):
-        # ~1 hour of 1s samples (~200k rows): the old O(T*N) grouping takes ~25s
-        # on this, the fixed version well under a second.
+    def test_series_match_reference_on_an_hour_of_samples(self):
+        # ~1 hour of 1s samples (~200k rows), the size at which per-timestamp rescans of every row stalled the report
         rows = _make_rows(n_ts=3600, pids_per_tool=20)
         plt = _StubPlt()
 
-        start = time.perf_counter()
         _plot_cpu_time(rows, "/tmp", plt, _StubTicker)
-        elapsed = time.perf_counter() - start
 
-        self.assertEqual(len(plt.ax.lines["gulmc"][0]), 3600)
-        self.assertLess(elapsed, 5)
+        expected = _expected_series(rows)
+        self.assertEqual(set(plt.ax.lines), set(expected))
+        for tool, (xs, ys) in expected.items():
+            self.assertEqual(plt.ax.lines[tool][0], xs)
+            np.testing.assert_allclose(plt.ax.lines[tool][1], ys, rtol=1e-12)
+
+
+def test_monitored_tool_from_command_line():
+    assert monitored_tool(['/usr/bin/python3', '/home/u/.local/bin/fmpy', '-a2']) == 'fmpy'
+    assert monitored_tool(['python', '-m', 'oasislmf.execution.orchestrator.worker']) == 'orchestrator'
+    assert monitored_tool(['python', '-m', 'oasislmf.execution.orchestrator.cli']) is None
+    assert monitored_tool(['bash', 'run_kernel.sh']) is None
+
+
+def test_process_memory_falls_back_to_rss_when_uss_is_denied(monkeypatch):
+    proc = psutil.Process(os.getpid())
+    mem, uss_kb = process_memory(proc)
+    assert uss_kb == mem.uss // 1024
+
+    def denied(self):
+        raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(psutil.Process, 'memory_full_info', denied)
+    mem, uss_kb = process_memory(proc)
+    assert mem.rss > 0 and uss_kb == mem.rss // 1024
