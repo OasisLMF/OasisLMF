@@ -732,8 +732,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     unique_peril_correlation_groups = unique_sorted(items['peril_correlation_group'])
 
     # --- coverage dependency forest --------------------------------------------
-    # NB the dependent-vulnerability guard (each dependent vuln must have one intensity bin per
-    # damage bin) is applied per vulnerability in the gulmc manager, where the vuln array is loaded.
+    # the dependent items' conditional vulnerabilities are checked by the gulmc manager
+    # (validate_coverage_dependency)
     coverage_source_id, coverage_dependents_ja_offsets, coverage_dependents_ja_data, source_item_idx = \
         build_coverage_dependency_forest(items, coverages.shape[0])
 

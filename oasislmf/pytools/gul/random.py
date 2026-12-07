@@ -274,8 +274,6 @@ def random_MersenneTwister(seeds, n, skip_seeds=0):
     Returns:
         rndms (array[float]): 2-d array of shape (number of seeds, n)
           containing the random values generated for each seed.
-        rndms_idx (Dict[int64, int]): mapping between `seed` and the
-          row in rndms that stores the corresponding random values.
     """
     Nseeds = len(seeds)
     rndms = np.zeros((Nseeds, n), dtype='float64')
@@ -305,8 +303,6 @@ def random_LatinHypercube(seeds, n, skip_seeds=0):
     Returns:
         rndms (array[float]): 2-d array of shape (number of seeds, n)
           containing the random values generated for each seed.
-        rndms_idx (Dict[int64, int]): mapping between `seed` and the
-          row in rndms that stores the corresponding random values.
 
     Notes:
         Implementation follows scipy.stats.qmc.LatinHypercube v1.8.0.

@@ -345,9 +345,9 @@ def run(run_dir,
             items = items.copy()
             items['packed_buildings'] = -np.abs(items['packed_buildings'])
         # building-packing: a single stream item per (loc, peril, coverage_type) multiplexes its
-        # N buildings into the sample dimension (see write_losses / encode_sidx). Packing is
+        # N buildings into the sample dimension (see write_item / encode_sidx). Packing is
         # enabled only when some item carries more than one building. alloc_rule caps a coverage's
-        # item losses at its TIV; write_losses applies that cap within each building block,
+        # item losses at its TIV; cap_sample_runs applies that cap within each building block,
         # the coverage TIV being the per-building share.
         # signed field: take the magnitude, or the keep-separate items (negative) are skipped.
         # It is read off the item's COVERAGE, so a coverage's items cannot disagree on it -- the
@@ -555,9 +555,9 @@ def run(run_dir,
         # prepare_event_samples lists: its live ones, or every one in a debug run.
         list_item_samples = (sample_size > 0 and not effective_damageability
                              and placement_item_locations.shape[0] > 0)
-        # A coverage's sample losses, held whole until write_losses emits it (it reduces across
+        # A coverage's sample losses, held whole until write_item emits it (it reduces across
         # items at a fixed building, then sums the buildings): each item's are a run, one after
-        # another (see write_losses). An item computed for every sample takes N * S, so without
+        # another (see cap_sample_runs). An item computed for every sample takes N * S, so without
         # sparse items the largest coverage sizes it; a sparse item takes its live samples only,
         # and prepare_event_samples gives the size each event needs.
         coverage_buildings = np.zeros(coverages.shape[0], dtype=np.int64)
@@ -594,8 +594,8 @@ def run(run_dir,
         haz_eps_ij = np.empty((1, sample_size), dtype='float64')
         damage_eps_ij = np.empty((1, sample_size), dtype='float64')
 
-        # one row of sample_size per rng group; not built at all on generator 2, which draws
-        # each building's block where it is used
+        # one row of sample_size per rng group, building 1's; buildings 2..N are drawn per item
+        # where they are used
         vuln_rndms_base = np.empty((1, 1), dtype='float64')
         haz_rndms_base = np.empty((1, 1), dtype='float64')
         # the rows in normal space, filled lazily by a group's first correlated item (see the core)
@@ -988,7 +988,7 @@ def compute_damage_bin_scaling(damage_bins, Neff_damage_bins, tiv):
 
     A coverage with no tiv has no value at risk, so it yields no loss whatever the damage type.
     Relative and duration functions get that from their tiv factor, but absolute functions carry
-    currency directly in the damage bins, so they need the zero explicitly (write_losses' tiv
+    currency directly in the damage bins, so they need the zero explicitly (cap_sample_runs' tiv
     split, which caps absolute losses at the tiv, is likewise skipped when tiv is 0). This only
     arises for a coverage dependency source retained with zero tiv (an uninsured building driving
     its insured contents): it must drive its dependents but report no loss of its own. The sampled
@@ -1746,7 +1746,7 @@ def _compute_event_losses_core(compute_info,
         # the stack is sized on that basis -- storing anyway would write past its width
         has_dependents_below = (compute_info['do_coverage_dependency'] == 1
                                 and coverage_has_dependents[coverage_id] == 1)
-        # each item's samples are a run of sample_losses, laid out one after another (see write_losses)
+        # each item's samples are a run of sample_losses, laid out one after another (see cap_sample_runs)
         run_offset = nb_int64(0)
         # compute losses for each item, resuming where a flush interrupted this coverage
         for item_j in range(Nitems):
@@ -2321,8 +2321,8 @@ def compute_event_losses(compute_info,
         intensity_bins (np.array[int32, 2d]): shape (n_perils, max_intensity + 1) mapping
           [peril_idx, intensity_value] -> intensity_bin_id.
         sample_losses (numpy.array[oasis_float]): reusable buffer of a coverage's sample losses,
-          held whole before write_losses emits it: per item a run, of N * S for an item computed
-          for every sample, or of its live samples for a sparse one (see write_losses). Sized for
+          held whole before write_item emits it: per item a run, of N * S for an item computed
+          for every sample, or of its live samples for a sparse one (see cap_sample_runs). Sized for
           the event's largest coverage.
         loss_correlation_by_item (numpy.array[oasis_float]): per item of the current coverage,
           the correlation between two of its buildings' losses, written where the analytic
@@ -2445,7 +2445,7 @@ def compute_event_losses(compute_info,
     sample_bin_buf = np.empty(max(sample_size, 1), dtype=np.int32)
     parent_bin_buf = np.zeros(max(sample_size, 1), dtype=np.int32)
     eps_buf = np.empty(max(sample_size, 1), dtype=np.float64)
-    # per item of a coverage, its run of sample_losses, and write_losses' scratch
+    # per item of a coverage, its run of sample_losses, and cap_sample_runs' scratch
     max_items = losses.shape[1]
     run_offsets = np.empty(max_items, dtype=np.int64)
     run_lengths = np.empty(max_items, dtype=np.int64)

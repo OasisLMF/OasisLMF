@@ -15,20 +15,25 @@ All performance-critical code paths use Numba JIT compilation (`@nb.njit`).
 gulmc/
 ├── cli.py          # CLI entry point and argument parsing
 ├── common.py       # Numba-compatible data type definitions and constants
-├── items.py        # Item loading and item_map generation
+├── items.py        # item_map, mixed cdf groups and placements (blended areaperils)
 ├── aggregate.py    # Aggregate vulnerability definitions and weight processing
+├── structure.py    # build_structures / create_gulmc_structure / load_gulmc_structure (input/gulmc_structure)
 ├── manager.py      # Main orchestration: run(), event loop, and all Numba-compiled functions
+├── diagrams/       # Graphviz sources (.dot) and renders (.svg) of the figures below
 └── README.md       # This file
 ```
 
 Shared modules in `gul/`:
 ```
 gul/
-├── random.py       # Random number generation (Mersenne Twister, Latin Hypercube)
-├── core.py         # Core math: get_gul(), compute_mean_loss(), split_tiv()
-├── manager.py      # write_losses(), adjust_byte_mv_size()
+├── random.py       # Random number generation (Mersenne Twister, Latin Hypercube, Latin Hypercube on Philox)
+├── core.py         # get_gul(), compute_mean_loss(), apply_alloc_rule(), split_tiv_*(), Hermite terms, loss_correlation()
+├── manager.py      # add_run(), cap_sample_runs(), write_item(), adjust_byte_mv_size()
+├── structure.py    # coverage_building_counts()
 └── utils.py        # binary_search()
 ```
+
+and `common/damage_cdf.py` (damage cdf table and mixing, shared with getmodel).
 
 ## Data Flow
 
@@ -36,9 +41,9 @@ gul/
                        ┌──────────────────────────────────────────────────────┐
                        │                     run() setup                      │
                        │                                                      │
-                       │  Load: items, coverages, correlations, vuln_cdf,    │
-                       │        damage_bins, footprint index                  │
-                       │  Build: item_map, areaperil_ids_map                  │
+                       │  Load input/gulmc_structure (memory-mapped) if built,│
+                       │  else build_structures(): items, coverages, item_map,│
+                       │  mixed cdf groups, vuln_cdf, placements              │
                        │  Pre-allocate: seeds, cdf cache, buffers             │
                        └───────────────────────┬──────────────────────────────┘
                                                │
@@ -52,8 +57,9 @@ gul/
                      │  4. reconstruct_coverages()                           │
                      │     → items_event_data, seeds                         │
                      │  5. 2 sample draws + 2 correlation draws              │
-                     │  6. Reset CDF cache tags (arrays reused)              │
-                     │  7. compute_event_losses() [may loop for large events]│
+                     │  6. Expire the cdf cache (advance its counter)        │
+                     │  7. compute_event_losses() per batch / window of      │
+                     │     sparse samples, and per output buffer flush       │
                      │  8. Write output buffer to stream                     │
                      └───────────────────────────────────────────────────────┘
 ```
@@ -82,6 +88,9 @@ Extended with sequential index fields for O(1) lookups:
 | `hazard_correlation_value` | float | Hazard correlation strength |
 | `source_item_id` | int32 | Coverage dependency: the item whose sampled damage drives this one; 0 if independent |
 | `packed_buildings` | int32 | **Signed.** Magnitude is how many buildings this item carries; a negative sign means they must reach the financial module as separate blocks. 1 is the unpacked case. Read off the item's coverage, not stored per item. See [Building packing](#building-packing) |
+| `vulnerability_idx` | int32 | Dense vulnerability index |
+| `blended_areaperil_idx` | int32 | Dense blended areaperil index (see [Item areaperils](#item-areaperils)) |
+| `intensity_adjustment` / `return_period` / `peril_id` | | Dynamic footprint only: read from the dynamic footprint inputs |
 
 ### Per-Event Item Data (`items_event_data`)
 
@@ -97,8 +106,8 @@ Structured array of type `items_MC_data_type`, populated per event by `reconstru
 | `return_period` | int32 | Dynamic footprint return period |
 | `source_item_j` | int32 | Coverage dependency: the source item's position within its coverage; < 0 if independent |
 | `packed_buildings` | int32 | The signed building count, carried through from the items table |
-| `sparse` | int8 | 1 when only the item's live samples are computed (see [Item areaperils](#item-areaperils)) |
-| `sample_start` / `sample_end` | int64 | Its run of the event's live sample codes and areaperils, when sparse |
+| `damage_correlation_value` | float | The damage correlation actually applied: 0 when correlation is off |
+| `listed` | int32 | Its row in the event's `listed_items` when only its live samples are computed (see [Item areaperils](#item-areaperils)); -1 otherwise. The row holds its run (`sample_start` / `sample_end`) |
 
 The hazard row and the event's return period are not here: they belong to the
 item's areaperil, of which an item can have several. See [Item areaperils](#item-areaperils).
@@ -153,25 +162,41 @@ event loop asks: which samples are on the event's live areaperils. Per location,
 with samples on them (`placement_location_ja_placements`) and per placement the codes
 `(building - 1) * S + sample` standing there (`placement_location_ja_codes`), ascending. An item
 finds its location and first code through `placement_item_ind` (an id_index over the items with
-more than one placement), `placement_item_locations` and `placement_item_code_starts`. The structure
-build draws every sample's placement into a temporary array and sorts it by placement.
+more than one placement), `placement_item_locations` and `placement_item_code_starts`.
 
-Size: one code per (location, building, sample) of the blended locations, in the narrowest unsigned
-type that holds the location's codes, so it grows with S, plus about two offsets per placement a
-location's samples stand on. Memory-mapped and shared by the gulmc processes.
+`build_item_placements` draws the placements twice so the codes are never all in memory: one pass
+counts the samples per (location, placement), the second redraws them and writes the codes, whole
+locations at a time (`PLACEMENT_CODES_CHUNK`), straight to `placement_location_ja_codes.npy` when
+the structure is saved. A placement is selected with a guide table over the cumulative weights
+(`select_placement_guided`), equal to the binary search `select_placement` but faster.
+
+Size: one code per (location, building, sample) of the blended locations, in the narrowest of
+uint16, uint32 and int64, plus about two offsets per placement used. Memory-mapped and shared by the
+gulmc processes. A structure built at another sample size is redrawn by every gulmc process
+("redrawing placements" in the log), so build it at the run's S.
 
 **Only the live samples are computed.** Under full Monte Carlo most samples of a blended item
 usually land on areaperils with no hazard in the event, and lose nothing. Placement is per
-location, shared by its items (its coverages and perils), so per event `prepare_event_samples`
-lists each blended location's samples once, starting from the footprint rather than from the
-samples: the group areaperils with hazard, the placements that read them
-(`blended_areaperil_ja_placements`), then the location's samples standing there, for every blend
-its items read. Such an item is then `sparse`: its run is its building range of the location's
-list, and the event loop computes, a building's at a time, the samples of that run live for the
-item itself (on its own areaperil, after its protection); everything else stays at zero. The work
-follows the live samples, not buildings times S, and is listed once per location rather than once
-per item. A debug run lists every sample instead, live or not, as it writes every sample's random
-values. Items of a single placement are not made sparse: they are live or dead whole. Coverage
+location, shared by its items (its coverages and perils), so once per event
+`plan_event_locations` finds each blended location's placements with hazard, starting from the
+footprint rather than from the samples: the group areaperils with hazard, the placements that read
+them (`blended_areaperil_ja_placements`), then the location's own, for every blend its items read.
+`prepare_event_samples` then lists the samples standing there, once per location. Such an item is
+`sparse`: its run is its building range of the location's list, and the event loop computes, a
+building's at a time, the samples of that run live for the item itself (on its own areaperil, after
+its protection); everything else stays at zero. The work follows the live samples, not buildings
+times S, and is listed once per location rather than once per item. A debug run lists every sample
+instead, live or not, as it writes every sample's random values. Items of a single placement are
+not made sparse: they are live or dead whole.
+
+The samples are listed per **batch** of coverages rather than per event, since a large location at
+high S may not fit in memory (`plan_batch`). A batch ends where its locations, rng groups and
+coverage dependency trees are complete, and stays within `SAMPLE_BATCH_BYTES` (1 GiB; smaller
+budgets cost run time, +11% at 256 MiB). A batch still too large is computed a **window** of
+buildings at a time, unless an item must be computed whole. Batching changes neither losses nor
+draws: which buildings an rng group draws as full blocks is decided once per event.
+
+Coverage
 dependency stays sparse: a source and its dependent share an areaperil, hence their placements, so
 a sparse source records the damage bins of the samples it keeps (`kept_samples`, beside
 its kept codes) and its dependent reads the bin at each of its own by merging the two sorted runs,
@@ -232,7 +257,7 @@ location spans must be in sections.csv, which is the lookup's job, as for any lo
 ### Mixed CDF Cache
 
 One ring of cdfs (`mixed_cdf_cache`, `mixed_cdf_cache_tag`, `mixed_cdf_cache_nbins`), pre-allocated
-once before the event loop and cleared (by tag, not by rewriting) at the start of every event, since
+once before the event loop and expired at the start of every event, by advancing its counter, since
 a cdf depends on the event's hazard. It holds the mixed cdf of each blended group an event reaches,
 and the cdf of each of the event's cells, keyed after the groups (`n_mixed_cdf_groups + cell`). Nothing per intensity bin is cached across items: a
 sample's damage cdf comes from the table, into a per-item row buffer (above).
@@ -252,10 +277,10 @@ cells an event can have), what one event can write, rounded up to a power of two
 
 Main entry point. Loads all model data, sets up buffers, and runs the event loop.
 
-### `process_areaperils_in_footprint(event_footprint, present_areaperils, dynamic_footprint)`
+### `process_areaperils_in_footprint(event_footprint, areaperil_id_ind, dynamic_footprint, ap_inds, event_rps, haz_arr_ptr)`
 
 Filters the event footprint to retain only areaperils that have associated items, and indexes
-their hazard intensity records (`haz_arr_ptr`). `run` passes it the footprint arrays' `[1:]` views,
+their hazard intensity records (`haz_arr_ptr`), writing into the caller's buffers. `run` passes it the footprint arrays' `[1:]` views,
 so downstream the event's areaperils are numbered from 1 and number 0, an empty slot, means no
 hazard (see `areaperil_haz_arr_i`).
 
@@ -280,7 +305,8 @@ Core loss computation. For each coverage and item:
 4. Samples losses using correlated or uncorrelated random values.
 5. Writes results to the output byte buffer.
 
-May return early (False) if the output buffer is full; the caller flushes and re-invokes.
+May return early (False) if the output buffer is full; the caller flushes and re-invokes. Under
+blending it is called once per batch and window of the event's listed samples.
 
 ## Building packing
 
@@ -337,24 +363,27 @@ sample, and `(-sidx - 1) // 5 + 1` for a special. No extra header field is neede
 
 ![gulmc data structures: the static items and coverages tables, the per-event random draws and item data, the per-coverage loss buffers, and the output stream](diagrams/gulmc_objects.svg)
 
-The building dimension appears in three places: `n_building` in the coverage_buildings file, the flat
-random arrays (one block of S per building, per rng group), and `sample_losses`, which holds each
-item's samples as a run ordered by building then sample: N * S of them for an item computed for
-every sample, or only the live ones of a sparse item, listed with their codes
-`(building - 1) * S + sample`. `write_losses` applies the alloc rule at each code any item of the
-coverage has, merging the items' runs, and writes each item from its run.
+The building dimension appears in three places: `n_building` in the coverage_buildings file, the
+random values (one row of S per rng group, `vuln_rndms_base` / `haz_rndms_base`, which is building 1;
+buildings 2..N are drawn per item into a scratch of S from the group's seed and the building index,
+`_lh_philox_block`), and `sample_losses`, which holds each item's samples as a run ordered by
+building then sample: N * S of them for an item computed for every sample, or only the live ones of
+a sparse item, listed with their codes `(building - 1) * S + sample`. `cap_sample_runs` applies the
+alloc rule at each code any item of the coverage has, merging the items' runs, and `write_item`
+writes each item from its run.
 
 ### How a packed item is written
 
 ![The two packing modes: buildings kept separate are emitted as N blocks with shifted sidx, buildings summed at source are emitted as a single ordinary block with scaled specials](diagrams/gulmc_packing.svg)
 
 Both modes draw the same way — each building gets its own block of S random values, so the
-buildings differ only in their draws, never in their CDF. They diverge only at the writer.
+buildings differ only in their draws, never in their CDF; under damage correlation they also share
+their peril correlation group's correlated term. They diverge only at the writer.
 
 A summed item scales its specials rather than repeating them: `mean`, `tiv` and `max_loss` are
-additive so they are multiplied by N; `std_dev` grows with the root of the count, because the
-buildings draw independently and it is their variances that add; `chance_of_loss` is a
-probability, not a loss, so it is taken once.
+additive so they are multiplied by N; `std_dev` is multiplied by `sqrt(N + N(N-1) r)`, r the
+correlation between two buildings' losses (`loss_correlation`, 0 without damage correlation,
+giving `sqrt(N)`); `chance_of_loss` is a probability, not a loss, so it is taken once.
 
 ### What reaches the stream
 
@@ -390,8 +419,8 @@ per item for each (member block, intensity bin) its samples reach, into the item
 
 ### Dynamic Footprints
 
-When enabled, intensity values in the hazard footprint are adjusted per item using
-`intensity_adjustment` factors. The adjusted intensity is remapped to intensity_bin_ids
+When enabled, intensity values in the hazard footprint are shifted per item by subtracting its
+`intensity_adjustment` (clamped at 0). The adjusted intensity is remapped to intensity_bin_ids
 via `intensity_bin_dict`. Items with different adjustments on the same (areaperil, vulnerability)
 are in different mixed cdf groups.
 
@@ -404,20 +433,23 @@ dynamic footprint page of the documentation (`docs/source/explanation/dynamic-fo
 
 **Input**: event_id stream (`eve.bin`) — sequence of int32 event ids.
 
-**Output**: GUL sample-level stream — binary records per item:
+**Output**: GUL sample-level stream. A stream header (int32 stream type and aggregation type, see
+[How the stream declares it](#how-the-stream-declares-it), then int32 `sample_size`), then per item:
 ```
-Header:   [event_id: int32] [item_id: int32]
-Records:  [sidx: int32] [loss: oasis_float]  (repeated per sample index)
+Header:    [event_id: int32] [item_id: int32]
+Records:   [sidx: int32] [loss: oasis_float]  (repeated per sample index)
+Delimiter: [0: int32] [0.0: oasis_float]
 ```
 
 Special sample indices (negative):
 - `-5`: maximum loss
 - `-4`: chance of loss
-- `-3`: TIV (total insured value)
+- `-3`: exposure: the coverage TIV divided among its items with hazard in the event
 - `-2`: standard deviation
 - `-1`: analytical mean
 
-Positive indices `1..sample_size` are the Monte Carlo samples.
+Positive indices `1..sample_size` are the Monte Carlo samples, up to `buildings * sample_size` for
+an item kept separate in a packed stream. A sample below the loss threshold `-L` is not written.
 
 ## Usage
 
@@ -435,7 +467,14 @@ Key flags:
 - `-S`: sample size
 - `-L`: loss threshold
 - `-a`: allocation rule (0, 1, 2, or 3)
-- `--random-generator`: 0 = Mersenne Twister, 1 = Latin Hypercube, 2 = Latin Hypercube on Philox4x32-7 (counter-based; default)
-- `--vuln-cache-size`: cap in MB on the two CDF caches together (default 200)
+- `-d`: debug output, 1 the hazard random values, 2 the damage random values; needs `-a 0`, and
+  keeps every item's buildings separate
+- `--random-generator`: 0 = Mersenne Twister, 1 = Latin Hypercube, 2 = Latin Hypercube on Philox4x32-7
+  (counter-based; default). Building packing needs 2.
+- `--vuln-cache-size`: cap in MB on the mixed cdf cache (default 200)
 - `--effective-damageability`: use effective damageability mode
-- `--ignore-correlation`: skip hazard/damage correlation
+- `--ignore-correlation`: ignore damage correlation; `--ignore-haz-correlation`: ignore hazard correlation
+- `--dynamic-footprint VALUE`: dynamic footprint; takes a value, and any non-empty value turns it on
+- `--create-structures`: build `input/gulmc_structure` and exit (`oasislmf model run` does this
+  before the losses). A run finding `input/gulmc_structure/metadata.npy` loads it instead of the
+  input files, so rebuild it after changing them
