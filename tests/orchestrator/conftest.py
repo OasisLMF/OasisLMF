@@ -38,8 +38,9 @@ from ods_tools.oed import OedExposure, OedSchema
 from oasislmf.computation.generate.files import GenerateDummyModelFiles, GenerateFiles
 from oasislmf.computation.generate.keys import GenerateKeysDeterministic
 from oasislmf.utils.data import DEFAULT_ADDITIONAL_FIELDS, prepare_oed_exposure
-from tests.orchestrator.tools.kernel_reference import (REQUIRE_REF_ENV, NoPristineReference, describe_source, full_ord_settings,
-                                                       make_kernel_reference, prepare_run_dir, reference_required, resolve_source)
+from tests.orchestrator.tools.kernel_reference import (EPT_OUTPUTS, REQUIRE_REF_ENV, NoPristineReference, describe_source, full_ord_settings,
+                                                       make_kernel_reference, prepare_run_dir, reference_required, resolve_source,
+                                                       slim_settings)
 from tests.orchestrator.tools.reference_streams import (DEFAULT_GUL_ARGS, DEFAULT_IL_ALLOC_RULE, DEFAULT_RI_ALLOC_RULE,
                                                         DEFAULT_RI_LAYERS, DEFAULT_SAMPLES, make_reference_streams,
                                                         prepare_financial_structures, resolve_tools)
@@ -266,7 +267,8 @@ def full_kernel_run(kernel_run, tmp_path_factory, request):
 def full_kernel_reference(full_kernel_run, tmp_path_factory):
     """Factory for full-kernel bash references of the kernel run, made once per set of arguments in a session.
 
-    Call it as ``full_kernel_reference(n_chunks, samples=None, **genbash_options)``. It returns a
+    Call it as ``full_kernel_reference(n_chunks, samples=None, analysis_settings=None, **genbash_options)``
+    (``analysis_settings`` replaces the run directory's). It returns a
     reference directory (see ``tools/kernel_reference.py``) holding ``work/`` (every
     ``work/kat/*_P<k>`` and ``work/*_summary_*/P<k>.bin``), ``output/``, ``run_kernel.sh`` and
     ``bash_params.json`` of a K-process run of the pristine kernel script.
@@ -277,11 +279,33 @@ def full_kernel_reference(full_kernel_run, tmp_path_factory):
     cache = {}
     source = resolve_source()
 
-    def make(n_chunks, samples=None, **options):
-        key = (n_chunks, samples, tuple(sorted(options.items())))
+    def make(n_chunks, samples=None, analysis_settings=None, **options):
+        key = (n_chunks, samples, json.dumps(analysis_settings, sort_keys=True), tuple(sorted(options.items())))
         if key not in cache:
             out_dir = tmp_path_factory.mktemp(f'full_kernel_ref_K{n_chunks}')
-            cache[key] = make_kernel_reference(full_kernel_run, n_chunks, out_dir, samples=samples, source=source, **options)
+            cache[key] = make_kernel_reference(full_kernel_run, n_chunks, out_dir, samples=samples, source=source,
+                                               analysis_settings=analysis_settings, **options)
         return cache[key]
 
     return make
+
+
+LOW_MEMORY_K = 2
+LOW_MEMORY_RUN_TYPES = ('gul', 'il')
+LOW_MEMORY_SUMMARY_ID = 2
+
+
+@pytest.fixture(scope='session')
+def low_memory_reference(full_kernel_run, full_kernel_reference):
+    """A ``summarypy_low_memory`` full-kernel reference with ``LOW_MEMORY_K`` processes and slim settings.
+
+    gul and il, each with summary set 2 (by AccNumber, so several summary ids) and the ALT and every EPT output, the
+    ones whose work files (``summary_palt``, ``summaryleccalc``) get ``.idx`` files in low memory mode. Every EPT type
+    and the return period file are on, so the ept and psept tables hold the same rows as a full reference's.
+
+    Returns:
+        Path: the reference directory.
+    """
+    settings = slim_settings(json.loads((full_kernel_run / 'analysis_settings.json').read_text()), LOW_MEMORY_RUN_TYPES,
+                             LOW_MEMORY_SUMMARY_ID, outputs=('alt_period', 'return_period_file', *EPT_OUTPUTS))
+    return full_kernel_reference(LOW_MEMORY_K, analysis_settings=settings, summarypy_low_memory=True)

@@ -9,7 +9,7 @@ import pytest
 
 from oasislmf.execution.bash import (ORD_ALT_MEANONLY_OUTPUT_SWITCHES, ORD_ALT_OUTPUT_SWITCHES, ORD_LECCALC,
                                      OUTPUT_SWITCHES)
-from tests.orchestrator.conftest import REPO_ROOT
+from tests.orchestrator.conftest import LOW_MEMORY_K, LOW_MEMORY_RUN_TYPES, LOW_MEMORY_SUMMARY_ID, REPO_ROOT
 from tests.orchestrator.tools import compare_outputs
 from tests.orchestrator.tools.compare_outputs import compare_outputs_rows, compare_trees_bytes, first_difference, list_files
 from tests.orchestrator.tools.kernel_reference import (ALL_ORD_OUTPUTS, BASH_PARAMS_FILE, CONSOLE_SCRIPTS, MONITOR_SCRIPT,
@@ -208,24 +208,27 @@ def test_compare_tools_detect_a_changed_byte_and_a_missing_file_in_a_reference(f
 
 
 @pytest.mark.full_kernel
-def test_full_kernel_reference_with_summarypy_low_memory_keeps_idx_files(full_kernel_reference):
+def test_full_kernel_reference_with_summarypy_low_memory_keeps_idx_files(full_kernel_reference, low_memory_reference):
     """With summarypy_low_memory, bash runs ``summarypy -m`` and tees a ``.idx`` beside each palt and leccalc work file.
 
     The ``.bin`` work files are unchanged, but lecpy takes its per-summary-id path when every
     ``.bin`` has an ``.idx``, which sums losses in another order: EPT/PSEPT of multi-summary sets
     differ in the last float digits, so a low-memory run must be checked against a low-memory
-    reference byte for byte, and only agrees with a plain one as rows.
+    reference byte for byte, and only agrees with a plain one as rows. The low-memory reference
+    has slim settings, so the plain one holds more files than it.
     """
-    plain, low_memory = full_kernel_reference(K), full_kernel_reference(K, summarypy_low_memory=True)
+    plain, low_memory = full_kernel_reference(K), low_memory_reference
     assert 'summarypy -m ' in (low_memory / SCRIPT_NAME).read_text()
     assert json.loads((low_memory / BASH_PARAMS_FILE).read_text())['summarypy_low_memory'] is True
     files = list_files(low_memory)
     idx = {rel for rel in files if rel.endswith('.idx')}
-    expected_idx = {f'work/{WORK_STEMS[run_type]}S{n}_{sub}/P{k}.idx' for run_type, sets in SUMMARY_SETS.items() for n in sets
-                    for sub in ('summary_palt', 'summaryleccalc') for k in range(1, K + 1)}
+    expected_idx = {f'work/{WORK_STEMS[run_type]}S{LOW_MEMORY_SUMMARY_ID}_{sub}/P{k}.idx' for run_type in LOW_MEMORY_RUN_TYPES
+                    for sub in ('summary_palt', 'summaryleccalc') for k in range(1, LOW_MEMORY_K + 1)}
     assert idx == expected_idx
     assert all(files[rel].stat().st_size > 0 for rel in idx)
     report = compare_trees_bytes(plain, low_memory, subdirs=('work',))
-    assert sorted(report.only_in_b) == sorted(idx) and not report.only_in_a and not report.different, report.summary()
+    assert sorted(report.only_in_b) == sorted(idx) and not report.different, report.summary()
+    assert report.compared > 0
     rows = compare_outputs_rows(plain, low_memory)
-    assert rows.ok, rows.summary()
+    assert not rows.only_in_b and not rows.different, rows.summary()
+    assert rows.compared > 0

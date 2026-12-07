@@ -321,8 +321,8 @@ def test_orchestrated_full_kernel_byte_identical_to_bash(full_kernel_reference, 
 
 
 @pytest.mark.full_kernel
-def test_orchestrated_low_memory_run_byte_identical_to_its_bash_reference(full_kernel_reference, tmp_path):
-    ref_dir = full_kernel_reference(FULL_K, summarypy_low_memory=True)
+def test_orchestrated_low_memory_run_byte_identical_to_its_bash_reference(low_memory_reference, tmp_path):
+    ref_dir = low_memory_reference
     plan, stats = orchestrated_run(ref_dir, tmp_path / 'run', 'pool')
     assert any(s.get('idx_paths') for node in plan.spec.summaries for s in node['sets'])
     report = compare_trees_bytes(ref_dir, tmp_path / 'run')

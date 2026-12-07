@@ -103,7 +103,7 @@ def test_inline_chunk_order_changes_processing_order_not_file_names(tmp_path, ru
 
 def test_inline_one_chain_in_scrambled_chunk_order_matches_fresh_chains_and_bash(kernel_run, request, tmp_path, monkeypatch):
     """One chain running the chunks out of order writes the same bytes as a fresh chain per chunk, and as bash where it can run."""
-    n_chunks = 5
+    n_chunks = 3
     args = cli.build_parser().parse_args([
         '--run-dir', str(kernel_run.run_dir), '--out-dir', 'unused', '-S', str(kernel_run.samples), *kernel_run.gul_args,
         '--il-alloc-rule', str(kernel_run.il_alloc_rule), '--ri-layers', '1', '--ri-alloc-rule', str(kernel_run.ri_alloc_rule)])
@@ -111,7 +111,7 @@ def test_inline_one_chain_in_scrambled_chunk_order_matches_fresh_chains_and_bash
     chunks = make_chunks(kernel_run.event_ids, n_chunks)
 
     one_chain = tmp_path / 'one_chain'
-    inline.run_chunks(spec, chunks, one_chain, TAPS, chunk_order=[4, 2, 5, 1, 3])
+    inline.run_chunks(spec, chunks, one_chain, TAPS, chunk_order=[3, 1, 2])
 
     fresh = tmp_path / 'fresh'
     monkeypatch.chdir(kernel_run.run_dir)

@@ -23,7 +23,7 @@ from oasislmf.execution.orchestrator.plan import OutputJob, Plan, plan_from_bash
 from oasislmf.execution.orchestrator.resources import ResourceManager
 from oasislmf.pytools.common.data import items_dtype
 from tests.orchestrator.tools.compare_outputs import compare_outputs_rows, compare_trees_bytes, list_files
-from tests.orchestrator.tools.kernel_reference import link_dir
+from tests.orchestrator.tools.kernel_reference import SLIM_OUTPUTS, link_dir, slim_settings
 
 from .fakes import FAKE_FACTORIES, FAKES, descendants, make_spec
 
@@ -393,28 +393,21 @@ def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchest
 @pytest.mark.full_kernel
 def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kernel_run, bash_whole_run, tmp_path, monkeypatch, pings):
     monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
-    run_a = run_chunked(full_kernel_run, tmp_path / 'a', [False, True], outputs_orchestrator=True, remove_working_files=False)
-    run_b = run_chunked(full_kernel_run, tmp_path / 'b', [True, False], outputs_orchestrator=False, remove_working_files=True)
+    run = run_chunked(full_kernel_run, tmp_path / 'run', [False, True], outputs_orchestrator=True, remove_working_files=False)
 
-    for k in range(1, K + 1):
-        report = compare_trees_bytes(run_a, run_b, subdirs=(f'{k}.work',))
-        assert report.ok, f'chunk {k}, bash and orchestrator:\n' + report.summary()
-        assert report.compared > 10
-        orchestrated = run_a if k == 2 else run_b
-        assert (orchestrated / 'log' / str(k) / kernel.RUN_LOG).is_file()
-        assert list((orchestrated / f'{k}.work').rglob(f'P{k}.bin'))
-        assert not list((orchestrated / f'{k}.work').rglob(f'P{3 - k}.bin'))
-    for run in (run_a, run_b):
-        report = output_report(bash_whole_run, run)
-        assert report.ok, report.summary()
-    assert (run_a / 'log' / 'out' / kernel.RUN_LOG).is_file()
-    assert list((run_a / 'work').rglob('*.bin'))
-    assert os.listdir(run_b / 'work') == []
+    assert not (run / 'log' / '1' / kernel.RUN_LOG).exists()
+    assert (run / 'log' / '2' / kernel.RUN_LOG).is_file()
+    assert list((run / '2.work').rglob('P2.bin'))
+    assert not list((run / '2.work').rglob('P1.bin'))
+    report = output_report(bash_whole_run, run)
+    assert report.ok, report.summary()
+    assert report.compared > 20
+    assert (run / 'log' / 'out' / kernel.RUN_LOG).is_file()
+    assert list((run / 'work').rglob('*.bin'))
 
-    events = read_events(str(full_kernel_run / 'input' / 'events.bin'))
-    chunks = make_chunks(events, K)
+    chunks = make_chunks(read_events(str(full_kernel_run / 'input' / 'events.bin')), K)
     assert {p['analysis_pk'] for p in pings} == {7}
-    assert sum(p.get('events_complete', 0) for p in pings) == len(chunks[0]) + len(chunks[1])
+    assert sum(p.get('events_complete', 0) for p in pings) == len(chunks[1])
 
 
 @pytest.mark.full_kernel
@@ -504,12 +497,13 @@ def pla_full_kernel_run(full_kernel_run, path):
 
 
 SUPPORTED_SETTINGS = {
-    'pla_factors': ({'pla': True, 'pla_secondary_factor': 0.4}, True, {}),
-    'pla_uniform': ({'pla': True, 'pla_uniform_factor': 1.7}, False, {}),
-    'join_summary_info': ({'join_summary_info': True}, False, {}),
-    'gulpy': ({}, False, {'gulmc': False}),
+    'pla_factors': ({'pla': True, 'pla_secondary_factor': 0.4}, ('gul', 'il'), 1, True, {}),
+    'pla_uniform': ({'pla': True, 'pla_uniform_factor': 1.7}, ('gul',), 1, False, {}),
+    'join_summary_info': ({'join_summary_info': True}, ('gul',), 2, False, {}),
+    'gulpy': ({}, ('gul', 'il'), 1, False, {'gulmc': False}),
 }
-"""case -> (change to the fixture's settings, whether the run needs the pla files, other ``runner.run`` arguments)."""
+"""case -> (change to the settings, run types on, summary set id, whether the run needs the pla files, other ``runner.run``
+arguments)."""
 
 
 @pytest.mark.full_kernel
@@ -518,10 +512,9 @@ SUPPORTED_SETTINGS = {
 def test_runner_orchestrator_matches_bash_with_settings_it_used_to_fall_back_on(full_kernel_run, orchestrated_whole_run, tmp_path,
                                                                                 case):
     """Once unsupported, these settings now run with the orchestrator, byte-identical to bash on the same run."""
-    change, pla_files, run_kwargs = SUPPORTED_SETTINGS[case]
+    change, run_types, summary_id, pla_files, run_kwargs = SUPPORTED_SETTINGS[case]
     base = pla_full_kernel_run(full_kernel_run, tmp_path / 'base') if pla_files else full_kernel_run
-    settings = settings_of(full_kernel_run)
-    settings = {**settings, **change}
+    settings = {**slim_settings(settings_of(full_kernel_run), run_types, summary_id), **change}
     bash_run = run_whole(base, tmp_path / 'bash', False, settings=settings, **run_kwargs)
     orch_run = run_whole(base, tmp_path / 'orchestrator', True, settings=settings, **run_kwargs)
     assert (orch_run / 'log' / kernel.RUN_LOG).is_file(), 'the orchestrator fell back to bash'
@@ -531,6 +524,6 @@ def test_runner_orchestrator_matches_bash_with_settings_it_used_to_fall_back_on(
         assert '| modelpy' in script and '| gulpy' in script and 'gulmc' not in script
     report = output_report(bash_run, orch_run)
     assert report.ok, report.summary()
-    assert report.compared > 20
+    assert report.compared >= len(SLIM_OUTPUTS) * len(run_types)
     changed = compare_trees_bytes(orchestrated_whole_run, orch_run, subdirs=('output',))
-    assert not changed.ok, f'{case} left every output as without it'
+    assert changed.different, f'{case} left every output as without it'

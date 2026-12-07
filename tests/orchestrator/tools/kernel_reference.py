@@ -328,6 +328,35 @@ def full_ord_settings(samples, second_set_fields=('AccNumber',), second_set_run_
     return settings
 
 
+SLIM_OUTPUTS = ('elt_sample', 'plt_sample', 'ept_full_uncertainty_aep')
+
+
+def slim_settings(settings, run_types, summary_id=1, outputs=SLIM_OUTPUTS):
+    """Settings with only ``run_types`` on, each with one of its summary sets and only ``outputs``.
+
+    A run of the full ORD settings starts over a hundred tool processes; slim settings start a few, so a test that only
+    needs some outputs costs seconds instead of minutes.
+
+    Args:
+        settings (dict): analysis settings, for example ``full_ord_settings``'.
+        run_types (iterable[str]): run types to keep on (``gul``, ``il``, ``ri``).
+        summary_id (int): the summary set of each run type to keep.
+        outputs (iterable[str]): ORD switches of that set.
+
+    Returns:
+        dict: the new settings.
+    """
+    settings = copy.deepcopy(settings)
+    for run_type in ('gul', 'il', 'ri'):
+        if run_type in run_types:
+            [summary] = [s for s in settings[f'{run_type}_summaries'] if s['id'] == summary_id]
+            settings[f'{run_type}_summaries'] = [{**summary, 'ord_output': {name: True for name in outputs}}]
+        else:
+            settings[f'{run_type}_output'] = False
+            settings.pop(f'{run_type}_summaries', None)
+    return settings
+
+
 def num_ri_layers(run_dir, analysis_settings):
     """RI iterations, as ``GenerateLosses._get_num_ri_layers`` counts them.
 

@@ -552,8 +552,8 @@ def test_planned_run_work_files_byte_identical_to_bash(full_kernel_reference, tm
 
 
 @pytest.mark.full_kernel
-def test_planned_run_low_memory_idx_files_byte_identical_to_bash(full_kernel_reference, tmp_path):
-    ref_dir = full_kernel_reference(FULL_K, summarypy_low_memory=True)
+def test_planned_run_low_memory_idx_files_byte_identical_to_bash(low_memory_reference, tmp_path):
+    ref_dir = low_memory_reference
     plan = planned_run(ref_dir, tmp_path / 'run', 'inline')
     assert any(s.get('idx_paths') for node in plan.spec.summaries for s in node['sets'])
     report = compare_trees_bytes(ref_dir, tmp_path / 'run', subdirs=('work',))

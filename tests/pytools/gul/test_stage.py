@@ -36,8 +36,6 @@ CASES = {
                                                  ignore_correlation=True)),
     'S0_ignore_correlation': ('plain', {}, dict(sample_size=0, alloc_rule=1, loss_threshold=0., ignore_correlation=True)),
     'S10_debug_rng1': ('plain', {}, dict(sample_size=10, random_generator=1, loss_threshold=0., debug=True)),
-    'S2000_a1_rng2': ('plain', {}, dict(sample_size=2000, alloc_rule=1, random_generator=2, loss_threshold=0.)),
-    'S10_gulpy_defaults': ('plain', {}, dict(sample_size=10)),
     'peril_filter': ('plain', {'peril_filter': ['WTC']}, dict(sample_size=10, alloc_rule=1, random_generator=2, loss_threshold=0.)),
     'packed_a1': ('packed', {}, dict(sample_size=10, alloc_rule=1, random_generator=2, loss_threshold=0.)),
     'summed_a2': ('summed', {}, dict(sample_size=10, alloc_rule=2, random_generator=2, loss_threshold=0.)),

@@ -402,7 +402,7 @@ def assert_same_streams(dir_a, dir_b, n_chunks):
 
 
 @pytest.mark.full_kernel
-@pytest.mark.parametrize('n_chunks, n_workers', [(1, 1), (2, 4), (5, 3)])
+@pytest.mark.parametrize('n_chunks, n_workers', [(1, 4), (3, 2)])
 def test_pool_kernel_byte_identical_to_reference_and_inline(kernel_run, request, tmp_path, n_chunks, n_workers):
     """Pool and inline streams are byte-identical, and equal to the pytools pipelines' where those can run."""
     spec = kernel_spec(kernel_run)

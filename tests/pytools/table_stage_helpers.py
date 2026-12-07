@@ -8,6 +8,11 @@ from oasislmf.pytools.common.event_stream import SUMMARY_STREAM_HEADER_SIZE
 OUTPUT_FORMATS = [("bin", False), ("csv", False), ("csv", True), ("parquet", False)]
 
 
+def output_cases(all_types):
+    """(out_types, ext, noheader) cases: every output format with all of ``all_types``, and each type alone as bin."""
+    return [(tuple(all_types), ext, noheader) for ext, noheader in OUTPUT_FORMATS] + [((t,), "bin", False) for t in all_types]
+
+
 def split_summary_stream(data):
     """Split a summary stream into its 12-byte header and its records.
 

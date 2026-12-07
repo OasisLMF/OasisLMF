@@ -8,8 +8,8 @@ import pytest
 from oasislmf.pytools.common.event_stream import GUL_STREAM_ID, SUMMARY_STREAM_HEADER_SIZE, stream_info_to_bytes
 from oasislmf.pytools.elt.manager import main as eltpy
 from oasislmf.pytools.elt.stage import EltStage
-from tests.pytools.table_stage_helpers import (OUTPUT_FORMATS, group_events, out_paths, read_outputs, run_stage, split_summary_stream,
-                                               to_block)
+from tests.pytools.table_stage_helpers import (OUTPUT_FORMATS, group_events, out_paths, output_cases, read_outputs, run_stage,
+                                               split_summary_stream, to_block)
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "test_eltpy"
 SUMMARY_STREAM = ASSETS_DIR / "summarypy.bin"
@@ -37,8 +37,7 @@ def make_stage(run_dir, header, out_types, ext="bin", noheader=False):
     return EltStage(run_dir, header, output_format=ext, noheader=noheader, **{out_type: True for out_type in out_types})
 
 
-@pytest.mark.parametrize("ext,noheader", OUTPUT_FORMATS)
-@pytest.mark.parametrize("out_types", [("selt",), ("melt",), ("qelt",), ("selt", "melt", "qelt")])
+@pytest.mark.parametrize("out_types,ext,noheader", output_cases(("selt", "melt", "qelt")))
 def test_stage_matches_eltpy(elt_run_dir, tmp_path, out_types, ext, noheader):
     data = SUMMARY_STREAM.read_bytes()
     header, records = split_summary_stream(data)

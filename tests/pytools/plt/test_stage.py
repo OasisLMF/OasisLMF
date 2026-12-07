@@ -7,8 +7,8 @@ import pytest
 from oasislmf.pytools.common.event_stream import GUL_STREAM_ID, SUMMARY_STREAM_HEADER_SIZE, stream_info_to_bytes
 from oasislmf.pytools.plt.manager import main as pltpy
 from oasislmf.pytools.plt.stage import PltStage
-from tests.pytools.table_stage_helpers import (OUTPUT_FORMATS, group_events, out_paths, read_outputs, run_stage, split_summary_stream,
-                                               to_block)
+from tests.pytools.table_stage_helpers import (OUTPUT_FORMATS, group_events, out_paths, output_cases, read_outputs, run_stage,
+                                               split_summary_stream, to_block)
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "test_pltpy"
 SUMMARY_STREAM = ASSETS_DIR / "summarypy.bin"
@@ -29,8 +29,7 @@ def make_stage(run_dir, header, out_types, ext="bin", noheader=False):
 
 
 @pytest.mark.parametrize("run_dir_name", RUN_DIRS)
-@pytest.mark.parametrize("ext,noheader", OUTPUT_FORMATS)
-@pytest.mark.parametrize("out_types", [("splt",), ("mplt",), ("qplt",), ALL_TYPES])
+@pytest.mark.parametrize("out_types,ext,noheader", output_cases(ALL_TYPES))
 def test_stage_matches_pltpy(tmp_path, run_dir_name, out_types, ext, noheader):
     run_dir = ASSETS_DIR / run_dir_name
     data = SUMMARY_STREAM.read_bytes()
