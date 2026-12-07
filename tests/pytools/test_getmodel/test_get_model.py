@@ -667,8 +667,9 @@ class TestGetVulns(TestCase):
                 get_vulns(LocalStorage(root_dir=run_dir, cache_dir=None), run_dir, self.vuln_map, self.vuln_map_keys,
                           self.num_intensity_bins)
 
-        with self.assertRaisesRegex(Exception, "no vulnerability rows found"):
-            vulnerability_to_parquet(os.path.join(self.temp_dir, 'empty_True'))
+        for zip_files in (False, True):
+            with self.assertRaisesRegex(Exception, "no vulnerability rows found"):
+                vulnerability_to_parquet(os.path.join(self.temp_dir, f'empty_{zip_files}'))
 
     def test_incomplete_zipped_vuln_pair(self):
         """Only one of vulnerability.bin.z / vulnerability.idx.z present names the missing file."""
@@ -739,6 +740,31 @@ class TestGetVulns(TestCase):
         vulnerability_to_parquet(run_dir)
 
         self._assert_parquet_matches_flat_bin(run_dir)
+
+    def test_vulnerability_to_parquet_follows_idx_offsets(self):
+        """Each idx entry's rows are read from its own offset and size, not in file order: here
+        the blocks are stored in the reverse of the idx order, and are of different lengths."""
+        from oasislmf.pytools.getmodel.common import VulnerabilityIndex_dtype, VulnerabilityRow_dtype
+
+        run_dir = os.path.join(self.temp_dir, 'indexed_reversed')
+        os.makedirs(run_dir)
+        block_2 = np.array([(1, 1, 0.5), (1, 2, 0.5), (2, 1, 1.0)], dtype=VulnerabilityRow_dtype)
+        block_1 = np.array([(1, 1, 0.3), (1, 2, 0.7)], dtype=VulnerabilityRow_dtype)
+        with open(os.path.join(run_dir, 'vulnerability.bin'), 'wb') as f:
+            f.write(np.array([2], dtype='i4').tobytes())  # header: max_damage_bin_idx=2
+            f.write(block_2.tobytes())
+            f.write(block_1.tobytes())
+        np.array([
+            (1, 4 + block_2.nbytes, block_1.nbytes, 0),
+            (2, 4, block_2.nbytes, 0),
+        ], dtype=VulnerabilityIndex_dtype).tofile(os.path.join(run_dir, 'vulnerability.idx'))
+
+        vulnerability_to_parquet(run_dir)
+
+        table = self._read_parquet_vulns(run_dir)
+        self.assertEqual(list(table['vulnerability_id']), [1, 2])
+        np.testing.assert_allclose(table['vuln_array'][0], [0.3, 0.0, 0.7, 0.0])
+        np.testing.assert_allclose(table['vuln_array'][1], [0.5, 1.0, 0.5, 0.0])
 
     def test_get_vulns_parquet_from_indexed_pair_matches_bin_idx(self):
         """Round trip: get_vulns on the parquet converted from an indexed pair returns what
