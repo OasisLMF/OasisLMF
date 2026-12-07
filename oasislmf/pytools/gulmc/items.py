@@ -7,7 +7,7 @@ import numba as nb
 from numba.types import int32 as nb_int32
 
 from oasislmf.pytools.common.data import areaperil_int, nb_oasis_int, oasis_int, items_dtype
-from oasislmf.pytools.common.blended_areaperil import select_placement
+from oasislmf.pytools.common.blended_areaperil import build_placement_guide, select_placement_guided
 from oasislmf.pytools.gul.random import PHILOX_SHIFT32, PHILOX_U32_MASK, _lh_philox_block
 from oasislmf.pytools.common.id_index import get_idx, NOT_FOUND
 from oasislmf.pytools.common.hashmap import (
@@ -21,6 +21,9 @@ from oasislmf.pytools.gulmc.common import ItemAdjustment, agg_vuln_idx_weight_dt
 
 
 logger = logging.getLogger(__name__)
+
+# codes of placement_location_ja_codes held in memory at once when they are written to a file
+PLACEMENT_CODES_CHUNK = 1 << 26
 
 
 def read_items(input_path, ignore_file_type=set()):
@@ -53,7 +56,7 @@ def read_items(input_path, ignore_file_type=set()):
 
 def build_item_placements(items, item_location_keys, item_building_ids,
                           blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-                          blended_areaperil_placement_schemes, sample_size):
+                          blended_areaperil_placement_schemes, sample_size, codes_path=None):
     """Draw every building's placement for every sample, once per run, shared by its location's items.
 
     Placement is where a building stands, which does not change from one event to the next,
@@ -65,8 +68,10 @@ def build_item_placements(items, item_location_keys, item_building_ids,
     where the building stands, and the placement is stored once per location rather than per item.
 
     It is stored inverted, as the samples standing on each placement, which is what the event loop
-    asks for (the samples on the event's live areaperils). Each (location, building, sample)'s
-    placement is drawn into a temporary array first, then sorted by placement.
+    asks for (the samples on the event's live areaperils). Every sample is drawn twice, once to count
+    the samples on each placement and once to write their codes, rather than held in an array of
+    every (location, building, sample)'s placement: drawing is cheap next to an array as large as
+    the codes themselves.
 
     That needs one set of positions per location: every blended item of a location must name the
     same placement scheme, which is checked here.
@@ -85,6 +90,9 @@ def build_item_placements(items, item_location_keys, item_building_ids,
             blended areaperil. None skips the one-scheme-per-location check, for a structure that
             passed it when it was built.
         sample_size (int): number of samples S.
+        codes_path (str | None): a ``.npy`` file to write ``placement_location_ja_codes`` into as it is
+            built, which is then returned memory-mapped, rather than holding it in memory: the
+            structure build saves it there.
 
     Returns:
         dict: the arrays below, by name. A location's code is ``(b - 1) * S + (s - 1)`` for its
@@ -132,41 +140,62 @@ def build_item_placements(items, item_location_keys, item_building_ids,
     # a location's run covers its building numbers 1..n, the most any of its items reaches
     location_n_buildings = np.zeros(n_locations, dtype=np.int64)
     np.maximum.at(location_n_buildings, item_location, first_building - 1 + n_buildings)
-    location_starts = np.zeros(n_locations + 1, dtype=np.int64)
-    np.cumsum(location_n_buildings * sample_size, out=location_starts[1:])
 
     location_blended_idx = np.empty(n_locations, dtype=item_blended_idx.dtype)
     location_blended_idx[item_location] = item_blended_idx
     max_index = int(n_placements.max())  # the unplaced index equals the placement count
     placement_dtype = np.uint8 if max_index <= np.iinfo(np.uint8).max else (
         np.uint16 if max_index <= np.iinfo(np.uint16).max else np.int32)
-    # each (location, building, sample)'s placement, the placement count meaning unplaced; only
-    # until it is inverted below
-    location_placements = np.empty(location_starts[-1], dtype=placement_dtype)
-    _fill_location_placements(location_keys, location_n_buildings, location_starts, location_blended_idx,
-                              blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-                              sample_size, location_placements)
 
-    # the inverse: per location, which codes land on each placement
+    # per location, how many samples land on each placement (and unplaced), drawn without being kept
     location_n_placements = (blended_areaperil_placement_ja_offsets[location_blended_idx + 1]
                              - blended_areaperil_placement_ja_offsets[location_blended_idx]).astype(np.int64)
-    counts = np.empty(max_index + 1, dtype=np.int64)
-    location_n_distinct = np.empty(n_locations, dtype=np.int64)
-    n_placed = _count_location_placements(location_starts, location_n_placements, location_placements, counts,
-                                          location_n_distinct)
+    location_count_offsets = np.zeros(n_locations + 1, dtype=np.int64)
+    np.cumsum(location_n_placements + 1, out=location_count_offsets[1:])
+    location_counts = np.empty(location_count_offsets[-1], dtype=np.int64)
+    draw_args = (location_keys, location_n_buildings, location_blended_idx, blended_areaperil_placement_ja_offsets,
+                 blended_areaperil_placement_ja_cum_weights, sample_size, location_count_offsets)
+    _count_location_placements(*draw_args, location_counts)
+
+    # the inverse: per location, which codes land on each placement
+    placed = np.ones(location_counts.shape[0], dtype=np.bool_)
+    placed[location_count_offsets[1:] - 1] = False  # each location's unplaced slot
+    n_placed = int(location_counts[placed].sum())
     ja_offsets = np.zeros(n_locations + 1, dtype=np.int64)
-    np.cumsum(location_n_distinct, out=ja_offsets[1:])
+    np.cumsum(np.add.reduceat((location_counts > 0) & placed, location_count_offsets[:-1]), out=ja_offsets[1:])
     max_code = int(location_n_buildings.max()) * sample_size - 1
     code_dtype = np.uint16 if max_code <= np.iinfo(np.uint16).max else (
         np.uint32 if max_code <= np.iinfo(np.uint32).max else np.int64)
     ja_placements = np.empty(ja_offsets[-1], dtype=placement_dtype)
     ja_code_offsets = np.empty(ja_offsets[-1] + 1, dtype=np.int64)
-    ja_codes = np.empty(n_placed, dtype=code_dtype)
-    _fill_location_placement_codes(location_starts, location_n_placements, location_placements, counts,
-                                   ja_placements, ja_code_offsets, ja_codes)
-    logger.info(f"placements: {n_locations} locations, {location_placements.shape[0]} samples on "
+    # each location's first code, before the layout turns the counts into cursors
+    location_code_offsets = np.zeros(n_locations + 1, dtype=np.int64)
+    np.cumsum(np.add.reduceat(np.where(placed, location_counts, 0), location_count_offsets[:-1]),
+              out=location_code_offsets[1:])
+    _layout_location_placements(location_count_offsets, location_counts, ja_offsets, ja_placements, ja_code_offsets)
+    if codes_path is None or n_placed == 0:  # an empty array cannot be memory-mapped back
+        ja_codes = np.empty(n_placed, dtype=code_dtype)
+        _fill_location_placement_codes(*draw_args, location_counts, 0, n_locations, 0, ja_codes)
+    else:
+        # the largest structure array, written into its file a few whole locations at a time and in
+        # order: a counting sort scatters its writes, which into a file-backed map would keep
+        # writing back pages it dirties again
+        with open(codes_path, 'wb') as f:
+            np.lib.format.write_array_header_1_0(f, {'descr': np.lib.format.dtype_to_descr(np.dtype(code_dtype)),
+                                                     'fortran_order': False, 'shape': (n_placed,)})
+            location_placed = np.diff(location_code_offsets)
+            buffer = np.empty(max(min(PLACEMENT_CODES_CHUNK, n_placed), int(location_placed.max())), dtype=code_dtype)
+            loc = 0
+            while loc < n_locations:
+                end = max(loc + 1, int(np.searchsorted(location_code_offsets, location_code_offsets[loc] + buffer.shape[0],
+                                                       side='right')) - 1)
+                _fill_location_placement_codes(*draw_args, location_counts, loc, end, location_code_offsets[loc], buffer)
+                buffer[:location_code_offsets[end] - location_code_offsets[loc]].tofile(f)
+                loc = end
+        del buffer
+        ja_codes = np.load(codes_path, mmap_mode='r')
+    logger.info(f"placements: {n_locations} locations, {int((location_n_buildings * sample_size).sum())} samples on "
                 f"{ja_placements.shape[0]} (location, placement) pairs")
-    del location_placements
 
     return {
         'placement_item_idxs': placement_item_idxs,
@@ -240,81 +269,96 @@ def empty_placements():
 
 
 @nb.njit(cache=True)
-def _count_location_placements(location_starts, location_n_placements, location_placements, counts, location_n_distinct):
-    """First pass of the inversion: per location, how many distinct placements its samples land on.
+def _draw_building_placements(key, building, cum_weights, guide, perm_scratch, uniforms, placements):
+    """One Philox block for a (location, building), each sample mapped to a placement index.
 
-    ``counts`` is scratch of at least the largest placement count plus one. Returns the number of
-    placed samples, the unplaced ones (index equal to the placement count) being left out.
+    The building's number within its location is the block coordinate: building_id for one item per
+    building, the packed building index for one item carrying them all. The placement count means unplaced.
+    ``guide`` is the location's ``build_placement_guide``: a location may have a million placements,
+    where a binary search per sample would cost ten times the draw itself.
     """
-    n_placed = 0
-    for loc in range(location_n_placements.shape[0]):
-        n_placements = location_n_placements[loc]
-        for p in range(n_placements + 1):
-            counts[p] = 0
-        for i in range(location_starts[loc], location_starts[loc + 1]):
-            counts[location_placements[i]] += 1
-        n_distinct = 0
-        for p in range(n_placements):
-            if counts[p] > 0:
-                n_distinct += 1
-                n_placed += counts[p]
-        location_n_distinct[loc] = n_distinct
-    return n_placed
+    _lh_philox_block(np.uint32(key & PHILOX_U32_MASK), np.uint32(key >> PHILOX_SHIFT32), building,
+                     placements.shape[0], perm_scratch, uniforms)
+    for s in range(placements.shape[0]):
+        placements[s] = select_placement_guided(cum_weights, guide, uniforms[s])
 
 
 @nb.njit(cache=True)
-def _fill_location_placement_codes(location_starts, location_n_placements, location_placements, counts,
-                                   ja_placements, ja_code_offsets, ja_codes):
-    """Second pass of the inversion: a counting sort of each location's samples by placement.
+def _count_location_placements(location_keys, location_n_buildings, location_blended_idx, placement_ja_offsets,
+                               placement_ja_cum_weights, sample_size, location_count_offsets, location_counts):
+    """First pass: draw every sample's placement and count, per location, the samples on each.
 
-    Codes are written in ascending order within a placement, as the samples are visited in code
-    order.
+    ``location_counts[location_count_offsets[loc] + p]`` is location loc's count on placement p, its
+    last slot the unplaced samples. The draws are not kept: ``_fill_location_placement_codes`` makes
+    them again, so no array of every sample's placement is ever held.
     """
-    d = 0
-    pos = 0
-    for loc in range(location_n_placements.shape[0]):
-        n_placements = location_n_placements[loc]
-        for p in range(n_placements + 1):
-            counts[p] = 0
-        start = location_starts[loc]
-        for i in range(start, location_starts[loc + 1]):
-            counts[location_placements[i]] += 1
-        # counts become each placement's write cursor
-        for p in range(n_placements):
-            if counts[p] > 0:
-                ja_placements[d] = p
-                ja_code_offsets[d] = pos
-                n = counts[p]
-                counts[p] = pos
-                pos += n
-                d += 1
-        for i in range(start, location_starts[loc + 1]):
-            p = location_placements[i]
-            if p < n_placements:
-                ja_codes[counts[p]] = i - start
-                counts[p] += 1
-    ja_code_offsets[d] = pos
-
-
-@nb.njit(cache=True)
-def _fill_location_placements(location_keys, location_n_buildings, location_starts, location_blended_idx,
-                              placement_ja_offsets, placement_ja_cum_weights, sample_size, location_placements):
-    """Kernel of ``build_item_placements``: one Philox block per (location, building), mapped to a placement."""
     uniforms = np.empty(sample_size, dtype=np.float64)
     perm_scratch = np.empty(sample_size, dtype=np.float64)
+    placements = np.empty(sample_size, dtype=np.int64)
+    guide_buffer = np.empty(np.max(np.diff(location_count_offsets)), dtype=np.int64)
     for loc in range(location_keys.shape[0]):
         b_idx = location_blended_idx[loc]
         cum_weights = placement_ja_cum_weights[placement_ja_offsets[b_idx]:placement_ja_offsets[b_idx + 1]]
-        key = location_keys[loc]
-        k0 = np.uint32(key & PHILOX_U32_MASK)
-        k1 = np.uint32(key >> PHILOX_SHIFT32)
+        guide = guide_buffer[:cum_weights.shape[0]]
+        build_placement_guide(cum_weights, guide)
+        counts = location_counts[location_count_offsets[loc]:location_count_offsets[loc + 1]]
+        counts[:] = 0
         for building in range(location_n_buildings[loc]):
-            # the building's number within its location is the block coordinate: building_id for one
-            # item per building, the packed building index for one item carrying them all
-            _lh_philox_block(k0, k1, building, sample_size, perm_scratch, uniforms)
-            out = location_starts[loc] + building * sample_size
+            _draw_building_placements(location_keys[loc], building, cum_weights, guide, perm_scratch, uniforms, placements)
             for s in range(sample_size):
-                location_placements[out + s] = select_placement(cum_weights, uniforms[s])
+                counts[placements[s]] += 1
+
+
+@nb.njit(cache=True)
+def _layout_location_placements(location_count_offsets, location_counts, ja_offsets, ja_placements, ja_code_offsets):
+    """Lay out each location's distinct placements from their counts, and turn the counts into write cursors.
+
+    ``ja_offsets`` holds each location's start in ``ja_placements``. A placed sample count becomes the
+    position of the placement's first code in ``ja_codes``.
+    """
+    pos = 0
+    for loc in range(location_count_offsets.shape[0] - 1):
+        d = ja_offsets[loc]
+        start = location_count_offsets[loc]
+        for p in range(location_count_offsets[loc + 1] - start - 1):
+            n = location_counts[start + p]
+            if n > 0:
+                ja_placements[d] = p
+                ja_code_offsets[d] = pos
+                location_counts[start + p] = pos
+                pos += n
+                d += 1
+    ja_code_offsets[ja_code_offsets.shape[0] - 1] = pos
+
+
+@nb.njit(cache=True)
+def _fill_location_placement_codes(location_keys, location_n_buildings, location_blended_idx, placement_ja_offsets,
+                                   placement_ja_cum_weights, sample_size, location_count_offsets, cursors,
+                                   loc_start, loc_end, code_base, codes):
+    """Second pass, for locations loc_start to loc_end: draw the placements again and write each placed
+    sample's code at its placement's cursor, less code_base, in ``codes``.
+
+    A counting sort of each location's samples by placement: they are visited in code order, so the
+    codes of a placement come out ascending.
+    """
+    uniforms = np.empty(sample_size, dtype=np.float64)
+    perm_scratch = np.empty(sample_size, dtype=np.float64)
+    placements = np.empty(sample_size, dtype=np.int64)
+    guide_buffer = np.empty(np.max(np.diff(location_count_offsets)), dtype=np.int64)
+    for loc in range(loc_start, loc_end):
+        b_idx = location_blended_idx[loc]
+        cum_weights = placement_ja_cum_weights[placement_ja_offsets[b_idx]:placement_ja_offsets[b_idx + 1]]
+        guide = guide_buffer[:cum_weights.shape[0]]
+        build_placement_guide(cum_weights, guide)
+        start = location_count_offsets[loc]
+        n_placements = location_count_offsets[loc + 1] - start - 1
+        for building in range(location_n_buildings[loc]):
+            _draw_building_placements(location_keys[loc], building, cum_weights, guide, perm_scratch, uniforms, placements)
+            for s in range(sample_size):
+                p = placements[s]
+                if p < n_placements:
+                    codes[cursors[start + p] - code_base] = building * sample_size + s
+                    cursors[start + p] += 1
 
 
 mixed_cdf_group_dtype = np.dtype([('blended_areaperil_idx', oasis_int),

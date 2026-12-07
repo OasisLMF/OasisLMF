@@ -540,6 +540,21 @@ def placement_scale(cumulative):
 
 
 @nb.njit(cache=True)
+def placement_point(cumulative, u):
+    """Where uniform ``u`` in [0, 1] falls on the running weight: ``u`` scaled, kept below the scale.
+
+    The Latin Hypercube generator returns values in (0, 1], so u can be exactly 1; and u just below
+    1 can round u * scale up to the total. Either way it belongs to the top of the range, which is
+    the last position, or unplaced when float weights fall short of 1.
+    """
+    scale = placement_scale(cumulative)
+    x = u * scale
+    if x >= scale:
+        x = np.nextafter(scale, 0.0)
+    return x
+
+
+@nb.njit(cache=True)
 def select_placement(cumulative, u):
     """Position selected by uniform ``u`` in [0, 1], or ``len(cumulative)`` when unplaced.
 
@@ -548,11 +563,41 @@ def select_placement(cumulative, u):
     means the building is outside every modelled position for that sample. Positions of zero weight
     are never selected.
     """
+    return np.searchsorted(cumulative, placement_point(cumulative, u), side='right')
+
+
+@nb.njit(cache=True)
+def build_placement_guide(cumulative, guide):
+    """Fill ``guide`` for ``select_placement_guided``.
+
+    Entry g is ``select_placement``'s answer at the start of the g-th of ``len(guide)`` equal slices
+    of the scaled range.
+    """
     scale = placement_scale(cumulative)
-    x = u * scale
-    if x >= scale:
-        # The Latin Hypercube generator returns values in (0, 1], so u can be exactly 1; and u just
-        # below 1 can round u * scale up to the total. Either way it belongs to the top of the
-        # range, which is the last position, or unplaced when float weights fall short of 1.
-        x = np.nextafter(scale, 0.0)
-    return np.searchsorted(cumulative, x, side='right')
+    n_guide = guide.shape[0]
+    i = 0
+    for g in range(n_guide):
+        x = g * scale / n_guide
+        while i < cumulative.shape[0] and cumulative[i] <= x:
+            i += 1
+        guide[g] = i
+
+
+@nb.njit(cache=True)
+def select_placement_guided(cumulative, guide, u):
+    """``select_placement``, in a few steps rather than a binary search over every position.
+
+    The guide (``build_placement_guide``) gives the answer at the start of the slice ``u`` falls
+    in; a scan from there finds it. The scan moves back as well as forward, so a slice misjudged by
+    a rounding in either direction still gives exactly ``select_placement``'s answer. With as many
+    slices as positions it takes about one step.
+    """
+    x = placement_point(cumulative, u)
+    n_guide = guide.shape[0]
+    g = min(int(x * n_guide / placement_scale(cumulative)), n_guide - 1)
+    i = guide[g]
+    while i > 0 and cumulative[i - 1] > x:
+        i -= 1
+    while i < cumulative.shape[0] and cumulative[i] <= x:
+        i += 1
+    return i

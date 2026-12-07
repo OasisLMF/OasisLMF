@@ -18,7 +18,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from oasislmf.pytools.common.blended_areaperil import read_csv, validate
+from oasislmf.pytools.common.blended_areaperil import (build_placement_guide, read_csv, select_placement,
+                                                       select_placement_guided, validate)
 from oasislmf.pytools.common.data import correlations_dtype
 from oasislmf.pytools.common.event_stream import MEAN_IDX, STD_DEV_IDX
 from oasislmf.pytools.getmodel.common import FootprintHeader
@@ -142,6 +143,25 @@ def test_a_single_position_blend_is_its_areaperil(tmp_path, weight, sample_size,
     gul_losses(blended, sample_size, effective_damageability)
     gul_losses(direct, sample_size, effective_damageability)
     assert (blended / 'gul.bin').read_bytes() == (direct / 'gul.bin').read_bytes()
+
+
+@pytest.mark.parametrize('weights', [
+    [0.2, 0.3, 0.1],                   # float, summing short of 1: some samples unplaced
+    [0.25, 0.25, 0.25, 0.25],          # float, summing to 1, on the slices' edges
+    [3., 0., 0., 5., 1., 0.],          # counts, with zero weights never selected
+    [1.] * 7,                          # equal
+    list(np.random.default_rng(0).integers(0, 4, 1000).astype(float)),
+], ids=['float_short', 'float_edges', 'counts_zeros', 'equal', 'many'])
+def test_guided_placement_selection_is_the_binary_search(weights):
+    """The guided lookup gives select_placement's position for every uniform, slice boundaries and u = 1 included."""
+    cumulative = np.cumsum(weights)
+    guide = np.empty(len(cumulative), dtype=np.int64)
+    build_placement_guide(cumulative, guide)
+    n = len(cumulative)
+    uniforms = np.concatenate([np.random.default_rng(1).random(20_000), np.arange(n + 1) / n,
+                               np.nextafter(np.arange(1, n + 1) / n, 0), [1.0, np.nextafter(1.0, 0)]])
+    assert [select_placement_guided(cumulative, guide, u) for u in uniforms] == \
+        [select_placement(cumulative, u) for u in uniforms]
 
 
 def test_each_sample_takes_one_position_for_every_event(tmp_path):

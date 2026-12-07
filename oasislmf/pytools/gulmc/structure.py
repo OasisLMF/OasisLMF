@@ -459,8 +459,10 @@ def item_location_placement_keys(input_path, items):
 
 
 def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-                     blended_areaperil_placement_schemes, sample_size):
+                     blended_areaperil_placement_schemes, sample_size, codes_path=None):
     """Draw the placements, when the model has a blended areaperil of more than one placement.
+
+    ``codes_path`` is passed to ``build_item_placements``, to write the largest array straight into its file.
 
     Returns:
         dict: the placement arrays of ``build_item_placements`` by name, with
@@ -479,7 +481,7 @@ def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, 
         placements = build_item_placements(
             items, item_location_keys, item_building_ids,
             blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-            blended_areaperil_placement_schemes, sample_size)
+            blended_areaperil_placement_schemes, sample_size, codes_path=codes_path)
         placement_sample_size = int(sample_size)
     placements['placement_item_ind'] = id_index_build(placements.pop('placement_item_idxs'))
     placements['placement_sample_size'] = placement_sample_size
@@ -527,7 +529,7 @@ def dynamic_footprint_path(run_dir):
 
 
 def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint, model_df_engine,
-                     sample_size=None):
+                     sample_size=None, structure_path=None):
     """Build all read-only gulmc data structures from input files.
 
     This extracts the preparation logic from ``manager.run()`` into a
@@ -544,6 +546,9 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         sample_size (int, optional): number of samples. Only needed, and then required, when the
             model has a blended areaperil of more than one placement: placements are drawn here,
             once for the run. Defaults to None.
+        structure_path (str, optional): the directory the structures will be saved in, for the
+            arrays written there as they are built instead of held in memory (see
+            ``create_gulmc_structure``). Defaults to None, everything in memory.
 
     Returns:
         dict: mapping variable names to numpy arrays / scalars.
@@ -691,7 +696,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     n_mixed_cdf_group_areaperils = int(mixed_cdf_group_areaperil_ja_offsets[-1])
     placements = build_placements(
         input_path, items, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-        blended_areaperil_placement_schemes, sample_size)
+        blended_areaperil_placement_schemes, sample_size,
+        codes_path=None if structure_path is None else os.path.join(structure_path, 'placement_location_ja_codes.npy'))
     blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements = build_areaperil_placements(
         blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_areaperil_j)
     # an item counts once in its coverage however many areaperils it reads
@@ -871,15 +877,22 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
     structure_path = _structure_path(run_dir)
     # a footprint saved for an earlier portfolio in this run directory must not be used for this one
     shutil.rmtree(dynamic_footprint_path(run_dir), ignore_errors=True)
+    # the metadata is written last and marks the save complete: without it an interrupted build, which
+    # may have rewritten some of the files, is never read
+    os.makedirs(structure_path, exist_ok=True)
+    metadata_path = os.path.join(structure_path, 'metadata.npy')
+    if os.path.exists(metadata_path):
+        os.remove(metadata_path)
     structures = build_structures(run_dir, ignore_file_type, peril_filter,
                                   dynamic_footprint, model_df_engine,
-                                  sample_size=sample_size)
+                                  sample_size=sample_size, structure_path=structure_path)
 
-    os.makedirs(structure_path, exist_ok=True)
-
-    # save all numpy arrays
+    # save all numpy arrays, but those already written into their file as they were built
     for name in ARRAY_FILES:
-        np.save(os.path.join(structure_path, name), structures[name])
+        path = os.path.join(structure_path, f'{name}.npy')
+        array = structures[name]
+        if not (isinstance(array, np.memmap) and os.path.abspath(array.filename) == os.path.abspath(path)):
+            np.save(path, array)
 
     # save scalar metadata
     metadata = np.array([
