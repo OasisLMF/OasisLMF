@@ -12,9 +12,9 @@ import os
 import shutil
 
 import numpy as np
-import numpy.lib.recfunctions as rfn
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import (building_count_dtype, load_as_ndarray, oasis_int, oasis_float)
+from oasislmf.pytools.common.data import (append_fields, building_count_dtype, left_join_unique, load_as_ndarray, oasis_int,
+                                          oasis_float)
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverages, read_correlations
@@ -78,81 +78,6 @@ ARRAY_FILES = [
     'coverage_dependents_ja_data',
     'source_item_idx',
 ]
-
-
-def append_fields(arr, fields):
-    """Return a copy of the structured array ``arr`` with ``fields`` appended, left uninitialised.
-
-    Same result as ``rfn.merge_arrays((arr, np.empty(arr.shape, fields)), flatten=True)``, but
-    copied one field at a time: merge_arrays builds a Python tuple for every record, which on tens of
-    millions of items takes many minutes and tens of GB.
-
-    Args:
-        arr (np.ndarray): one-dimensional structured array.
-        fields (list[tuple[str, dtype]]): (name, dtype) of each field to append.
-
-    Returns:
-        np.ndarray: new structured array with the fields of ``arr`` followed by ``fields``.
-    """
-    out = np.empty(arr.shape, dtype=[(name, arr.dtype[name]) for name in arr.dtype.names] + list(fields))
-    for name in arr.dtype.names:
-        out[name] = arr[name]
-    return out
-
-
-def left_join_unique(key, left, right, defaults):
-    """Left outer join of two structured arrays on a key that is unique in each of them.
-
-    Same result as ``rfn.join_by(key, left, right, jointype='leftouter', usemask=False,
-    defaults=defaults)``: one row per row of ``left``, sorted by ``key``, with the fields of ``right``
-    taken from its row with the same key, or from ``defaults`` where there is none. join_by goes through
-    masked arrays and an argsort of both tables' keys, which on tens of millions of items takes minutes
-    and several copies of the table; here it is one sort of each side and a gather per field.
-
-    Falls back to ``rfn.join_by`` when its extra rules could apply: a key repeated within a table, a
-    field name in both tables other than the key, or a row of ``left`` without a match whose fields from
-    ``right`` have no default.
-
-    Args:
-        key (str): name of the join field.
-        left (np.ndarray): one-dimensional structured array, every row of which is kept.
-        right (np.ndarray): one-dimensional structured array supplying the extra fields.
-        defaults (dict): value, by field of ``right``, for the rows of ``left`` without a match.
-
-    Returns:
-        np.ndarray: the joined structured array.
-    """
-    def join_by():
-        return rfn.join_by(key, left, right, jointype='leftouter', usemask=False, defaults=defaults)
-
-    right_fields = [name for name in right.dtype.names if name != key]
-    if not left.shape[0] or not right.shape[0] or set(right_fields) & set(left.dtype.names):
-        return join_by()
-
-    left_order = np.argsort(left[key], kind='stable')
-    left_keys = left[key][left_order]
-    right_order = np.argsort(right[key], kind='stable')
-    right_keys = right[key][right_order]
-    if (left_keys[1:] == left_keys[:-1]).any() or (right_keys[1:] == right_keys[:-1]).any():
-        return join_by()
-
-    pos = np.minimum(np.searchsorted(right_keys, left_keys), right_keys.shape[0] - 1)
-    unmatched = right_keys[pos] != left_keys
-    has_unmatched = unmatched.any()
-    if has_unmatched and any(name not in defaults for name in right_fields):
-        return join_by()
-
-    # the output dtype exactly as join_by builds it (key first, then left, then right fields)
-    dtype = rfn.join_by(key, left[:1], right[:1], jointype='leftouter', usemask=False, defaults=defaults).dtype
-    out = np.empty(left.shape[0], dtype=dtype)
-    for name in left.dtype.names:
-        out[name] = left[name][left_order]
-    right_idx = right_order[pos]
-    for name in right_fields:
-        out[name] = right[name][right_idx]
-        if has_unmatched:
-            out[name][unmatched] = defaults[name]
-    return out
 
 
 def _validate_acyclic_coverage_dependency(coverage_source_id):

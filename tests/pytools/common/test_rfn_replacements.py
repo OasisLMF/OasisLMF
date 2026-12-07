@@ -1,10 +1,9 @@
-"""gulmc structure: append_fields and left_join_unique must give the same arrays as the rfn calls they replaced."""
+"""common.data: append_fields and left_join_unique must give the same arrays as the rfn calls they replaced."""
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import pytest
 
-from oasislmf.pytools.common.data import building_count_dtype, oasis_int
-from oasislmf.pytools.gulmc.structure import append_fields, left_join_unique
+from oasislmf.pytools.common.data import append_fields, building_count_dtype, left_join_unique, oasis_int
 
 
 def _items(n):
