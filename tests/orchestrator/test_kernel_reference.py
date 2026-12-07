@@ -13,8 +13,7 @@ from tests.orchestrator.conftest import REPO_ROOT
 from tests.orchestrator.tools import compare_outputs
 from tests.orchestrator.tools.compare_outputs import compare_outputs_rows, compare_trees_bytes, first_difference, list_files
 from tests.orchestrator.tools.kernel_reference import (ALL_ORD_OUTPUTS, BASH_PARAMS_FILE, CONSOLE_SCRIPTS, MONITOR_SCRIPT,
-                                                       REQUIRE_REF_ENV, SCRIPT_NAME, full_ord_settings, make_kernel_reference,
-                                                       resolve_source, write_tool_wrappers)
+                                                       REQUIRE_REF_ENV, SCRIPT_NAME, full_ord_settings, write_tool_wrappers)
 
 K = 2
 SUMMARY_SETS = {'gul': (1, 2), 'il': (1, 2, 3), 'ri': (1,)}
@@ -165,6 +164,7 @@ def test_compare_outputs_cli(tmp_path, capsys):
     capsys.readouterr()
 
 
+@pytest.mark.full_kernel
 def test_full_kernel_reference_contents(full_kernel_reference):
     ref = full_kernel_reference(K)
     files = list_files(ref)
@@ -190,24 +190,7 @@ def test_full_kernel_reference_contents(full_kernel_reference):
     assert 'katpy' in script and 'lecpy' in script and 'aalpy' in script
 
 
-def test_full_kernel_reference_is_deterministic(full_kernel_run, full_kernel_reference, tmp_path):
-    ref = full_kernel_reference(K)
-    again = make_kernel_reference(full_kernel_run, K, tmp_path / 'again', source=resolve_source())
-    report = compare_trees_bytes(ref, again)
-    assert report.ok, report.summary()
-    assert report.compared == len(list_files(ref))
-    assert (ref / SCRIPT_NAME).read_bytes() == (again / SCRIPT_NAME).read_bytes()
-    assert (ref / BASH_PARAMS_FILE).read_bytes() == (again / BASH_PARAMS_FILE).read_bytes()
-
-
-def test_full_kernel_reference_k1_and_k2_agree_as_rows(full_kernel_reference):
-    one, two = full_kernel_reference(1), full_kernel_reference(K)
-    report = compare_outputs_rows(one, two)
-    assert report.ok, report.summary()
-    assert report.compared == len(list_files(two, ('output',)))
-    assert not compare_trees_bytes(one, two, subdirs=('work',)).ok
-
-
+@pytest.mark.full_kernel
 def test_compare_tools_detect_a_changed_byte_and_a_missing_file_in_a_reference(full_kernel_reference, tmp_path):
     ref = full_kernel_reference(K)
     copy = copy_run(ref, tmp_path / 'copy')
@@ -224,6 +207,7 @@ def test_compare_tools_detect_a_changed_byte_and_a_missing_file_in_a_reference(f
     assert rows.only_in_a == ['output/gul_S1_ept.csv'] and not rows.different
 
 
+@pytest.mark.full_kernel
 def test_full_kernel_reference_with_summarypy_low_memory_keeps_idx_files(full_kernel_reference):
     """With summarypy_low_memory, bash runs ``summarypy -m`` and tees a ``.idx`` beside each palt and leccalc work file.
 

@@ -306,6 +306,7 @@ def final_outputs(plan):
     return sorted(f'output/{os.path.basename(p)}' for p in paths)
 
 
+@pytest.mark.full_kernel
 @pytest.mark.parametrize('executor, use_cli', [('inline', False), ('pool', True)])
 def test_orchestrated_full_kernel_byte_identical_to_bash(full_kernel_reference, tmp_path, executor, use_cli):
     ref_dir = full_kernel_reference(FULL_K)
@@ -319,6 +320,7 @@ def test_orchestrated_full_kernel_byte_identical_to_bash(full_kernel_reference, 
     assert {j['tool'] for j in stats['jobs']} == {'katpy', 'aalpy', 'lecpy'}
 
 
+@pytest.mark.full_kernel
 def test_orchestrated_low_memory_run_byte_identical_to_its_bash_reference(full_kernel_reference, tmp_path):
     ref_dir = full_kernel_reference(FULL_K, summarypy_low_memory=True)
     plan, stats = orchestrated_run(ref_dir, tmp_path / 'run', 'pool')

@@ -635,10 +635,12 @@ class TestGenLosses(ComputationChecker):
             self._assert_same_outputs(bash_run_dir, orchestrator_run_dir)
             return sorted(self._output_files(orchestrator_run_dir))
 
+    @pytest.mark.full_kernel
     @pytest.mark.requires_bash
     def test_losses__orchestrator__ri_matches_bash(self):
         self._compare_generate_losses(self.args_gen_files_ri, self.RI_ONLY_RUN_SETTINGS, "10032")
 
+    @pytest.mark.full_kernel
     @pytest.mark.requires_bash
     def test_losses__orchestrator__ri_multi_layer_with_final_inuring_priority_matches_bash(self):
         self.write_str(self.tmp_oasis_files.get('oed_info_csv'), MULTI_LAYER_INF)
@@ -648,6 +650,7 @@ class TestGenLosses(ComputationChecker):
         self.assertIn('ri_IP2_S1_selt.csv', outputs)
         self.assertIn('ri_S1_selt.csv', outputs)
 
+    @pytest.mark.full_kernel
     @pytest.mark.requires_bash
     def test_losses__orchestrator__chunked_workflow_matches_bash(self):
         num_chunks = 3

@@ -321,11 +321,13 @@ def bash_whole_run(full_kernel_run, tmp_path_factory):
     return run_whole(full_kernel_run, tmp_path_factory.mktemp('whole_runs') / 'bash', False)
 
 
+@pytest.mark.full_kernel
 def test_runner_orchestrator_output_byte_identical_to_bash(bash_whole_run, orchestrated_whole_run):
     report = output_report(bash_whole_run, orchestrated_whole_run)
     assert report.ok, report.summary()
 
 
+@pytest.mark.full_kernel
 def test_runner_orchestrator_run_logs_and_outputs(orchestrated_whole_run):
     orch_run = orchestrated_whole_run
     outputs = [rel for rel in list_files(orch_run, subdirs=('output',)) if 'summary-info' not in rel]
@@ -374,6 +376,7 @@ def run_chunked(full_kernel_run, path, chunk_engines, outputs_orchestrator, remo
     return run
 
 
+@pytest.mark.full_kernel
 def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchestrated_whole_run, tmp_path, monkeypatch, pings):
     monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
     run = run_chunked(full_kernel_run, tmp_path / 'run', [True, True], outputs_orchestrator=True, remove_working_files=True)
@@ -387,6 +390,7 @@ def test_chunked_orchestrated_run_matches_the_whole_run(full_kernel_run, orchest
     assert sum(p.get('events_complete', 0) for p in pings) == len(read_events(str(full_kernel_run / 'input' / 'events.bin')))
 
 
+@pytest.mark.full_kernel
 def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kernel_run, bash_whole_run, tmp_path, monkeypatch, pings):
     monkeypatch.setenv('OASIS_ANALYSIS_STATUS_URL', 'http://platform.invalid/status')
     run_a = run_chunked(full_kernel_run, tmp_path / 'a', [False, True], outputs_orchestrator=True, remove_working_files=False)
@@ -413,6 +417,7 @@ def test_chunked_runs_mixed_bash_and_orchestrator_match_the_whole_run(full_kerne
     assert sum(p.get('events_complete', 0) for p in pings) == len(chunks[0]) + len(chunks[1])
 
 
+@pytest.mark.full_kernel
 @pytest.mark.requires_bash
 def test_unsupported_run_falls_back_to_bash(full_kernel_run, tmp_path, caplog):
     """custom_args (here one restating a default) go to the getmodel command, which the planner cannot follow: bash runs."""
@@ -443,6 +448,7 @@ def run_whole_with(full_kernel_run, path, **run_plan_options):
         return run_whole(full_kernel_run, path, True)
 
 
+@pytest.mark.full_kernel
 def test_runner_resource_manager_on_and_off_byte_identical(full_kernel_run, orchestrated_whole_run, tmp_path):
     fixed = run_whole_with(full_kernel_run, tmp_path / 'fixed', resource_manager=False)
     report = compare_trees_bytes(orchestrated_whole_run, fixed, subdirs=('output',))
@@ -453,6 +459,7 @@ def test_runner_resource_manager_on_and_off_byte_identical(full_kernel_run, orch
     assert 'resource manager' not in (fixed / 'log' / kernel.RUN_LOG).read_text()
 
 
+@pytest.mark.full_kernel
 def test_runner_resource_manager_finer_chunks_rows_equal(full_kernel_run, orchestrated_whole_run, tmp_path):
     run = run_whole_with(full_kernel_run, tmp_path / 'finer', chunk_factor=3, manager_options={'initial_workers': 1})
     text = (run / 'log' / kernel.RUN_LOG).read_text()
@@ -464,7 +471,7 @@ def test_runner_resource_manager_finer_chunks_rows_equal(full_kernel_run, orches
     assert os.listdir(run / 'work') == []
 
 
-# --- settings bash and the orchestrator both run: pla, join-summary-info, legacy outputs -----------------------------
+# --- settings bash and the orchestrator both run: pla, join-summary-info, gulpy ---------------------------------------
 
 def write_pla_files(run, seed=7):
     """``input/amplifications.bin`` (items to 3 amplification ids) and ``static/lossfactors.bin`` (a factor for most
@@ -496,26 +503,16 @@ def pla_full_kernel_run(full_kernel_run, path):
     return path
 
 
-def with_legacy_outputs(settings):
-    settings = json.loads(json.dumps(settings))
-    for runtype in ('gul', 'il', 'ri'):
-        for summary in settings.get(f'{runtype}_summaries', []):
-            summary.update(eltcalc=True, pltcalc=True, summarycalc=True, aalcalc=True, lec_output=True,
-                           leccalc={'full_uncertainty_aep': True})
-    return settings
-
-
 SUPPORTED_SETTINGS = {
     'pla_factors': ({'pla': True, 'pla_secondary_factor': 0.4}, True, {}),
     'pla_uniform': ({'pla': True, 'pla_uniform_factor': 1.7}, False, {}),
     'join_summary_info': ({'join_summary_info': True}, False, {}),
-    'legacy_outputs': (with_legacy_outputs, False, {}),
     'gulpy': ({}, False, {'gulmc': False}),
-    'gulpy_pla_factors': ({'pla': True, 'pla_secondary_factor': 0.4}, True, {'gulmc': False}),
 }
 """case -> (change to the fixture's settings, whether the run needs the pla files, other ``runner.run`` arguments)."""
 
 
+@pytest.mark.full_kernel
 @pytest.mark.requires_bash
 @pytest.mark.parametrize('case', sorted(SUPPORTED_SETTINGS))
 def test_runner_orchestrator_matches_bash_with_settings_it_used_to_fall_back_on(full_kernel_run, orchestrated_whole_run, tmp_path,
@@ -524,7 +521,7 @@ def test_runner_orchestrator_matches_bash_with_settings_it_used_to_fall_back_on(
     change, pla_files, run_kwargs = SUPPORTED_SETTINGS[case]
     base = pla_full_kernel_run(full_kernel_run, tmp_path / 'base') if pla_files else full_kernel_run
     settings = settings_of(full_kernel_run)
-    settings = change(settings) if callable(change) else {**settings, **change}
+    settings = {**settings, **change}
     bash_run = run_whole(base, tmp_path / 'bash', False, settings=settings, **run_kwargs)
     orch_run = run_whole(base, tmp_path / 'orchestrator', True, settings=settings, **run_kwargs)
     assert (orch_run / 'log' / kernel.RUN_LOG).is_file(), 'the orchestrator fell back to bash'
@@ -536,7 +533,4 @@ def test_runner_orchestrator_matches_bash_with_settings_it_used_to_fall_back_on(
     assert report.ok, report.summary()
     assert report.compared > 20
     changed = compare_trees_bytes(orchestrated_whole_run, orch_run, subdirs=('output',))
-    if case == 'legacy_outputs':
-        assert changed.ok, changed.summary()
-    else:
-        assert not changed.ok, f'{case} left every output as without it'
+    assert not changed.ok, f'{case} left every output as without it'

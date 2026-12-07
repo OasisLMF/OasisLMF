@@ -540,6 +540,7 @@ def planned_run(ref_dir, run_dir, executor, n_workers=2, **options):
     return plan
 
 
+@pytest.mark.full_kernel
 @pytest.mark.parametrize('executor, options', [('inline', {'chunk_order': [2, 1]}), ('pool', {})])
 def test_planned_run_work_files_byte_identical_to_bash(full_kernel_reference, tmp_path, executor, options):
     ref_dir = full_kernel_reference(FULL_K)
@@ -550,6 +551,7 @@ def test_planned_run_work_files_byte_identical_to_bash(full_kernel_reference, tm
     assert report.compared == sum(len(plan.chunk_paths(k)) for k in range(1, FULL_K + 1))
 
 
+@pytest.mark.full_kernel
 def test_planned_run_low_memory_idx_files_byte_identical_to_bash(full_kernel_reference, tmp_path):
     ref_dir = full_kernel_reference(FULL_K, summarypy_low_memory=True)
     plan = planned_run(ref_dir, tmp_path / 'run', 'inline')
