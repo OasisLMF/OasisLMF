@@ -507,12 +507,35 @@ def read_occurrence(run_dir, filename=OCCURRENCE_FILE):
         date_algorithm (int): date algorithm flag
         granular_date (int): granular date flag
         no_of_periods (int): number of periods
+
+    Raises:
+        OasisException: if a period_no is outside 1..no_of_periods
     """
     occ_arr, date_algorithm, granular_date, no_of_periods = read_occurrence_bin(run_dir, filename=filename)
+    check_occurrence_periods(occ_arr, no_of_periods, Path(run_dir, filename))
     occ_csr = _load_occurrence_index(run_dir, filename)
     if occ_csr is None:
         occ_csr = _build_occ_id_index_csr(occ_arr, granular_date)
     return occ_csr, date_algorithm, granular_date, no_of_periods
+
+
+def check_occurrence_periods(occ_arr, no_of_periods, occurrence_fp):
+    """Refuse occurrences whose period_no is outside 1..no_of_periods.
+
+    The output tools index their period arrays by ``period_no - 1``, without bounds checks, so a
+    period 0 reads and writes index -1: its losses are silently merged into the last period, and a
+    period beyond no_of_periods writes past the end. A file numbering its periods from 0 is the
+    usual cause.
+    """
+    period_no = occ_arr['period_no']
+    bad = (period_no < 1) | (period_no > no_of_periods)
+    if bad.any():
+        first = occ_arr[np.flatnonzero(bad)[0]]
+        raise OasisException(
+            f"{occurrence_fp}: {int(bad.sum())} occurrence(s) with a period_no outside 1..{no_of_periods} "
+            f"(periods {int(period_no.min())}..{int(period_no.max())}; e.g. event {first['event_id']} in period "
+            f"{first['period_no']}). Periods are numbered from 1 and the header holds their number: a file "
+            f"numbered from 0 puts its period 0 losses in the last period.")
 
 
 def _occurrence_index_dir(run_dir, filename=OCCURRENCE_FILE):
