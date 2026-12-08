@@ -20,6 +20,9 @@ import numpy as np
 
 from oasislmf.pytools.common.data import oasis_float
 
+# a cumulative probability at or above this has reached 1, to float32 precision
+CDF_ONE = 0.999999940
+
 
 @nb.njit(cache=True, fastmath=True)
 def get_last_non_empty(cdf, bin_i):
@@ -52,7 +55,7 @@ def pdf_to_cdf(pdf, n_pdf, cdf):
         cumsum += pdf[i]
         cdf[i] = cumsum
         i += 1
-        if cumsum >= 0.999999940:
+        if cumsum >= CDF_ONE:
             break
     return get_last_non_empty(cdf, i - 1) + 1
 
@@ -87,14 +90,11 @@ def build_cdf_table(pdf):
             for d in range(n_damage_bins):
                 cumsum += pdf[v, d, c]
                 cdf[v, c + 1, d] = cumsum
-                if length < 0 and cumsum >= 0.999999940:
+                if length < 0 and cumsum >= CDF_ONE:
                     length = d
             if length < 0:
                 length = n_damage_bins - 1
-            last_prob = cdf[v, c + 1, length]
-            while length > 0 and cdf[v, c + 1, length - 1] == last_prob:
-                length -= 1
-            lengths[v, c + 1] = length + 1
+            lengths[v, c + 1] = get_last_non_empty(cdf[v, c + 1], length) + 1
     return cdf, lengths
 
 
@@ -106,7 +106,7 @@ def cdf_length(cdf, n_bins):
     ``pdf_to_cdf`` applies, for a cdf summed over its whole width.
     """
     bin_i = 0
-    while bin_i < n_bins - 1 and cdf[bin_i] < 0.999999940:
+    while bin_i < n_bins - 1 and cdf[bin_i] < CDF_ONE:
         bin_i += 1
     return get_last_non_empty(cdf, bin_i) + 1
 
@@ -166,8 +166,8 @@ def add_no_loss_mass(acc, live_probability, n_bins):
 
     ``acc`` holds its live areaperils' cdfs weighted by probability (``add_cdf_row``), summing to
     ``live_probability``. The rest -- dead areaperils, placements no areaperil covers, a float weight
-    shortfall -- loses nothing. **Damage bin 0 must therefore be the zero-loss bin** of the damage
-    bin dictionary, which is the convention every Oasis model follows.
+    shortfall -- loses nothing. **Damage bin index 0 (bin_index 1) must therefore be the zero-loss
+    bin** of the damage bin dictionary, which is the convention every Oasis model follows.
     """
     for damage_bin_i in range(n_bins):
         acc[damage_bin_i] += 1. - live_probability

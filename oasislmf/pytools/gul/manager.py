@@ -892,7 +892,8 @@ def write_losses(event_id, sample_size, loss_threshold, losses, item_ids, n_buil
                         item_cursor, item_values)
     for item_j in range(n_items):
         if n_buildings[item_j] >= 0:
-            sample_acc[:sample_size] = 0.
+            for sample_idx in range(sample_size):
+                sample_acc[sample_idx] = 0.
             add_run(sample_acc, sample_size, sample_losses, run_offsets[item_j], run_lengths[item_j],
                     run_code_starts, codes, item_j)
         cursor = write_item(event_id, item_ids[item_j], n_buildings[item_j], losses[:, item_j], loss_correlation[item_j],
