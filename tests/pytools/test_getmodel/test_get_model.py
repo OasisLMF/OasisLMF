@@ -766,6 +766,67 @@ class TestGetVulns(TestCase):
         np.testing.assert_allclose(table['vuln_array'][0], [0.3, 0.0, 0.7, 0.0])
         np.testing.assert_allclose(table['vuln_array'][1], [0.5, 1.0, 0.5, 0.0])
 
+    def test_vulnerability_to_parquet_rejects_bad_idx_entries(self):
+        """An idx entry outside the bin's data, or off a row boundary, raises a clear error naming
+        the entry instead of reading another entry's rows (misaligned) or failing with a bare
+        IndexError or zlib error (out of bounds). Nothing is written before the check."""
+        from oasislmf.pytools.getmodel.common import VulnerabilityIndex_dtype
+        from oasislmf.utils.exceptions import OasisException
+
+        outside = "vulnerability_id 1 references bytes .* outside the vulnerability file's data"
+        misaligned = "not aligned to its 12-byte records"
+
+        def offset_past_end(idx, bin_size):
+            idx['offset'][0] = bin_size
+
+        def offset_off_row_boundary(idx, bin_size):
+            idx['offset'][0] += 1
+
+        def offset_in_header(idx, bin_size):
+            idx['offset'][0] = 0
+
+        def size_past_end(idx, bin_size):
+            idx['size'][0] = bin_size
+
+        cases = [
+            ('offset_past_end', False, offset_past_end, outside),
+            ('offset_off_row_boundary', False, offset_off_row_boundary, misaligned),
+            ('offset_in_header', False, offset_in_header, outside),
+            ('size_past_end', False, size_past_end, outside),
+            ('zipped_offset_past_end', True, offset_past_end, outside),
+            ('zipped_offset_in_header', True, offset_in_header, outside),
+        ]
+        for name, zip_files, corrupt, message in cases:
+            with self.subTest(name):
+                run_dir = os.path.join(self.temp_dir, f'bad_idx_{name}')
+                self._write_indexed_vuln_pair(run_dir, zip_files=zip_files)
+                bin_path, idx_path = os.path.join(run_dir, 'vulnerability.bin'), os.path.join(run_dir, 'vulnerability.idx')
+                idx = np.fromfile(idx_path, dtype=VulnerabilityIndex_dtype)
+                corrupt(idx, os.path.getsize(bin_path))
+                idx.tofile(idx_path)
+
+                with self.assertRaisesRegex(OasisException, message):
+                    vulnerability_to_parquet(run_dir)
+                self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
+                self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
+
+    def test_vulnerability_to_parquet_rejects_truncated_indexed_bin(self):
+        """A truncated bin (its last entry now running past the end) raises the same clear error."""
+        from oasislmf.utils.exceptions import OasisException
+
+        for zip_files in (False, True):
+            with self.subTest(zip_files=zip_files):
+                run_dir = os.path.join(self.temp_dir, f'truncated_{zip_files}')
+                self._write_indexed_vuln_pair(run_dir, zip_files=zip_files)
+                bin_path = os.path.join(run_dir, 'vulnerability.bin')
+                with open(bin_path, 'rb') as f:
+                    data = f.read()
+                with open(bin_path, 'wb') as f:
+                    f.write(data[:-1])
+
+                with self.assertRaisesRegex(OasisException, "vulnerability_id 4 references bytes .* outside"):
+                    vulnerability_to_parquet(run_dir)
+
     def test_get_vulns_parquet_from_indexed_pair_matches_bin_idx(self):
         """Round trip: get_vulns on the parquet converted from an indexed pair returns what
         get_vulns returns reading that bin + idx directly."""

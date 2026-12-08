@@ -35,9 +35,8 @@ import re
 import sys
 
 from oasislmf.pytools.common.data import (
-    resolve_file, write_ndarray_to_fmt_csv, memmap_or_empty, is_first_entry_zlib_compressed
+    resolve_file, write_ndarray_to_fmt_csv, memmap_or_empty, is_first_entry_zlib_compressed, check_index_bounds
 )
-from oasislmf.pytools.converters.bintocsv.utils.common import check_index_bounds
 from oasislmf.pytools.converters.data import TOOL_INFO
 from oasislmf.pytools.getmodel.common import (
     Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype, FootprintHeader
