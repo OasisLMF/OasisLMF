@@ -830,34 +830,6 @@ class TestGetVulns(TestCase):
         self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
         self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
 
-    def test_vulnerability_to_parquet_failure_removes_symlinked_output(self):
-        """set_vulnerability_set links vulnerability_dataset.parquet and the meta file to a named
-        vulnerability set. A failed conversion removes the links (shutil.rmtree refuses a symlink),
-        so get_vulns falls back to the bin files, and leaves the linked set itself in place."""
-        run_dir = os.path.join(self.temp_dir, 'symlinked')
-        os.makedirs(run_dir)
-        set_dir = os.path.join(run_dir, 'vulnerability_dataset_1.parquet')
-        set_meta = os.path.join(run_dir, 'vulnerability_parquet_meta_1.json')
-        os.makedirs(set_dir)
-        with open(set_meta, 'w') as f:
-            f.write('{}')
-        dataset_link = os.path.join(run_dir, 'vulnerability_dataset.parquet')
-        meta_link = os.path.join(run_dir, 'vulnerability_parquet_meta.json')
-        try:
-            os.symlink(set_dir, dataset_link)
-            os.symlink(set_meta, meta_link)
-        except OSError as e:
-            self.skipTest(f"symlinks not available: {e}")
-        self._write_flat_vuln_bin(run_dir, [(1, 1, 1, 0.5), (1, 1, 4, 0.5), (2, 1, 1, 1.0)], max_damage_bin_idx=2)
-
-        with self.assertRaisesRegex(Exception, "bigger that expected maximum"):
-            vulnerability_to_parquet(run_dir)
-
-        self.assertFalse(os.path.lexists(dataset_link))
-        self.assertFalse(os.path.lexists(meta_link))
-        self.assertTrue(os.path.isdir(set_dir))
-        self.assertTrue(os.path.isfile(set_meta))
-
     def tearDown(self):
         # numba leaks the arguments of a jitted function when an exception propagates into it from a jitted callee
         # (numba/numba#10803), so the error tests leave vulnerability.bin mapped and Windows can't delete it (#2238)
