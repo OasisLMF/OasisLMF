@@ -332,9 +332,13 @@ def collapse(areaperil_id, intensity, probability, return_period):
         for q in range(first, k):
             out_probability[q] /= total
         # largest intensity first
-        out_return_period[first:k] = out_return_period[first:k][::-1].copy()
-        out_probability[first:k] = out_probability[first:k][::-1].copy()
-        out_intensity[first:k] = out_intensity[first:k][::-1].copy()
+        lo, hi = first, k - 1
+        while lo < hi:
+            out_return_period[lo], out_return_period[hi] = out_return_period[hi], out_return_period[lo]
+            out_probability[lo], out_probability[hi] = out_probability[hi], out_probability[lo]
+            out_intensity[lo], out_intensity[hi] = out_intensity[hi], out_intensity[lo]
+            lo += 1
+            hi -= 1
         start = end
 
     return out_areaperil[:k], out_intensity[:k], out_probability[:k], out_return_period[:k]

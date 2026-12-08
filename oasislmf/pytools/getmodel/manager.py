@@ -923,14 +923,16 @@ def get_damage_bins(storage: BaseStorage, ignore_file_type=set()):
 
 
 @nb.njit(cache=True)
-def write_cdf_record(int32_mv, cursor, event_id, areaperil_id, vulnerability_id, cdf, n_bins, mean_damage_bins):
+def write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulnerability_id, cdf, n_bins, mean_damage_bins):
     """Write one cdf record and return the cursor (in int32 words) just past it.
 
     The record is event_id, areaperil_id, vulnerability_id, number of damage bins, then a
-    (prob_to, bin_mean) pair per damage bin. ``cdf`` may be float64: it is written as oasis_float.
+    (prob_to, bin_mean) pair per damage bin. ``areaperil_words`` is the areaperil id viewed as
+    oasis_int words. ``cdf`` may be float64: it is written as oasis_float.
     """
     int32_mv[cursor], cursor = event_id, cursor + 1
-    int32_mv[cursor:cursor + areaperil_int_relative_size] = areaperil_id.view(oasis_int)
+    for word_i in range(areaperil_int_relative_size):
+        int32_mv[cursor + word_i] = areaperil_words[word_i]
     cursor += areaperil_int_relative_size
     int32_mv[cursor], cursor = vulnerability_id, cursor + 1
     int32_mv[cursor], cursor = n_bins, cursor + 1
@@ -1005,6 +1007,7 @@ def doCdf(event_id, footprint,
     haz_cdf = np.empty(num_intensity_bins, dtype=oasis_float)
     cdf_acc = np.empty(num_damage_bins, dtype=np.float64)
     areaperil_id = np.zeros(1, dtype=areaperil_int)
+    areaperil_words = areaperil_id.view(oasis_int)
     cursor = 0
     n_touched = 0
 
@@ -1049,7 +1052,7 @@ def doCdf(event_id, footprint,
                 if cursor + max_result_relative_size > buff_int_size:
                     yield cursor * oasis_int_size
                     cursor = 0
-                cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_id, vulns_id[vuln_i],
+                cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulns_id[vuln_i],
                                           cdf_acc, n_bins, mean_damage_bins)
 
     # each blended cdf this event touched, mixed from its live pairs' kept cdfs as gulmc mixes a
@@ -1074,7 +1077,7 @@ def doCdf(event_id, footprint,
             yield cursor * oasis_int_size
             cursor = 0
         areaperil_id[0] = blended_cdf_areaperil_ids[blended_cdf_idx]
-        cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_id, vulns_id[blended_cdf_vuln_idxs[blended_cdf_idx]],
+        cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulns_id[blended_cdf_vuln_idxs[blended_cdf_idx]],
                                   cdf_acc, n_mixed, mean_damage_bins)
 
     yield cursor * oasis_int_size

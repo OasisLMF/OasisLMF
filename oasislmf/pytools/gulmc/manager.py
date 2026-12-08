@@ -2620,10 +2620,12 @@ def process_areaperils_in_footprint(event_footprint,
 
                     # store the hazard intensity pdf
                     arr_ptr_end = arr_ptr_start + (footprint_i - last_areaperil_id_start)
-                    haz_pdf['probability'][arr_ptr_start: arr_ptr_end] = event_footprint['probability'][last_areaperil_id_start: footprint_i]
-                    haz_pdf['intensity_bin_id'][arr_ptr_start: arr_ptr_end] = event_footprint['intensity_bin_id'][last_areaperil_id_start: footprint_i]
+                    for r in range(arr_ptr_end - arr_ptr_start):
+                        haz_pdf[arr_ptr_start + r]['probability'] = event_footprint[last_areaperil_id_start + r]['probability']
+                        haz_pdf[arr_ptr_start + r]['intensity_bin_id'] = event_footprint[last_areaperil_id_start + r]['intensity_bin_id']
                     if dynamic_footprint is not None:
-                        haz_pdf['intensity'][arr_ptr_start: arr_ptr_end] = event_footprint['intensity'][last_areaperil_id_start: footprint_i]
+                        for r in range(arr_ptr_end - arr_ptr_start):
+                            haz_pdf[arr_ptr_start + r]['intensity'] = event_footprint[last_areaperil_id_start + r]['intensity']
                         # only the first row's return period is the event's (see dynamic_footprint.collapse)
                         event_rps[haz_arr_i - 1] = nb_int32(event_footprint[last_areaperil_id_start]['return_period'])
 
