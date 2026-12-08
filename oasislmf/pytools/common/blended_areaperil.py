@@ -338,7 +338,7 @@ def validate(blend, label='blended areaperil table'):
 
     blended = table['blended_areaperil_id']
     scheme = table['placement_scheme_id']
-    placement = table['placement_id'].astype(np.int64)
+    placement = table['placement_id']
     weight = table['weight']
 
     group_start = np.flatnonzero(np.r_[True, blended[1:] != blended[:-1]])
@@ -361,6 +361,7 @@ def validate(blend, label='blended areaperil table'):
     reference_group = scheme_first_group[group_scheme_idx]
     bad_groups = group_size != group_size[reference_group]
     if not bad_groups.any():
+        # each row's row in the scheme's first blended id
         group_of_row = np.repeat(np.arange(group_start.shape[0]), group_size)
         reference_row = group_start[reference_group][group_of_row] + (np.arange(n) - first)
         bad_groups[group_of_row[placement != placement[reference_row]]] = True
@@ -374,12 +375,10 @@ def validate(blend, label='blended areaperil table'):
         bad = ~np.isfinite(weight) | (weight < 0)
         if bad.any():
             raise OasisException(f"{label}: blended_areaperil_id {_ids(blended[bad])} have negative or non-finite weights")
-        order = np.lexsort((placement, scheme))
-        s, p, w = scheme[order], placement[order], weight[order]
-        bad = (s[1:] == s[:-1]) & (p[1:] == p[:-1]) & (w[1:] != w[:-1])
+        bad = weight != weight[reference_row]
         if bad.any():
             raise OasisException(
-                f"{label}: placement_scheme_id {_ids(s[1:][bad])} give one placement_id different weights in "
+                f"{label}: placement_scheme_id {_ids(scheme[bad])} give one placement_id different weights in "
                 f"different blended ids; a position's weight must be the same for every peril reading it")
 
     totals = np.add.reduceat(weight, group_start)
