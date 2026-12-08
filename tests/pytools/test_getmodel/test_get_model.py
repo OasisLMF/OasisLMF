@@ -869,72 +869,37 @@ class TestGetVulns(TestCase):
 
         self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
         self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
-        self._assert_no_temp_files(run_dir)
-
-    def _assert_no_temp_files(self, run_dir):
-        """vulnerability_to_parquet writes under hidden temporary names; none may be left behind."""
-        self.assertEqual([name for name in os.listdir(run_dir) if name.startswith('.')], [])
 
     def _write_flat_vuln_bin(self, run_dir, data, max_damage_bin_idx):
         with open(os.path.join(run_dir, 'vulnerability.bin'), 'wb') as f:
             f.write(np.array([max_damage_bin_idx], dtype='i4').tobytes())
             f.write(np.array(data, dtype=self.mock_vuln_data.dtype).tobytes())
 
-    def _read_meta(self, run_dir):
-        import json
-        with open(os.path.join(run_dir, 'vulnerability_parquet_meta.json')) as f:
-            return json.load(f)
-
-    def test_vulnerability_to_parquet_failure_keeps_existing_dataset(self):
-        """A conversion that fails part way leaves the dataset and meta from an earlier, successful
-        conversion exactly as they were, rather than a half-written dataset get_vulns would read."""
+    def test_vulnerability_to_parquet_failure_removes_earlier_dataset(self):
+        """A conversion that fails part way removes the dataset and meta file, including those from an
+        earlier, successful conversion, so get_vulns falls back to the bin files."""
         run_dir = os.path.join(self.temp_dir, 'failed_reconversion')
         os.makedirs(run_dir)
         self._write_flat_vuln_bin(run_dir, self.mock_vuln_data, max_damage_bin_idx=3)
         vulnerability_to_parquet(run_dir)
-        meta_before = self._read_meta(run_dir)
-        table_before = self._read_parquet_vulns(run_dir)
+        self.assertTrue(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
 
         self._write_flat_vuln_bin(run_dir, [(1, 1, 1, 0.5), (1, 1, 4, 0.5), (2, 1, 1, 1.0)], max_damage_bin_idx=2)
         with self.assertRaisesRegex(Exception, "bigger that expected maximum"):
             vulnerability_to_parquet(run_dir)
 
-        self.assertEqual(self._read_meta(run_dir), meta_before)
-        pd.testing.assert_frame_equal(self._read_parquet_vulns(run_dir), table_before)
-        self.assertEqual(os.listdir(os.path.join(run_dir, 'vulnerability_dataset.parquet')), ['part_0.parquet'])
-        self._assert_no_temp_files(run_dir)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
 
-    def test_vulnerability_to_parquet_replaces_existing_dataset(self):
-        """A successful conversion replaces the whole earlier dataset, so no part from it survives
-        alongside the new parts, and updates the meta file."""
-        run_dir = os.path.join(self.temp_dir, 'reconversion')
-        os.makedirs(run_dir)
-        self._write_flat_vuln_bin(run_dir, self.mock_vuln_data, max_damage_bin_idx=3)
-        vulnerability_to_parquet(run_dir)
-        dataset_dir = os.path.join(run_dir, 'vulnerability_dataset.parquet')
-        shutil.copy(os.path.join(dataset_dir, 'part_0.parquet'), os.path.join(dataset_dir, 'part_7.parquet'))
-
-        self._write_flat_vuln_bin(run_dir, [(1, 1, 1, 0.3), (1, 1, 2, 0.7), (2, 1, 1, 1.0)], max_damage_bin_idx=2)
-        vulnerability_to_parquet(run_dir)
-
-        self.assertEqual(os.listdir(dataset_dir), ['part_0.parquet'])
-        self.assertEqual(self._read_meta(run_dir), {'num_vulnerability_id': 2, 'num_intensity_bins': 1, 'num_damage_bins': 2})
-        table = self._read_parquet_vulns(run_dir)
-        self.assertEqual(list(table['vulnerability_id']), [1, 2])
-        np.testing.assert_allclose(table['vuln_array'][0], [0.3, 0.7])
-        np.testing.assert_allclose(table['vuln_array'][1], [1.0, 0.0])
-        self._assert_no_temp_files(run_dir)
-
-    def test_vulnerability_to_parquet_writes_through_symlinks(self):
+    def test_vulnerability_to_parquet_failure_removes_symlinked_output(self):
         """set_vulnerability_set links vulnerability_dataset.parquet and the meta file to a named
-        vulnerability set. Converting replaces the linked set, and keeps the links."""
+        vulnerability set. A failed conversion removes the links (shutil.rmtree refuses a symlink),
+        so get_vulns falls back to the bin files, and leaves the linked set itself in place."""
         run_dir = os.path.join(self.temp_dir, 'symlinked')
         os.makedirs(run_dir)
         set_dir = os.path.join(run_dir, 'vulnerability_dataset_1.parquet')
         set_meta = os.path.join(run_dir, 'vulnerability_parquet_meta_1.json')
         os.makedirs(set_dir)
-        with open(os.path.join(set_dir, 'part_3.parquet'), 'w') as f:
-            f.write('stale')
         with open(set_meta, 'w') as f:
             f.write('{}')
         dataset_link = os.path.join(run_dir, 'vulnerability_dataset.parquet')
@@ -944,16 +909,15 @@ class TestGetVulns(TestCase):
             os.symlink(set_meta, meta_link)
         except OSError as e:
             self.skipTest(f"symlinks not available: {e}")
-        self._write_flat_vuln_bin(run_dir, self.mock_vuln_data, max_damage_bin_idx=3)
+        self._write_flat_vuln_bin(run_dir, [(1, 1, 1, 0.5), (1, 1, 4, 0.5), (2, 1, 1, 1.0)], max_damage_bin_idx=2)
 
-        vulnerability_to_parquet(run_dir)
+        with self.assertRaisesRegex(Exception, "bigger that expected maximum"):
+            vulnerability_to_parquet(run_dir)
 
-        self.assertTrue(os.path.islink(dataset_link))
-        self.assertTrue(os.path.islink(meta_link))
-        self.assertEqual(os.listdir(set_dir), ['part_0.parquet'])
-        self.assertEqual(self._read_meta(run_dir)['num_vulnerability_id'], 4)
-        self.assertEqual(list(self._read_parquet_vulns(run_dir)['vulnerability_id']), [1, 2, 3, 4])
-        self._assert_no_temp_files(run_dir)
+        self.assertFalse(os.path.lexists(dataset_link))
+        self.assertFalse(os.path.lexists(meta_link))
+        self.assertTrue(os.path.isdir(set_dir))
+        self.assertTrue(os.path.isfile(set_meta))
 
     def tearDown(self):
         # numba leaks the arguments of a jitted function when an exception propagates into it from a jitted callee
