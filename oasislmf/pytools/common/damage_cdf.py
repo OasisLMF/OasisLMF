@@ -8,7 +8,7 @@ gulpy reads from getmodel is the one gulmc samples under effective damageability
 - ``pdf_to_cdf``: the areaperil's hazard records, cut where their cumulative probability reaches 1.
 - ``convolve_damage_cdf``: the damage cdf rows weighted by that hazard.
 - ``add_cdf_row`` and ``add_no_loss_mass``: a blended areaperil's cdf, its live areaperils' cdfs
-  weighted by probability and the rest of the mass on damage bin 0.
+  weighted by probability and the rest of the mass on damage bin index 0 (bin_index 1).
 
 A vulnerability is read through a member block: ``vuln_member_ja_offsets[block]`` to
 ``[block + 1]`` index ``vuln_member_ja_rows`` (rows of the table) and ``vuln_member_ja_weights``.
@@ -67,7 +67,7 @@ def build_cdf_table(pdf):
     is indexed by the condition id itself: its condition 0 is no damage, which a dynamic footprint
     gives an intensity its intensity_bin_dict leaves without a bin. A row is the running sum over
     the whole damage axis, so it can be read at any bin; no damage, and a condition with no
-    probability at all, is a point mass on damage bin 0, which must be the zero-damage bin.
+    probability at all, is a point mass on damage bin index 0 (bin_index 1), which must be the zero-damage bin.
 
     The second array is each row's length as a cdf: up to the first bin that reaches 1 to float
     precision, less the bins it ends flat on. Sampling searches no further.
@@ -162,7 +162,7 @@ def add_cdf_row(acc, weight, cdf_rows, row, row_bins, n_bins):
 
 @nb.njit(cache=True, fastmath=True, inline='always')
 def add_no_loss_mass(acc, live_probability, n_bins):
-    """Close a blended areaperil's cdf: the mass no live areaperil carries goes on damage bin 0.
+    """Close a blended areaperil's cdf: the mass no live areaperil carries goes on damage bin index 0 (bin_index 1).
 
     ``acc`` holds its live areaperils' cdfs weighted by probability (``add_cdf_row``), summing to
     ``live_probability``. The rest -- dead areaperils, placements no areaperil covers, a float weight

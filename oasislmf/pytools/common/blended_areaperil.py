@@ -32,38 +32,28 @@ the uniform is scaled by ``max(1, total weight)`` and searched in the running we
 ``WEIGHT_EQUAL``
     no weight column. Every position has weight 1, scaled by the number of positions.
 
-Damage bin 0
-------------
+No-loss bin
+-----------
 A sample whose placement has no hazard behind it -- an areaperil with no footprint for the event,
 ``areaperil_id = 0``, a float weight shortfall, or (dynamic footprint) an areaperil where the event
 is within the item's standard of protection -- loses nothing. Where that has to be expressed as a
 damage distribution (the analytic mean and std in gulmc, the cdf getmodel streams to gulpy), the
-mass goes to **damage bin 0, which is assumed to be the zero-loss bin** of the damage bin
-dictionary. See ``oasislmf.pytools.common.damage_cdf.add_no_loss_mass``.
-
-The trap is the float scale. One routine that divides every mode by its total looks tidier, and
-silently turns "10% of this postcode is outside the model" into "all of it is inside".
+mass goes to **damage bin index 0 (bin_index 1), which is assumed to be the zero-loss bin** of the
+damage bin dictionary. See ``oasislmf.pytools.common.damage_cdf.add_no_loss_mass``.
 
 Binary layout
 -------------
 A single int32 header, ``record_type``, then records of that type's layout (``record_dtype``).
 The record types are the weight types: ``WEIGHT_EQUAL`` (0), ``WEIGHT_COUNT`` (1) and
-``WEIGHT_FLOAT`` (2).
-
-The record type is in the header rather than inferred from the file size: a record count can be
-divisible by more than one record size, which is how a stale ``correlations.bin`` once parsed
-cleanly into the wrong fields. It is also how the layout evolves, in place of a version number: a
-changed record layout gets a new code, which an older oasislmf rejects as unknown rather than
-misreading.
-
-As in the other model files, the areaperil id fields follow ``OASIS_AREAPERIL_TYPE``, and the file
-does not record which width it was written with.
+``WEIGHT_FLOAT`` (2). The areaperil id fields follow ``OASIS_AREAPERIL_TYPE``, as in the other
+model files.
 
 In the CSV form the weight type is read from the file: no ``weight`` column is equal weights, an
 integer column is counts and a decimal column is probabilities. Unknown columns are rejected,
 because a misspelt ``weight`` header would otherwise read as equal weights without complaint.
 """
 import logging
+import os
 from typing import NamedTuple
 
 import numba as nb
@@ -164,6 +154,13 @@ def _keep_blended_ids(records, blended_areaperil_ids, label):
     return kept
 
 
+def _file_bytes(file_in):
+    """The file's bytes: memory-mapped for a file on disk, read for a pipe (``bintocsv -i -``)."""
+    if os.fstat(file_in.fileno()).st_size:  # 0 for a pipe; mmap also refuses an empty file
+        return np.memmap(file_in, dtype=np.uint8, mode='r')
+    return np.frombuffer(file_in.read(), dtype=np.uint8)
+
+
 def read_bin(file_in, label='blended areaperil file', blended_areaperil_ids=None):
     """Read a binary blended areaperil table from an open binary file.
 
@@ -175,19 +172,18 @@ def read_bin(file_in, label='blended areaperil file', blended_areaperil_ids=None
     Returns:
         BlendTable: rows in file order (not sorted; ``validate`` sorts).
     """
-    raw = file_in.read()
-    if len(raw) < blend_header_dtype.itemsize:
-        raise OasisException(f"{label} is too short to hold its {blend_header_dtype.itemsize}-byte header")
-    header = np.frombuffer(raw, dtype=blend_header_dtype, count=1)[0]
-    weight_type = int(header['record_type'])
+    data = _file_bytes(file_in)
+    header_size = blend_header_dtype.itemsize
+    if data.shape[0] < header_size:
+        raise OasisException(f"{label} is too short to hold its {header_size}-byte header")
+    weight_type = int(data[:header_size].view(blend_header_dtype)[0]['record_type'])
     dtype, _, _ = record_dtype(weight_type)
-    body = len(raw) - blend_header_dtype.itemsize
+    body = data.shape[0] - header_size
     if body % dtype.itemsize:
         raise OasisException(
             f"{label} holds {body} bytes of records, not a whole number of {dtype.itemsize}-byte "
             f"{WEIGHT_TYPE_NAMES[weight_type]}-weight records; the file is truncated or corrupt")
-    records = np.frombuffer(raw, dtype=dtype, offset=blend_header_dtype.itemsize)
-    records = _keep_blended_ids(records, blended_areaperil_ids, label)
+    records = _keep_blended_ids(data[header_size:].view(dtype), blended_areaperil_ids, label)
     return BlendTable(to_blend_table(records, weight_type), weight_type)
 
 
@@ -282,7 +278,7 @@ def read_blended_areaperil(storage, ignore_file_type=set(), blended_areaperil_id
             continue
         logger.debug(f"loading {storage.get_storage_url(name, encode_params=False)}")
         if ext == 'bin':
-            with storage.open(name, 'rb') as f:
+            with storage.with_fileno(name) as f:
                 blend = read_bin(f, label=name, blended_areaperil_ids=blended_areaperil_ids)
         else:
             with storage.open(name) as f:
