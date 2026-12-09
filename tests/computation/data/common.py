@@ -12,6 +12,7 @@ __all__ = [
     'MIN_LOC',
     'N2_LOC',
     'MIN_ACC',
+    'MIN_CYBER_ACC',
     'MIN_INF',
     'MIN_SCP',
     'MULTI_LAYER_INF',
@@ -387,6 +388,11 @@ MIN_LOC = """PortNumber,AccNumber,LocNumber,IsTenant,BuildingID,CountryCode,Lati
 MIN_ACC = """PortNumber,AccNumber,AccCurrency,PolNumber,PolPerilsCovered,PolPeril,PolInceptionDate,PolExpiryDate,LayerNumber,LayerParticipation,LayerLimit,LayerAttachment,OEDVersion
 1,A11111,GBP,Layer1,WW1,WW1,2018-01-01,2018-12-31,1,0.3,5000000,500000,latest version
 """
+# account only (cyber) portfolio: no location file, the account file is the subject at risk
+MIN_CYBER_ACC = """PortNumber,AccNumber,AccCurrency,PolNumber,PolInceptionDate,PolExpiryDate,PolPerilsCovered,LayerParticipation,LayerLimit,LayerAttachment,CountryCode,IndustryScheme1,IndustryCode1,AnnualRevenue,AnnualRevenueCurrency,PolDed,InsuredName,OEDVersion
+1,C001,USD,1,2026-01-01,2026-12-31,CSB,1,1000000,0,GB,NAICS,541512,4500000,USD,10000,Example Digital Ltd,latest version
+1,C002,USD,2,2026-01-01,2026-12-31,CC1,1,2000000,0,US,NAICS,722513,22000000,USD,25000,Example Foods Inc,latest version
+"""
 MIN_INF = """ReinsNumber,ReinsLayerNumber,ReinsName,ReinsPeril,ReinsInceptionDate,ReinsExpiryDate,CededPercent,RiskLimit,RiskAttachment,OccLimit,OccAttachment,PlacedPercent,ReinsCurrency,InuringPriority,ReinsType,RiskLevel,UseReinsDates,OEDVersion
 1,1,ABC QS,WW1,2018-01-01,2018-12-31,1,0,0,0,0,1,GBP,1,SS,LOC,N,latest version
 """
@@ -411,7 +417,7 @@ N2_LOC = """PortNumber,AccNumber,LocNumber,IsTenant,BuildingID,CountryCode,Latit
 """
 
 EXPECTED_KEYS = b'LocID,PerilID,CoverageTypeID,AreaPerilID,VulnerabilityID,AmplificationID\n1,WSS,1,1000,8,2\n1,WTC,1,500,2,1\n1,WSS,3,1000,11,2\n1,WTC,3,500,5,1\n'
-EXPECTED_ERROR = b'LocID,PerilID,CoverageTypeID,Status,Message\n'
+EXPECTED_ERROR = b'LocID,PerilID,CoverageTypeID,Status,Message\n1,,1,notmodelled,WEC not modelled\n1,,3,notmodelled,WEC not modelled\n'
 
 EXPECTED_KEYS_COMPLEX = b'LocID,PerilID,CoverageTypeID,ModelData\n1,WTC,1,"{""area_peril_id"": 54, ""vulnerability_id"": 2}"\n1,WTC,3,"{""area_peril_id"": 54, ""vulnerability_id"": 5}"\n1,WSS,1,"{""area_peril_id"": 154, ""vulnerability_id"": 8}"\n1,WSS,3,"{""area_peril_id"": 154, ""vulnerability_id"": 11}"\n'
 EXPECTED_ERROR_COMPLEX = b'LocID,PerilID,CoverageTypeID,Status,Message\n'

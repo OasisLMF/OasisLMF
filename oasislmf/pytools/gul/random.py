@@ -7,7 +7,11 @@ import numpy as np
 from numba import njit
 from scipy.stats import norm
 
+from oasislmf.pytools.common.data import oasis_float
+
 logger = logging.getLogger(__name__)
+
+oasis_float_type = oasis_float.type
 
 
 GROUP_ID_HASH_CODE = np.int64(1543270363)
@@ -189,8 +193,9 @@ def get_corr_rval(x_unif, y_unif, rho, x_min, norm_inv_cdf, inv_factor, cdf_min,
 
     Previously `get_corr_rval_float` used by GulMC, now shared by both GULs
     """
-    sqrt_rho = sqrt(rho)
-    sqrt_1_minus_rho = sqrt(1. - rho)
+    # Numba types sqrt(rho) as rho's own float width; round explicitly so the pure-Python path matches
+    sqrt_rho = oasis_float_type(sqrt(rho))
+    sqrt_1_minus_rho = sqrt(1. - np.float64(rho))
     N = len(norm_inv_cdf)
     eps = epsilon
     upper = 1.0 - eps
@@ -321,8 +326,8 @@ def _philox4x32_7(c0, c1, c2, c3, k0, k1):
         hi1 = np.uint32(p1 >> PHILOX_SHIFT32)
         lo1 = np.uint32(p1 & PHILOX_U32_MASK)
         c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
-        k0 = np.uint32(k0 + PHILOX_W0)
-        k1 = np.uint32(k1 + PHILOX_W1)
+        k0 = np.uint32((np.uint64(k0) + np.uint64(PHILOX_W0)) & PHILOX_U32_MASK)
+        k1 = np.uint32((np.uint64(k1) + np.uint64(PHILOX_W1)) & PHILOX_U32_MASK)
     return c0, c1, c2, c3
 
 

@@ -1,6 +1,14 @@
 """Entry point to the run method of summarypy
 read an event loss stream and aggregate it into the relevant summary loss stream
 
+The run type selects the summaryxref read from the static path: ``gul`` (gulsummaryxref),
+``il`` (fmsummaryxref), ``ri`` (risummaryxref) or ``rl`` (rlsummaryxref).
+
+With ``-s/--sentinel-event``, every event of each summary set stream is closed by a sentinel record
+``E:S0`` (summary_id 0, expval 0 and the (0, 0) terminator), even when the event has no summary record.
+This lets rlcombine tell when an inuring priority has finished an event. Sentinel streams are only
+meant for rlcombine, and ``-s`` cannot be combined with ``-m``.
+
 using numba latest version 0.59, we are limited is our usage of classes and have to pass each data structure into the different function
 The attributes are name the same throughout the code, below is their definition
 
@@ -24,6 +32,8 @@ event based intermediary data structure::
     loss_summary : 2D array of losses for each summary
                    loss_summary[loss_index[summary_set_index], sidx] = loss
     is_risk_affected : array to store in if a risk has already been affected or not in this event
+    affected_risks : risks_i set in is_risk_affected during the event (the first affected_risks_n[0] entries),
+                     so that only those are reset at the end of the event
 """
 import numpy as np
 import numba as nb
@@ -49,9 +59,11 @@ from oasislmf.pytools.common.event_stream import (EventReader, init_streams_in, 
                                                   LOSS_STREAM_AGG_TYPES,
                                                   MEAN_IDX, TIV_IDX, NUMBER_OF_AFFECTED_RISK_IDX, MAX_LOSS_IDX,
                                                   NUM_SPECIAL_SIDX, decode_local_sidx)
-from oasislmf.pytools.common.run_types import RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_LOSS, LOSS_RUNTYPES
+from oasislmf.pytools.common.run_types import RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_GROSS_LOSS, RUNTYPE_REINSURANCE_LOSS, LOSS_RUNTYPES
 from oasislmf.pytools.elt.data import SELT_dtype, SELT_fmt, SELT_headers, VALID_EXT
+from oasislmf.pytools.rlcombine.reader import SENTINEL_SUMMARY_ID
 from oasislmf.pytools.utils import redirect_logging
+from oasislmf.utils.defaults import SUMMARY_OUTPUT
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +72,13 @@ event_id_dtype, event_id_dtype_size = def_to_type_and_size('event_id')
 item_id_dtype, item_id_dtype_size = def_to_type_and_size('item_id')
 loss_dtype, loss_dtype_size = def_to_type_and_size('loss')
 summaryset_id_dtype, summaryset_id_dtype_size = def_to_type_and_size('summaryset_id')
-_, summary_id_dtype_size = def_to_type_and_size('summary_id')
+summary_id_dtype, summary_id_dtype_size = def_to_type_and_size('summary_id')
 
 SPECIAL_SIDX_COUNT = 6  # 0 is included as a special sidx
 SUMMARY_HEADER_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + SPECIAL_SIDX_COUNT * (loss_pair_size)
 SUMMARY_META_SIZE = 4 + 4 + summaryset_id_dtype_size  # (stream_type, sample size , summary_set_id)
 SIDX_LOSS_WRITE_SIZE = 2 * (loss_pair_size)
+SENTINEL_SIZE = event_id_dtype_size + summary_id_dtype_size + loss_dtype_size + loss_pair_size
 
 
 SUPPORTED_SUMMARY_SET_ID = list(range(1, 10))
@@ -80,6 +93,31 @@ summary_map_with_buildings_dtype = np.dtype(summary_map_dtype.descr + [('number_
 SUPPORTED_RUN_TYPE = LOSS_RUNTYPES
 
 OUTPUT_ROWS_BUFFER_SIZE = 100_000
+
+
+def get_sentinel_bytes(event_id):
+    """Build the sentinel record that closes an event in a ``-s/--sentinel-event`` summary stream.
+
+    The sentinel is a summary record with summary_id SENTINEL_SUMMARY_ID (0), expval 0 and no
+    (sidx, loss) pairs other than the (0, 0) terminator.
+
+    Args:
+        event_id (event_id_dtype): event the sentinel closes
+
+    Returns:
+        byte_mv (ndarray): numpy byte view of the SENTINEL_SIZE bytes of the record
+
+    Raises:
+        Exception: if the record written is not SENTINEL_SIZE bytes
+    """
+    byte_mv = np.empty(SENTINEL_SIZE, dtype='b')
+
+    cursor = 0
+    cursor = mv_write_summary_header(byte_mv, cursor, event_id, SENTINEL_SUMMARY_ID, 0)
+    cursor = mv_write_sidx_loss(byte_mv, cursor, 0, 0)
+    if cursor != SENTINEL_SIZE:
+        raise Exception('sentinel is not the correct size')
+    return byte_mv
 
 
 def create_summary_object_file(static_path, run_type):
@@ -121,22 +159,45 @@ def load_summary_map(static_path, name, col_map=None):
 
 
 def get_summary_object(static_path, run_type):
-    """Read static files to get summary static data structure"""
+    """Read static files to get summary static data structure
+
+    The summaryxref read depends on run_type: gulsummaryxref (gul), fmsummaryxref (il),
+    risummaryxref (ri) or rlsummaryxref (rl). Only gul and il also read a summary map to track the
+    number of affected risks.
+
+    Args:
+        static_path (str): path to the static files
+        run_type (str): one of SUPPORTED_RUN_TYPE
+
+    Returns:
+        summary_info (ndarray[summary_info_dtype]): single element array holding the number of risks
+        summary_set_id_to_summary_set_index (ndarray[oasis_int]): mapping summary_set_id => summary_set_index
+        summary_set_index_to_loss_ptr (ndarray[oasis_int]): starting index of each summary set in the loss_summary table
+        item_id_to_summary_id (ndarray[oasis_int]): mapping item_id => summary_id for each summary set
+        item_id_to_risks_i (ndarray[oasis_int]): mapping item_id => risk index, empty for ri and rl
+
+    Raises:
+        Exception: if run_type is not supported
+    """
     # extract item_id to index in the loss summary
     if run_type == RUNTYPE_GROUNDUP_LOSS:
-        summary_xref = load_as_ndarray(static_path, 'gulsummaryxref', gul_summary_xref_dtype)
+        summary_xref = load_as_ndarray(static_path, SUMMARY_OUTPUT['gul'], gul_summary_xref_dtype)
         summary_map = load_summary_map(static_path, 'gul_summary_map')
 
     elif run_type == RUNTYPE_INSURED_LOSS:
-        summary_xref = load_as_ndarray(static_path, 'fmsummaryxref', fm_summary_xref_dtype)
+        summary_xref = load_as_ndarray(static_path, SUMMARY_OUTPUT['il'], fm_summary_xref_dtype)
         summary_xref = summary_xref.astype(gul_summary_xref_dtype)  # Change dtype to keep consistent column names
         summary_map = load_summary_map(static_path, 'fm_summary_map', col_map={'item_id': 'output_id'})
 
     elif run_type == RUNTYPE_REINSURANCE_LOSS:
-        summary_xref = load_as_ndarray(static_path, 'fmsummaryxref', fm_summary_xref_dtype)
+        summary_xref = load_as_ndarray(static_path, SUMMARY_OUTPUT['ri'], fm_summary_xref_dtype)
         summary_xref = summary_xref.astype(gul_summary_xref_dtype)  # Change dtype to keep consistent column names
         summary_map = None  # numba use none to optimise function when some part are not used
 
+    elif run_type == RUNTYPE_REINSURANCE_GROSS_LOSS:
+        summary_xref = load_as_ndarray(static_path, SUMMARY_OUTPUT['rl'], fm_summary_xref_dtype)
+        summary_xref = summary_xref.astype(gul_summary_xref_dtype)  # Change dtype to keep consistent column names
+        summary_map = None
     else:
         raise Exception(f"run type {run_type} not in supported list {SUPPORTED_RUN_TYPE}")
 
@@ -230,7 +291,7 @@ def extract_risk_info(len_item_id, summary_map):
 def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id,
                 summary_set_indices, summary_set_index_to_loss_ptr, item_id_to_summary_id,
                 loss_index, loss_summary, present_summary_id, summary_set_index_to_present_loss_ptr_end,
-                item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk):
+                item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk, affected_risks, affected_risks_n):
     """Read valid part of byte_mv and load relevant data for one event"""
     last_event_id = event_id
     # A summary is per item, so a packed item's buildings share a bucket: decode onto the sample the
@@ -288,6 +349,8 @@ def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id,
                 else:
                     is_risk_affected[risk_i] = 1
                     new_risk = risk_count
+                    affected_risks[affected_risks_n[0]] = risk_i
+                    affected_risks_n[0] += 1
             else:
                 risk_count = 1
 
@@ -312,6 +375,30 @@ def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id,
     # Buffer exhausted; caller may re-enter to accumulate more sidx_loss for this event.
     # SummaryReader.finalize_event handles the per-event sort once, just before yield.
     return cursor, event_id, item_id, 0
+
+
+@nb.njit(cache=True)
+def reset_event(summary_set_indices, summary_set_index_to_loss_ptr, summary_set_index_to_present_loss_ptr_end,
+                present_summary_id, loss_summary, is_risk_affected, affected_risks, affected_risks_n):
+    """Reset the per-event state for the next event, touching only the entries the event used.
+
+    Zeroes the loss_summary rows of the summary ids present in the event (for each requested set) and
+    clears the risks it affected. present_summary_id needs no clearing: only [start, end) is ever read,
+    and read_buffer rewrites it from start once the end pointer is reset.
+
+    Relies on read_buffer listing every loss_summary row it touches in present_summary_id, which it does
+    on the row's first touch in the event (its NUMBER_OF_AFFECTED_RISK_IDX column is still 0). Call once
+    per event, after every requested set is written: mv_write_event and fill_event_rows return early when
+    the buffer fills and skip zero rows, so the reset cannot live in them.
+    """
+    for summary_set_index in summary_set_indices:
+        start = summary_set_index_to_loss_ptr[summary_set_index]
+        for present_i in range(start, summary_set_index_to_present_loss_ptr_end[summary_set_index]):
+            loss_summary[start + present_summary_id[present_i] - 1, :] = 0
+        summary_set_index_to_present_loss_ptr_end[summary_set_index] = start
+    for risk_j in range(affected_risks_n[0]):
+        is_risk_affected[affected_risks[risk_j]] = 0
+    affected_risks_n[0] = 0
 
 
 @nb.njit(cache=True)
@@ -490,7 +577,7 @@ class SummaryReader(EventReader):
 
     def __init__(self, summary_set_indices, summary_set_index_to_loss_ptr, item_id_to_summary_id,
                  loss_index, loss_summary, present_summary_id, summary_set_index_to_present_loss_ptr_end,
-                 item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk):
+                 item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk, affected_risks, affected_risks_n):
         self.summary_set_indices = summary_set_indices
         self.summary_set_index_to_loss_ptr = summary_set_index_to_loss_ptr
         self.item_id_to_summary_id = item_id_to_summary_id
@@ -502,6 +589,8 @@ class SummaryReader(EventReader):
         self.risk_i_to_n_buildings = risk_i_to_n_buildings
         self.is_risk_affected = is_risk_affected
         self.has_affected_risk = has_affected_risk
+        self.affected_risks = affected_risks
+        self.affected_risks_n = affected_risks_n
         self.logger = logger
 
     def read_buffer(self, byte_mv, cursor, valid_buff, event_id, item_id, **kwargs):
@@ -509,7 +598,8 @@ class SummaryReader(EventReader):
             byte_mv, cursor, valid_buff, event_id, item_id,
             self.summary_set_indices, self.summary_set_index_to_loss_ptr, self.item_id_to_summary_id,
             self.loss_index, self.loss_summary, self.present_summary_id, self.summary_set_index_to_present_loss_ptr_end,
-            self.item_id_to_risks_i, self.risk_i_to_n_buildings, self.is_risk_affected, self.has_affected_risk
+            self.item_id_to_risks_i, self.risk_i_to_n_buildings, self.is_risk_affected, self.has_affected_risk,
+            self.affected_risks, self.affected_risks_n
         )
 
     def finalize_event(self, **kwargs):
@@ -517,7 +607,7 @@ class SummaryReader(EventReader):
         for summary_set_index in self.summary_set_indices:
             start = self.summary_set_index_to_loss_ptr[summary_set_index]
             end = self.summary_set_index_to_present_loss_ptr_end[summary_set_index]
-            self.present_summary_id[start:end] = np.sort(self.present_summary_id[start:end])
+            self.present_summary_id[start:end].sort()  # in place: the slice is a view
 
 
 def get_summary_set_id_to_summary_set_index(summary_sets_id):
@@ -555,7 +645,7 @@ def get_summary_xref_info(summary_xref, summary_sets_id, summary_set_id_to_summa
     return summary_set_index_to_loss_ptr, item_id_to_summary_id
 
 
-def run(files_in, static_path, run_type, low_memory, output_zeros, output_format='bin', **kwargs):
+def run(files_in, static_path, run_type, low_memory, output_zeros, sentinel_event=False, output_format='bin', **kwargs):
     """Run the summary calculation, writing a summary output for each summary set.
 
     With the default ``bin`` format each summary set is written as a binary summary stream. With ``csv``
@@ -563,14 +653,23 @@ def run(files_in, static_path, run_type, low_memory, output_zeros, output_format
     ImpactedExposure), one row per sidx of the stream, special sidx included.
 
     Args:
-        files_in: list of file path to read event from
-        run_type: type of the source that is sending the stream
-        static_path: path to the static files
-        low_memory: if true output summary index file (bin output only)
-        output_zeros: if true output 0 loss
-        output_format: one of ``bin``, ``csv`` or ``parquet``
+        files_in (str | List[str] | None): file path(s) to read events from, stdin if None
+        static_path (str): path to the static files
+        run_type (str): type of the source that is sending the stream, one of SUPPORTED_RUN_TYPE
+        low_memory (bool): if true output summary index file (bin output only)
+        output_zeros (bool): if true output 0 loss
+        sentinel_event (bool): if true close every event with an ``E:S0`` sentinel record
+            (summary_id 0), written even when the event has no summary record. Used by rlcombine.
+            Bin output only. Defaults to False
+        output_format (str): one of ``bin``, ``csv`` or ``parquet``. Defaults to ``bin``
         **kwargs: additional options, including ``summary_sets_output``, a list of
             ``-summary_set_id summary_set_path`` pairs
+
+    Raises:
+        Exception: if summary_sets_output is malformed or the input stream type is not supported
+        ValueError: if low_memory and sentinel_event are both set, if low_memory or sentinel_event is used with
+            csv or parquet output, if output_format or a file extension is not valid, or if a summary set is not in
+            the summaryxref
     """
     summary_sets_path = {}
     error_msg = (f"summary_sets_output expected format is a list of -summary_set_id summary_set_path (ex: -1 S1.bin -2 S2.bin')"
@@ -584,11 +683,15 @@ def run(files_in, static_path, run_type, low_memory, output_zeros, output_format
             raise Exception(error_msg)
     summary_sets_id = np.array(list(summary_sets_path.keys()))
 
+    if low_memory and sentinel_event:
+        raise ValueError('cannot combine `low_memory` and `sentinel_event`')
     if output_format not in VALID_EXT:
         raise ValueError(f"unsupported output format {output_format}, expected one of {VALID_EXT}")
     output_binary = output_format == 'bin'
     if low_memory and not output_binary:
         raise ValueError(f"low memory index files are only available for bin output, not {output_format}")
+    if sentinel_event and not output_binary:
+        raise ValueError(f"sentinel events are only available for bin output, not {output_format}")
     if not output_binary:
         for summary_set_path in summary_sets_path.values():
             suffix = Path(summary_set_path).suffix
@@ -643,11 +746,13 @@ def run(files_in, static_path, run_type, low_memory, output_zeros, output_format
         summary_set_index_to_present_loss_ptr_end = np.array(summary_set_index_to_loss_ptr)
         loss_summary = np.zeros((summary_set_index_to_loss_ptr[-1], len_sample + SPECIAL_SIDX_COUNT), dtype=oasis_float)
         is_risk_affected = np.zeros(summary_info[0]['nb_risk'], dtype=oasis_int)
+        affected_risks = np.empty(summary_info[0]['nb_risk'], dtype=oasis_int)
+        affected_risks_n = np.zeros(1, dtype=np.int64)
 
         summary_reader = SummaryReader(
             summary_set_indices, summary_set_index_to_loss_ptr, item_id_to_summary_id,
             loss_index, loss_summary, present_summary_id, summary_set_index_to_present_loss_ptr_end,
-            item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk)
+            item_id_to_risks_i, risk_i_to_n_buildings, is_risk_affected, has_affected_risk, affected_risks, affected_risks_n)
 
         out_byte_mv = np.frombuffer(buffer=memoryview(bytearray(PIPE_CAPACITY)), dtype='b')
 
@@ -697,16 +802,19 @@ def run(files_in, static_path, run_type, low_memory, output_zeros, output_format
                         write_mv_to_stream(summary_pipe, out_byte_mv, cursor)
                         if last_loss_summary_index == -1:
                             break
+
                     if low_memory:
                         # write the per-event index records to .idx as packed binary
                         summary_sets_index_pipe[summary_set_id].write(
                             summary_stream_index[:summary_index_cursor].tobytes()
                         )
 
-                loss_summary.fill(0)
-                present_summary_id.fill(0)
-                summary_set_index_to_present_loss_ptr_end[:] = summary_set_index_to_loss_ptr
-                is_risk_affected.fill(0)
+                    if sentinel_event:
+                        sentinel_bytes = get_sentinel_bytes(event_id)
+                        write_mv_to_stream(summary_pipe, sentinel_bytes, SENTINEL_SIZE)
+
+                reset_event(summary_set_indices, summary_set_index_to_loss_ptr, summary_set_index_to_present_loss_ptr_end,
+                            present_summary_id, loss_summary, is_risk_affected, affected_risks, affected_risks_n)
 
         except Exception:
             data = {

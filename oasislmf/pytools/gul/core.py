@@ -31,7 +31,7 @@ def get_gul(bin_from, bin_to, bin_mean, prob_from, prob_to, rval, bin_scaling):
 
         return gul
 
-    bin_height = prob_to - prob_from
+    bin_height = np.float64(prob_to - prob_from)
     rval_bin_offset = rval - prob_from
 
     # linear interpolation
@@ -141,8 +141,8 @@ def split_tiv_multiplicative(gulitems, tiv):
         tiv (oasis_float): total insured value.
     """
     Ngulitems = gulitems.shape[0]
-    undamaged_value = 1.
-    sum_loss = 0.
+    undamaged_value = np.float64(1.)
+    sum_loss = np.float64(0.)
     for i in range(Ngulitems):
         undamaged_value *= 1. - gulitems[i] / tiv
         sum_loss += gulitems[i]
@@ -176,15 +176,16 @@ def compute_mean_loss(bin_scaling, prob_to, bin_mean, bin_count, max_damage_bin_
     # chance_of_loss = 1. - prob_to[0] if bin_mean[0] == 0. else 1.
     chance_of_loss = 1 - prob_to[0] * (1 - (bin_mean[0] > 0))
 
-    gul_mean = 0.
-    ctr_var = 0.
-    last_prob_to = 0.
+    bin_scaling = np.float64(bin_scaling)
+    gul_mean = np.float64(0.)
+    ctr_var = np.float64(0.)
+    last_prob_to = np.float64(0.)
     for i in range(bin_count):
         prob_from = last_prob_to
         new_gul = (prob_to[i] - prob_from) * bin_mean[i]
         gul_mean += new_gul
         ctr_var += new_gul * bin_mean[i]
-        last_prob_to = prob_to[i]
+        last_prob_to = np.float64(prob_to[i])
 
     gul_mean *= bin_scaling
     ctr_var *= bin_scaling**2.
@@ -233,10 +234,24 @@ def accumulate_hermite_coeffs(bin_scaling, prob_to, bin_mean, bin_count, weight,
             the copula itself inverts through, so the correction cannot disagree with the draws.
         coeffs (numpy.array[float64]): length HERMITE_TERMS, added to in place.
     """
+    accumulate_hermite_coeffs_into(bin_scaling, prob_to, bin_mean, bin_count, weight,
+                                   x_min, inv_factor, norm_inv_cdf, coeffs,
+                                   np.empty(HERMITE_TERMS), np.empty(HERMITE_TERMS))
+
+
+@njit(cache=True, fastmath=True)
+def accumulate_hermite_coeffs_into(bin_scaling, prob_to, bin_mean, bin_count, weight,
+                                   x_min, inv_factor, norm_inv_cdf, coeffs, he_lo, he_hi):
+    """accumulate_hermite_coeffs with its two work arrays passed in, so it does not allocate.
+
+    For callers compiled without the numba runtime (gulmc's _compute_event_losses_core), which
+    cannot allocate. ``he_lo`` and ``he_hi`` are length HERMITE_TERMS scratch; their contents on
+    entry are ignored.
+    """
     # He_{k-1} at the lower edge of the current bin, k = 1..HERMITE_TERMS, starting at -infinity
     # where the density is zero, so only the upper edge of the first bin contributes.
-    he_lo = np.zeros(HERMITE_TERMS)
-    he_hi = np.zeros(HERMITE_TERMS)
+    for k in range(HERMITE_TERMS):
+        he_lo[k] = 0.
     phi_lo = 0.
     table_len = len(norm_inv_cdf)
     for i in range(bin_count):

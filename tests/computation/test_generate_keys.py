@@ -5,12 +5,14 @@ import os
 
 from unittest.mock import patch, Mock
 
+import pandas as pd
+
 from ods_tools.oed.common import OdsException
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.utils.path import setcwd
 from oasislmf.manager import OasisManager
 from .data.common import (
-    MIN_LOC, MIN_RUN_SETTINGS, EXPECTED_KEYS, EXPECTED_ERROR
+    MIN_CYBER_ACC, MIN_LOC, MIN_RUN_SETTINGS, EXPECTED_KEYS, EXPECTED_ERROR
 )
 from .test_computation import ComputationChecker
 
@@ -49,7 +51,8 @@ class TestGenKeys(ComputationChecker):
         self.write_json(self.tmp_files.get('lookup_complex_config_json'), MIN_RUN_SETTINGS)
 
     def test_keys__check_return(self):
-        expected_return = (self.min_args_output_set['keys_data_path'], 4, self.min_args_output_set['keys_errors_path'], 0)
+        # WW1 location, WEC not modelled, 2 coverages
+        expected_return = (self.min_args_output_set['keys_data_path'], 4, self.min_args_output_set['keys_errors_path'], 2)
         keys_return = self.manager.generate_keys(**self.min_args_output_set)
         keys_csv_data = self.read_file(self.min_args_output_set['keys_data_path'])
         error_csv_data = self.read_file(self.min_args_output_set['keys_errors_path'])
@@ -98,6 +101,72 @@ class TestGenKeys(ComputationChecker):
                 keys_fp, _, = self.manager.generate_keys_deterministic(**self.min_args)
                 self.assertTrue(keys_fp.startswith(t_dir))
                 self.assertTrue(keys_fp.endswith('keys.csv'))
+
+    def test_keys__account_only_cyber_portfolio(self):
+        # issue #2355: cyber exposure has no location file, the lookup must run on the account rows
+        self.write_str(self.tmp_files['oed_accounts_csv'], MIN_CYBER_ACC)
+        self.write_json(self.tmp_files['lookup_config_json'], {
+            "model": {"supplier_id": "OasisLMF", "model_id": "CyberTest", "model_version": "1"},
+            "builtin_lookup_type": "new_lookup",
+            "step_definition": {
+                "peril": {
+                    "type": "split_loc_perils_covered",
+                    "columns": ["PolPerilsCovered"],
+                    "parameters": {"model_perils_covered": ["CSB"]}
+                },
+                "area_peril": {
+                    "type": "interval_to_index",
+                    "columns": ["AnnualRevenue"],
+                    "parameters": {"value_column_name": "AnnualRevenue", "sorted_array": [0, 1e7, 1e8],
+                                   "index_column_name": "area_peril_id"}
+                },
+                "ids": {
+                    "type": "prepare",
+                    "parameters": {"vulnerability_id": {"default": 1, "type": "int64"},
+                                   "coverage_type": {"default": 10, "type": "int64"}}
+                }
+            },
+            "strategy": ["peril", "area_peril", "ids"]
+        })
+        keys_data_path = self.tmp_files['keys_data_path'].name
+        keys_errors_path = self.tmp_files['keys_errors_path'].name
+
+        keys_return = self.manager.generate_keys(
+            lookup_config_json=self.tmp_files['lookup_config_json'].name,
+            oed_accounts_csv=self.tmp_files['oed_accounts_csv'].name,
+            keys_data_path=keys_data_path,
+            keys_errors_path=keys_errors_path,
+            keys_format='oasis',
+        )
+
+        # one key per account for CSB (area peril from AnnualRevenue), C002's CPD (from CC1) is not modelled
+        self.assertEqual(keys_return, (keys_data_path, 2, keys_errors_path, 1))
+        keys = pd.read_csv(keys_data_path)
+        self.assertEqual(keys.to_dict('list'), {
+            'LocID': [1, 2], 'PerilID': ['CSB', 'CSB'], 'CoverageTypeID': [10, 10],
+            'AreaPerilID': [1, 2], 'VulnerabilityID': [1, 1]})
+        errors = pd.read_csv(keys_errors_path)
+        self.assertEqual(errors[['LocID', 'Status', 'Message']].to_dict('list'),
+                         {'LocID': [2], 'Status': ['notmodelled'], 'Message': ['CPD not modelled']})
+
+    def test_keys_deterministic__account_only_cyber_portfolio(self):
+        # issue #2355: one key per covered peril and cyber coverage type (7 to 15) of each account
+        self.write_str(self.tmp_files['oed_accounts_csv'], MIN_CYBER_ACC)
+        with self.tmp_dir() as t_dir:
+            keys_fp, n_keys = self.manager.generate_keys_deterministic(
+                oed_accounts_csv=self.tmp_files['oed_accounts_csv'].name,
+                oasis_files_dir=t_dir,
+                keys_format='oasis',
+            )
+            keys = pd.read_csv(keys_fp)
+
+        cyber_coverage_types = list(range(7, 16))
+        self.assertEqual(n_keys, 27)  # C001: CSB, C002: CC1 = CSB + CPD; 9 coverage types each
+        self.assertEqual(
+            keys.groupby('LocID')['PerilID'].apply(lambda perils: sorted(set(perils))).to_dict(),
+            {1: ['CSB'], 2: ['CPD', 'CSB']})
+        for (_, _), coverage_types in keys.groupby(['LocID', 'PerilID'])['CoverageTypeID']:
+            self.assertEqual(sorted(coverage_types), cyber_coverage_types)
 
     @patch('oasislmf.computation.generate.keys.KeyServerFactory.create')
     @patch('oasislmf.computation.generate.keys.get_exposure_data')
