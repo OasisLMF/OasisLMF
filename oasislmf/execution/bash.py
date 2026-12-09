@@ -80,7 +80,7 @@ logger = logging.getLogger(__name__)
 from oasislmf.pytools.common.input_files import read_coverage_buildings
 from oasislmf.pytools.common.run_types import (
     RUNTYPE_GROUNDUP_LOSS, RUNTYPE_INSURED_LOSS, RUNTYPE_REINSURANCE_LOSS,
-    RUNTYPE_REINSURANCE_GROSS_LOSS, RUNTYPE_FULL_CORRELATION, RUNTYPE_LOAD_BALANCED_LOSS,
+    RUNTYPE_REINSURANCE_GROSS_LOSS, RUNTYPE_LOAD_BALANCED_LOSS,
     REINSURANCE_RUNTYPES,
 )
 INTERMEDIATE_INURING_PRIORITY_PREFIX = 'IP'
@@ -912,7 +912,6 @@ def do_summarycalcs(
     fifo_dir='fifo/',
     stderr_guard=True,
     num_reinsurance_iterations=0,
-    gul_full_correlation=False,
     inuring_priority=None,
     summarypy_low_memory=False,
     rlcombine=False,
@@ -932,8 +931,6 @@ def do_summarycalcs(
             redirects stderr to the log.
         num_reinsurance_iterations (int): Total number of reinsurance
             iterations (used for directory switching).
-        gul_full_correlation (bool): If True, read from the
-            ``_sumcalc`` FIFO variant used by the full-correlation path.
         inuring_priority (dict or None): Inuring priority dict with keys
             ``'text'`` and ``'level'``, or None for non-reinsurance runs.
         summarypy_low_memory (bool): If True, append the ``-m`` flag to
@@ -969,10 +966,6 @@ def do_summarycalcs(
             # Text field for final inuring priority is empty string
             inuring_priority_text = inuring_priority['text']
 
-    input_filename_component = ''
-    if gul_full_correlation:
-        input_filename_component = '_sumcalc'
-
     cmd = 'summarypy'
 
     if rlcombine:
@@ -991,9 +984,8 @@ def do_summarycalcs(
                 inuring_priority_text, output_suffix
             )
 
-    cmd = '{0} < {1}{2}{3}_{5}P{4}'.format(
-        cmd, fifo_dir, runtype, input_filename_component, process_id,
-        inuring_priority_text
+    cmd = '{0} < {1}{2}_{4}P{3}'.format(
+        cmd, fifo_dir, runtype, process_id, inuring_priority_text
     )
     cmd = '( {0} ) 2>> $LOG_DIR/stderror.err  &'.format(cmd) if stderr_guard else '{0} &'.format(cmd)      # Wrap in subshell and pipe stderr to file
     print_command(filename, cmd)
@@ -1419,7 +1411,6 @@ def ri(
     stderr_guard=True,
     process_number=None,
     summarypy_low_memory=False,
-    final_only=False,
 ):
     """Write all reinsurance net loss (RI) consumer commands.
 
@@ -1440,14 +1431,8 @@ def ri(
         process_number (int or None): If set, restrict to a single process.
         summarypy_low_memory (bool): Enable summarypy ``-m`` (write ``.idx``
             side-files for downstream seek-by-event consumers).
-        final_only (bool): If True only the final inuring priority is
-            consumed, as for fully correlated outputs.
     """
-    inuring_priorities = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)
-    if final_only:
-        inuring_priorities = inuring_priorities[-1:]
-
-    for inuring_priority in inuring_priorities:
+    for inuring_priority in get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations):
 
         for process_id in process_range(max_process_id, process_number):
             do_ord(
@@ -1639,8 +1624,8 @@ def get_getmodel_cmd(
         item_output (str): The item output
         process_id (int): The number of this process, passed to evepy as the partition to run
         max_process_id (int): The total number of processes, passed to evepy as the partition count
-        correlated_output (str): Redirection appended to the command when correlated output is
-            requested, empty otherwise
+        correlated_output (str): Always empty and unused. Kept so that a model's custom
+            ``get_getmodel_cmd``, which is called with the same arguments, keeps its signature.
         eve_shuffle_flag (str): The event shuffling rule
         modelpy_server (bool): if True, run against the 'TCP' ipc data server
         peril_filter (list): list of perils to include (all included if empty)
@@ -2295,11 +2280,7 @@ def bash_params(
     bash_params['stderr_guard'] = stderr_guard
     bash_params['work_dir'] = os.path.join(model_run_dir, work_base_dir)
     bash_params['work_kat_dir'] = os.path.join(model_run_dir, os.path.join(work_base_dir, 'kat/'))
-    bash_params['work_full_correlation_dir'] = os.path.join(model_run_dir, os.path.join(work_base_dir, 'full_correlation/'))
-    bash_params['work_full_correlation_kat_dir'] = os.path.join(model_run_dir, os.path.join(work_base_dir, 'full_correlation/kat/'))
     bash_params['output_dir'] = os.path.join(model_run_dir, 'output/')
-    bash_params['output_full_correlation_dir'] = os.path.join(model_run_dir, 'output/full_correlation/')
-    bash_params['fifo_full_correlation_dir'] = os.path.join(bash_params['fifo_queue_dir'], 'full_correlation/')
 
     # Set default alloc/shuffle rules if missing
     bash_params['gul_alloc_rule'] = gul_alloc_rule if isinstance(gul_alloc_rule, int) else KERNEL_ALLOC_GUL_DEFAULT
@@ -2323,15 +2304,11 @@ def bash_params(
         use_random_number_file = True
     bash_params['use_random_number_file'] = use_random_number_file
 
-    # set full_correlation option
-    full_correlation = False
-    if 'full_correlation' in analysis_settings:
-        if _get_getmodel_cmd is None:
-            full_correlation = analysis_settings['full_correlation']
-            if full_correlation and gulmc:
-                full_correlation = False
-                logger.info("full_correlation has been disable as it isn't compatible with gulmc, see oasislmf correlation documentation.")
-    bash_params['full_correlation'] = full_correlation
+    if analysis_settings.get('full_correlation'):
+        logger.warning(
+            "full_correlation is ignored: no ground-up loss tool writes a fully correlated stream any more, "
+            "so the run produces the standard outputs only."
+        )
 
     # Output depends on being enabled AND having at least one summaries section
     # checking output settings coherence
@@ -2359,10 +2336,6 @@ def bash_params(
     bash_params['need_summary_fifo_for_gul'] = bash_params['gul_output'] and (
         bash_params['il_output'] or bash_params['ri_output'] or bash_params['rl_output']
     )
-
-    # rl (reinsurer's loss) has no fully correlated output yet, see #2311
-    if bash_params['full_correlation'] and bash_params['rl_output']:
-        logger.warning('full_correlation outputs are not produced for rl_output (reinsurer\'s loss)')
 
     bash_params['exposure_df_engine'] = exposure_df_engine
     bash_params['model_df_engine'] = model_df_engine
@@ -2481,14 +2454,10 @@ def create_bash_analysis(
     remove_working_files,
     model_run_dir,
     fifo_queue_dir,
-    fifo_full_correlation_dir,
     stderr_guard,
     work_dir,
     work_kat_dir,
-    work_full_correlation_dir,
-    work_full_correlation_kat_dir,
     output_dir,
-    output_full_correlation_dir,
     gul_alloc_rule,
     il_alloc_rule,
     ri_alloc_rule,
@@ -2500,7 +2469,6 @@ def create_bash_analysis(
     gul_threshold,
     number_of_samples,
     use_random_number_file,
-    full_correlation,
     gul_output,
     il_output,
     ri_output,
@@ -2552,8 +2520,6 @@ def create_bash_analysis(
     print_command(filename, '# --- Setup run dirs ---')
     print_command(filename, '')
     print_command(filename, "find output -type f -not -name '*summary-info*' -not -name '*.json' -exec rm -R -f {} +")
-    if full_correlation:
-        print_command(filename, 'mkdir -p {}'.format(output_full_correlation_dir))
 
     print_command(filename, '')
     if not fifo_tmp_dir:
@@ -2564,20 +2530,12 @@ def create_bash_analysis(
             print_command(
                 filename, f"find {fifo_queue_dir} -regextype posix-extended -regex '.*/[^/]*_P{process_number}([^0-9].*)?$' -exec rm -f {{}} +")
 
-        if full_correlation:
-            print_command(filename, 'mkdir -p {}'.format(fifo_full_correlation_dir))
-
     # if not process_number:
     print_command(filename, 'rm -R -f {}*'.format(work_dir))
     # else:
     #    print_command(filename, f"find {work_dir} \\( -name '*P{process_number}[^0-9]*' -o -name '*P{process_number}' \\)" + " -exec rm -R -f {} +")
 
     print_command(filename, 'mkdir -p {}'.format(work_kat_dir))
-    if full_correlation:
-        print_command(filename, 'mkdir -p {}'.format(work_full_correlation_dir))
-        print_command(
-            filename, 'mkdir -p {}'.format(work_full_correlation_kat_dir)
-        )
 
     if model_py_server:
         print_command(filename, '# --- run data server ---')
@@ -2612,39 +2570,19 @@ def create_bash_analysis(
                 print_command(filename, 'rm -R -f {}'.format(fifo_queue_dir))
 
         print_command(filename, 'mkdir -p {}'.format(fifo_queue_dir))
-        if full_correlation:
-            print_command(filename, 'mkdir -p {}'.format(fifo_full_correlation_dir))
 
     # Create workfolders
     if gul_output:
         create_workfolders(RUNTYPE_GROUNDUP_LOSS, analysis_settings, filename, work_dir)
-        if full_correlation:
-            create_workfolders(
-                RUNTYPE_GROUNDUP_LOSS, analysis_settings,
-                filename, work_full_correlation_dir
-            )
 
     if il_output:
         create_workfolders(RUNTYPE_INSURED_LOSS, analysis_settings, filename, work_dir)
-        if full_correlation:
-            create_workfolders(
-                RUNTYPE_INSURED_LOSS, analysis_settings,
-                filename, work_full_correlation_dir
-            )
 
     if ri_output:
         for inuring_priority in get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations):
             create_workfolders(
                 RUNTYPE_REINSURANCE_LOSS, analysis_settings, filename, work_dir,
                 inuring_priority=inuring_priority['text']
-            )
-        if full_correlation:
-            # fully correlated outputs are only produced for the final inuring priority
-            final_inuring_priority = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)[-1]
-            create_workfolders(
-                RUNTYPE_REINSURANCE_LOSS, analysis_settings,
-                filename, work_full_correlation_dir,
-                inuring_priority=final_inuring_priority['text']
             )
     if rl_output:
         for inuring_priority in get_rl_output_levels(analysis_settings, num_reinsurance_iterations):
@@ -2665,156 +2603,138 @@ def create_bash_analysis(
         num_gul_output = num_fm_output = max_process_id
 
     # --- Create FIFOs ---
-    # Build the list of FIFO directories (standard + full-correlation if enabled)
-    fifo_dirs = [fifo_queue_dir]
     fifo_list = []
-    if full_correlation:
-        fifo_dirs.append(fifo_full_correlation_dir)
-        if (il_output or ri_output) and (gul_output or not num_lb):
-            # create fifo for il or ri full correlation compute
-            fifo_list += do_fifos_exec(RUNTYPE_GROUNDUP_LOSS, num_gul_output, filename, fifo_full_correlation_dir,
-                                       process_number, consumer=RUNTYPE_FULL_CORRELATION)
+    # create fifos for Summarycalc
+    if gul_output:
+        fifo_list += do_fifos_exec(RUNTYPE_GROUNDUP_LOSS, num_gul_output, filename, fifo_queue_dir, process_number)
+        fifo_list += do_fifos_calc(RUNTYPE_GROUNDUP_LOSS, analysis_settings, num_gul_output, filename, fifo_queue_dir, process_number,
+                                   summarypy_low_memory=summarypy_low_memory)
+    if il_output:
+        fifo_list += do_fifos_exec(RUNTYPE_INSURED_LOSS, num_fm_output, filename, fifo_queue_dir, process_number)
+        fifo_list += do_fifos_calc(RUNTYPE_INSURED_LOSS, analysis_settings, num_fm_output, filename, fifo_queue_dir, process_number,
+                                   summarypy_low_memory=summarypy_low_memory)
+    if ri_output:
+        for inuring_priority in get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations):
+            fifo_list += do_fifos_exec(
+                RUNTYPE_REINSURANCE_LOSS, num_fm_output, filename,
+                fifo_queue_dir, process_number,
+                consumer=inuring_priority['text'].rstrip('_')
+            )
+            fifo_list += do_fifos_calc(
+                RUNTYPE_REINSURANCE_LOSS, analysis_settings, num_fm_output,
+                filename, fifo_queue_dir, process_number,
+                consumer_prefix=inuring_priority['text'],
+                summarypy_low_memory=summarypy_low_memory,
+            )
+    if rl_output:
+        for inuring_priority in get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations,
+                                                                   perspective='rl', all_layers=True):
+            fifo_list += do_fifos_exec(
+                RUNTYPE_REINSURANCE_GROSS_LOSS, num_fm_output, filename,
+                fifo_queue_dir, process_number,
+                consumer=inuring_priority['text'].rstrip('_')
+            )
 
-    for fifo_dir in fifo_dirs:
-        # create fifos for Summarycalc
-        if gul_output:
-            fifo_list += do_fifos_exec(RUNTYPE_GROUNDUP_LOSS, num_gul_output, filename, fifo_dir, process_number)
-            fifo_list += do_fifos_calc(RUNTYPE_GROUNDUP_LOSS, analysis_settings, num_gul_output, filename, fifo_dir, process_number,
-                                       summarypy_low_memory=summarypy_low_memory)
-        if il_output:
-            fifo_list += do_fifos_exec(RUNTYPE_INSURED_LOSS, num_fm_output, filename, fifo_dir, process_number)
-            fifo_list += do_fifos_calc(RUNTYPE_INSURED_LOSS, analysis_settings, num_fm_output, filename, fifo_dir, process_number,
-                                       summarypy_low_memory=summarypy_low_memory)
-        if ri_output:
-            ri_inuring_priorities = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)
-            if fifo_dir == fifo_full_correlation_dir:
-                # fully correlated outputs are only produced for the final inuring priority
-                ri_inuring_priorities = ri_inuring_priorities[-1:]
-            for inuring_priority in ri_inuring_priorities:
-                fifo_list += do_fifos_exec(
-                    RUNTYPE_REINSURANCE_LOSS, num_fm_output, filename,
-                    fifo_dir, process_number,
-                    consumer=inuring_priority['text'].rstrip('_')
-                )
-                fifo_list += do_fifos_calc(
-                    RUNTYPE_REINSURANCE_LOSS, analysis_settings, num_fm_output,
-                    filename, fifo_dir, process_number,
-                    consumer_prefix=inuring_priority['text'],
-                    summarypy_low_memory=summarypy_low_memory,
-                )
-        if rl_output and fifo_dir != fifo_full_correlation_dir:  # rl has no fully correlated output
-            for inuring_priority in get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations,
-                                                                       perspective='rl', all_layers=True):
-                fifo_list += do_fifos_exec(
-                    RUNTYPE_REINSURANCE_GROSS_LOSS, num_fm_output, filename,
-                    fifo_dir, process_number,
-                    consumer=inuring_priority['text'].rstrip('_')
-                )
+            fifo_list += do_fifos_rlcombine(
+                RUNTYPE_REINSURANCE_GROSS_LOSS, analysis_settings,
+                num_fm_output, filename, fifo_queue_dir, process_number,
+                consumer_prefix=inuring_priority['text']
+            )
 
-                fifo_list += do_fifos_rlcombine(
-                    RUNTYPE_REINSURANCE_GROSS_LOSS, analysis_settings,
-                    num_fm_output, filename, fifo_dir, process_number,
-                    consumer_prefix=inuring_priority['text']
-                )
+        # outputs only need the requested layers and the final combined output
+        for inuring_priority in get_rl_output_levels(analysis_settings, num_reinsurance_iterations):
+            fifo_list += do_fifos_calc(
+                RUNTYPE_REINSURANCE_GROSS_LOSS, analysis_settings,
+                num_fm_output, filename, fifo_queue_dir, process_number,
+                consumer_prefix=inuring_priority['text'],
+                summarypy_low_memory=summarypy_low_memory,
+            )
 
-            # outputs only need the requested layers and the final combined output
-            for inuring_priority in get_rl_output_levels(analysis_settings, num_reinsurance_iterations):
-                fifo_list += do_fifos_calc(
-                    RUNTYPE_REINSURANCE_GROSS_LOSS, analysis_settings,
-                    num_fm_output, filename, fifo_dir, process_number,
-                    consumer_prefix=inuring_priority['text'],
-                    summarypy_low_memory=summarypy_low_memory,
-                )
-
-        # create fifos for Load balancer
-        if num_lb:
-            fifo_list += do_fifos_exec(RUNTYPE_GROUNDUP_LOSS, num_gul_output, filename, fifo_dir, process_number, consumer=RUNTYPE_LOAD_BALANCED_LOSS)
-            fifo_list += do_fifos_exec(RUNTYPE_LOAD_BALANCED_LOSS, num_fm_output, filename, fifo_dir, process_number, consumer=RUNTYPE_INSURED_LOSS)
+    # create fifos for Load balancer
+    if num_lb:
+        fifo_list += do_fifos_exec(RUNTYPE_GROUNDUP_LOSS, num_gul_output, filename, fifo_queue_dir, process_number,
+                                   consumer=RUNTYPE_LOAD_BALANCED_LOSS)
+        fifo_list += do_fifos_exec(RUNTYPE_LOAD_BALANCED_LOSS, num_fm_output, filename, fifo_queue_dir, process_number,
+                                   consumer=RUNTYPE_INSURED_LOSS)
 
     print_command(filename, '')
-    dirs = [(fifo_queue_dir, work_dir)]
-    if full_correlation:
-        dirs.append((fifo_full_correlation_dir, work_full_correlation_dir))
-
     # --- Build deferred consumer commands (ORD, tee, summarycalc) ---
     # These are written in reverse pipeline order so readers are ready
     # before writers start producing data.
     compute_outputs = []
-    for (_fifo_dir, _work_dir) in dirs:
-        if rl_output and _fifo_dir != fifo_full_correlation_dir:  # rl has no fully correlated output
-            rl_computes = {
-                'loss_type': 'reinsurance gross',
-                'compute_fun': rl,
-                'compute_args': {
-                    'analysis_settings': analysis_settings,
-                    'max_process_id': num_fm_output,
-                    'filename': filename,
-                    'process_counter': process_counter,
-                    'num_reinsurance_iterations': num_reinsurance_iterations,
-                    'fifo_dir': _fifo_dir,
-                    'work_dir': _work_dir,
-                    'stderr_guard': stderr_guard,
-                    'process_number': process_number,
-                    'summarypy_low_memory': summarypy_low_memory,
-                }
+    if rl_output:
+        rl_computes = {
+            'loss_type': 'reinsurance gross',
+            'compute_fun': rl,
+            'compute_args': {
+                'analysis_settings': analysis_settings,
+                'max_process_id': num_fm_output,
+                'filename': filename,
+                'process_counter': process_counter,
+                'num_reinsurance_iterations': num_reinsurance_iterations,
+                'fifo_dir': fifo_queue_dir,
+                'work_dir': work_dir,
+                'stderr_guard': stderr_guard,
+                'process_number': process_number,
+                'summarypy_low_memory': summarypy_low_memory,
             }
-            compute_outputs.append(rl_computes)
+        }
+        compute_outputs.append(rl_computes)
 
-        if ri_output:
-            ri_computes = {
-                'loss_type': 'reinsurance',
-                'compute_fun': ri,
-                'compute_args': {
-                    'analysis_settings': analysis_settings,
-                    'max_process_id': num_fm_output,
-                    'filename': filename,
-                    'process_counter': process_counter,
-                    'num_reinsurance_iterations': num_reinsurance_iterations,
-                    'fifo_dir': _fifo_dir,
-                    'work_dir': _work_dir,
-                    'stderr_guard': stderr_guard,
-                    'process_number': process_number,
-                    'summarypy_low_memory': summarypy_low_memory,
-                    'final_only': _fifo_dir == fifo_full_correlation_dir,
-                }
+    if ri_output:
+        ri_computes = {
+            'loss_type': 'reinsurance',
+            'compute_fun': ri,
+            'compute_args': {
+                'analysis_settings': analysis_settings,
+                'max_process_id': num_fm_output,
+                'filename': filename,
+                'process_counter': process_counter,
+                'num_reinsurance_iterations': num_reinsurance_iterations,
+                'fifo_dir': fifo_queue_dir,
+                'work_dir': work_dir,
+                'stderr_guard': stderr_guard,
+                'process_number': process_number,
+                'summarypy_low_memory': summarypy_low_memory,
             }
-            compute_outputs.append(ri_computes)
+        }
+        compute_outputs.append(ri_computes)
 
-        if il_output:
-            il_computes = {
-                'loss_type': 'insured',
-                'compute_fun': il,
-                'compute_args': {
-                    'analysis_settings': analysis_settings,
-                    'max_process_id': num_fm_output,
-                    'filename': filename,
-                    'process_counter': process_counter,
-                    'fifo_dir': _fifo_dir,
-                    'work_dir': _work_dir,
-                    'stderr_guard': stderr_guard,
-                    'process_number': process_number,
-                    'summarypy_low_memory': summarypy_low_memory,
-                }
+    if il_output:
+        il_computes = {
+            'loss_type': 'insured',
+            'compute_fun': il,
+            'compute_args': {
+                'analysis_settings': analysis_settings,
+                'max_process_id': num_fm_output,
+                'filename': filename,
+                'process_counter': process_counter,
+                'fifo_dir': fifo_queue_dir,
+                'work_dir': work_dir,
+                'stderr_guard': stderr_guard,
+                'process_number': process_number,
+                'summarypy_low_memory': summarypy_low_memory,
             }
-            compute_outputs.append(il_computes)
+        }
+        compute_outputs.append(il_computes)
 
-        if gul_output:
-            gul_computes = {
-                'loss_type': 'ground up',
-                'compute_fun': do_gul,
-                'compute_args': {
-                    'analysis_settings': analysis_settings,
-                    'max_process_id': num_gul_output,
-                    'filename': filename,
-                    'process_counter': process_counter,
-                    'fifo_dir': _fifo_dir,
-                    'work_dir': _work_dir,
-                    'stderr_guard': stderr_guard,
-                    'process_number': process_number,
-                    'summarypy_low_memory': summarypy_low_memory,
-                }
+    if gul_output:
+        gul_computes = {
+            'loss_type': 'ground up',
+            'compute_fun': do_gul,
+            'compute_args': {
+                'analysis_settings': analysis_settings,
+                'max_process_id': num_gul_output,
+                'filename': filename,
+                'process_counter': process_counter,
+                'fifo_dir': fifo_queue_dir,
+                'work_dir': work_dir,
+                'stderr_guard': stderr_guard,
+                'process_number': process_number,
+                'summarypy_low_memory': summarypy_low_memory,
             }
-            compute_outputs.append(gul_computes)
+        }
+        compute_outputs.append(gul_computes)
 
     # set compute log level through env variable
     if log_level is not None:
@@ -2825,10 +2745,10 @@ def create_bash_analysis(
     print_command(filename, '')
 
     # --- Build main GUL pipeline commands ---
-    # Accumulate (command, from_file) pairs per FIFO directory.
+    # Accumulate (command, from_file) pairs, one per downstream pipeline.
     # Each entry is either a getmodel pipeline command string or a FIFO path
     # to read from (when a load balancer is used).
-    get_gul_stream_cmds = {}
+    gul_streams = []
 
     gul_processes = len(process_range(num_gul_output, process_number)) if gulmc and _get_getmodel_cmd is None else 0
     if has_local_progress_server(kwargs):
@@ -2876,72 +2796,38 @@ def create_bash_analysis(
         if need_summary_fifo_for_gul:
             getmodel_args['item_output'] = '{} | tee {}'.format(getmodel_args['item_output'], gul_fifo_name)
         _get_getmodel_cmd = (_get_getmodel_cmd or get_getmodel_cmd)
-
-        # gulcalc output file for fully correlated output (rl has no fully correlated output, see #2311)
-        if full_correlation and (gul_output or il_output or ri_output):
-            fc_gul_fifo_name = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id)
-            if gul_output and (il_output or ri_output):  # need both stream for summary and tream for il
-                getmodel_args['correlated_output'] = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id,
-                                                                   consumer=RUNTYPE_FULL_CORRELATION)
-                if num_lb:
-                    tee_output = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id,
-                                               consumer=RUNTYPE_LOAD_BALANCED_LOSS)
-                    tee_cmd = f"tee < {getmodel_args['correlated_output']} {fc_gul_fifo_name} > {tee_output} &"
-                    print_command(filename, add_server_call(tee_cmd, kwargs.get("analysis_pk", None),
-                                                            kwargs.get("socket_server_port")))
-
-                else:
-                    tee_output = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id,
-                                               consumer=RUNTYPE_INSURED_LOSS)
-                    tee_cmd = f"tee < {getmodel_args['correlated_output']} {fc_gul_fifo_name} "
-                    get_gul_stream_cmds.setdefault(fifo_full_correlation_dir, []).append((tee_cmd, False))
-
-            elif gul_output:  # only gul direct correlated_output to summary
-                getmodel_args['correlated_output'] = fc_gul_fifo_name
-            else:
-                if num_lb:
-                    getmodel_args['correlated_output'] = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id,
-                                                                       consumer=RUNTYPE_LOAD_BALANCED_LOSS)
-
-                else:
-                    getmodel_args['correlated_output'] = get_fifo_name(fifo_full_correlation_dir, RUNTYPE_GROUNDUP_LOSS, gul_id,
-                                                                       consumer=RUNTYPE_FULL_CORRELATION)
-                    get_gul_stream_cmds.setdefault(fifo_full_correlation_dir, []).append((getmodel_args['correlated_output'], True))
-
-        else:
-            getmodel_args['correlated_output'] = ''
+        getmodel_args['correlated_output'] = ''
 
         getmodel_args.update(custom_args)
         getmodel_cmd = _get_getmodel_cmd(**getmodel_args)
 
-        if num_lb:  # print main_cmd_gul_stream, get_gul_stream_cmds will be updated after by the main lb block
+        if num_lb:  # print main_cmd_gul_stream, gul_streams will be set after by the main lb block
             main_cmd_gul_stream = get_main_cmd_gul_stream(
                 getmodel_cmd, gul_id, fifo_queue_dir, stderr_guard, RUNTYPE_LOAD_BALANCED_LOSS
             )
             print_command(filename, add_server_call(main_cmd_gul_stream, kwargs.get("analysis_pk", None),
                                                     kwargs.get("socket_server_port")))
         else:
-            get_gul_stream_cmds.setdefault(fifo_queue_dir, []).append((getmodel_cmd, False))
+            gul_streams.append((getmodel_cmd, False))
 
     if num_lb:  # create load balancer cmds
-        for fifo_dir in fifo_dirs:
-            get_gul_stream_cmds[fifo_dir] = [
-                (get_fifo_name(fifo_dir, RUNTYPE_LOAD_BALANCED_LOSS, fm_id, RUNTYPE_INSURED_LOSS), True) for
-                fm_id in range(1, num_fm_output + 1)]
+        gul_streams = [
+            (get_fifo_name(fifo_queue_dir, RUNTYPE_LOAD_BALANCED_LOSS, fm_id, RUNTYPE_INSURED_LOSS), True) for
+            fm_id in range(1, num_fm_output + 1)]
 
-            # print the load balancing command
-            get_input_stream_name = partial(get_fifo_name,
-                                            fifo_dir=fifo_dir,
-                                            producer=RUNTYPE_GROUNDUP_LOSS,
-                                            consumer=RUNTYPE_LOAD_BALANCED_LOSS)
-            get_output_stream_name = partial(get_fifo_name,
-                                             fifo_dir=fifo_dir,
-                                             producer=RUNTYPE_LOAD_BALANCED_LOSS,
-                                             consumer=RUNTYPE_INSURED_LOSS)
-            for lb_main_cmd in get_main_cmd_lb(num_lb, num_gul_per_lb, num_fm_per_lb, get_input_stream_name,
-                                               get_output_stream_name, stderr_guard):
-                print_command(filename, add_server_call(lb_main_cmd, kwargs.get("analysis_pk", None),
-                                                        kwargs.get("socket_server_port")))
+        # print the load balancing command
+        get_input_stream_name = partial(get_fifo_name,
+                                        fifo_dir=fifo_queue_dir,
+                                        producer=RUNTYPE_GROUNDUP_LOSS,
+                                        consumer=RUNTYPE_LOAD_BALANCED_LOSS)
+        get_output_stream_name = partial(get_fifo_name,
+                                         fifo_dir=fifo_queue_dir,
+                                         producer=RUNTYPE_LOAD_BALANCED_LOSS,
+                                         consumer=RUNTYPE_INSURED_LOSS)
+        for lb_main_cmd in get_main_cmd_lb(num_lb, num_gul_per_lb, num_fm_per_lb, get_input_stream_name,
+                                           get_output_stream_name, stderr_guard):
+            print_command(filename, add_server_call(lb_main_cmd, kwargs.get("analysis_pk", None),
+                                                    kwargs.get("socket_server_port")))
 
     # Establish whether step policies present
     step_flag = ''
@@ -2961,66 +2847,61 @@ def create_bash_analysis(
     print_command(filename, '')
 
     # --- Route GUL streams to downstream pipelines (RI, IL, or GUL-only) ---
-    for fifo_dir, gul_streams in get_gul_stream_cmds.items():
-        for i, (getmodel_cmd, from_file) in enumerate(gul_streams):
+    for i, (getmodel_cmd, from_file) in enumerate(gul_streams):
 
-            # THIS NEEDS EDIT - temp workaround for dist work chunk
-            if process_number is not None:
-                process_id = process_number
-            else:
-                process_id = i + 1
-            #######################################################
+        # THIS NEEDS EDIT - temp workaround for dist work chunk
+        if process_number is not None:
+            process_id = process_number
+        else:
+            process_id = i + 1
+        #######################################################
 
-            rl_stream = rl_output and fifo_dir != fifo_full_correlation_dir  # rl has no fully correlated output
-            if ri_output or rl_stream:
-                ri_inuring_priorities = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)
-                if fifo_dir == fifo_full_correlation_dir:
-                    # fully correlated outputs are only produced for the final inuring priority
-                    ri_inuring_priorities = ri_inuring_priorities[-1:]
-                main_cmd = get_main_cmd_ri_stream(
-                    getmodel_cmd,
-                    process_id,
-                    il_output,
-                    il_alloc_rule,
-                    ri_alloc_rule,
-                    num_reinsurance_iterations,
-                    fifo_dir,
-                    stderr_guard,
-                    from_file,
-                    fmpy_low_memory,
-                    fmpy_sort_output,
-                    step_flag,
-                    process_counter=process_counter,
-                    ri_inuring_priorities={ip['level']: ip['text'] for ip in ri_inuring_priorities if ip['level'] and ri_output},
-                    rl_inuring_priorities={ip['level']: ip['text'] for ip in get_reinsurance_inuring_priorities(
-                        analysis_settings, num_reinsurance_iterations, perspective='rl', all_layers=True) if rl_stream}
-                )
-                print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
-                                                        kwargs.get("socket_server_port")))
+        if ri_output or rl_output:
+            ri_inuring_priorities = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)
+            main_cmd = get_main_cmd_ri_stream(
+                getmodel_cmd,
+                process_id,
+                il_output,
+                il_alloc_rule,
+                ri_alloc_rule,
+                num_reinsurance_iterations,
+                fifo_queue_dir,
+                stderr_guard,
+                from_file,
+                fmpy_low_memory,
+                fmpy_sort_output,
+                step_flag,
+                process_counter=process_counter,
+                ri_inuring_priorities={ip['level']: ip['text'] for ip in ri_inuring_priorities if ip['level'] and ri_output},
+                rl_inuring_priorities={ip['level']: ip['text'] for ip in get_reinsurance_inuring_priorities(
+                    analysis_settings, num_reinsurance_iterations, perspective='rl', all_layers=True) if rl_output}
+            )
+            print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
+                                                    kwargs.get("socket_server_port")))
 
-            elif il_output:
-                main_cmd = get_main_cmd_il_stream(
-                    getmodel_cmd, process_id, il_alloc_rule, fifo_dir,
-                    stderr_guard,
-                    from_file,
-                    fmpy_low_memory,
-                    fmpy_sort_output,
-                    step_flag,
-                    process_counter=process_counter
-                )
-                print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
-                                                        kwargs.get("socket_server_port")))
+        elif il_output:
+            main_cmd = get_main_cmd_il_stream(
+                getmodel_cmd, process_id, il_alloc_rule, fifo_queue_dir,
+                stderr_guard,
+                from_file,
+                fmpy_low_memory,
+                fmpy_sort_output,
+                step_flag,
+                process_counter=process_counter
+            )
+            print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
+                                                    kwargs.get("socket_server_port")))
 
-            else:
-                main_cmd = get_main_cmd_gul_stream(
-                    cmd=getmodel_cmd,
-                    process_id=process_id,
-                    fifo_dir=fifo_dir,
-                    stderr_guard=stderr_guard,
-                    process_counter=process_counter,
-                )
-                print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
-                                                        kwargs.get("socket_server_port")))
+        else:
+            main_cmd = get_main_cmd_gul_stream(
+                cmd=getmodel_cmd,
+                process_id=process_id,
+                fifo_dir=fifo_queue_dir,
+                stderr_guard=stderr_guard,
+                process_counter=process_counter,
+            )
+            print_command(filename, add_server_call(main_cmd, kwargs.get("analysis_pk", None),
+                                                    kwargs.get("socket_server_port")))
 
     # --- Wait for all background pipeline processes ---
     print_command(filename, '')
@@ -3036,10 +2917,7 @@ def create_bash_outputs(
     fifo_queue_dir,
     stderr_guard,
     work_dir,
-    work_full_correlation_dir,
     output_dir,
-    output_full_correlation_dir,
-    full_correlation,
     gul_output,
     il_output,
     ri_output,
@@ -3051,7 +2929,6 @@ def create_bash_outputs(
     max_process_id,
     work_kat_dir,
     kat_sort_by_event,
-    work_full_correlation_kat_dir,
     join_summary_info,
     **kwargs
 ):
@@ -3128,21 +3005,6 @@ def create_bash_outputs(
                 inuring_priority=inuring_priority['text'], join_summary_info=join_summary_info, server_flags=server_flags
             )
             post_wait_cmds.extend(cmds)
-        if full_correlation:
-            print_command(section_file, '')
-            print_command(
-                section_file,
-                '# --- Do reinsurance loss kats for fully correlated output ---'
-            )
-            print_command(section_file, '')
-            final_inuring_priority = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)[-1]
-            _, cmds = do_kats(
-                RUNTYPE_REINSURANCE_LOSS, analysis_settings, num_fm_output,
-                section_file, process_counter, work_full_correlation_kat_dir,
-                output_full_correlation_dir, kat_sort_by_event,
-                inuring_priority=final_inuring_priority['text'], join_summary_info=join_summary_info, server_flags=server_flags
-            )
-            post_wait_cmds.extend(cmds)
 
     if il_output:
         print_command(section_file, '')
@@ -3153,19 +3015,6 @@ def create_bash_outputs(
             process_counter, work_kat_dir, output_dir, kat_sort_by_event, join_summary_info=join_summary_info, server_flags=server_flags
         )
         post_wait_cmds.extend(cmds)
-        if full_correlation:
-            print_command(section_file, '')
-            print_command(
-                section_file,
-                '# --- Do insured loss kats for fully correlated output ---'
-            )
-            print_command(section_file, '')
-            _, cmds = do_kats(
-                RUNTYPE_INSURED_LOSS, analysis_settings, num_fm_output,
-                section_file, process_counter, work_full_correlation_kat_dir,
-                output_full_correlation_dir, kat_sort_by_event, join_summary_info=join_summary_info, server_flags=server_flags
-            )
-            post_wait_cmds.extend(cmds)
 
     if gul_output:
         print_command(section_file, '')
@@ -3176,19 +3025,6 @@ def create_bash_outputs(
             process_counter, work_kat_dir, output_dir, kat_sort_by_event, join_summary_info=join_summary_info, server_flags=server_flags
         )
         post_wait_cmds.extend(cmds)
-        if full_correlation:
-            print_command(section_file, '')
-            print_command(
-                section_file,
-                '# --- Do ground up loss kats for fully correlated output ---'
-            )
-            print_command(section_file, '')
-            _, cmds = do_kats(
-                RUNTYPE_GROUNDUP_LOSS, analysis_settings, num_gul_output,
-                section_file, process_counter, work_full_correlation_kat_dir,
-                output_full_correlation_dir, kat_sort_by_event, join_summary_info=join_summary_info, server_flags=server_flags
-            )
-            post_wait_cmds.extend(cmds)
 
     do_kwaits(section_file, process_counter)
 
@@ -3227,26 +3063,6 @@ def create_bash_outputs(
             output_dir, stderr_guard, join_summary_info=join_summary_info, server_flags=server_flags
         ))
 
-    if full_correlation:
-        work_sub_dir = re.sub('^work/', '', work_full_correlation_dir)
-        if ri_output:
-            final_inuring_priority = get_reinsurance_inuring_priorities(analysis_settings, num_reinsurance_iterations)[-1]
-            post_wait_cmds.extend(do_post_wait_processing(
-                RUNTYPE_REINSURANCE_LOSS, analysis_settings, section_file, process_counter,
-                work_sub_dir, output_full_correlation_dir, stderr_guard,
-                inuring_priority=final_inuring_priority['text'], join_summary_info=join_summary_info, server_flags=server_flags,
-            ))
-        if il_output:
-            post_wait_cmds.extend(do_post_wait_processing(
-                RUNTYPE_INSURED_LOSS, analysis_settings, section_file, process_counter,
-                work_sub_dir, output_full_correlation_dir, stderr_guard, join_summary_info=join_summary_info, server_flags=server_flags,
-            ))
-        if gul_output:
-            post_wait_cmds.extend(do_post_wait_processing(
-                RUNTYPE_GROUNDUP_LOSS, analysis_settings, section_file, process_counter,
-                work_sub_dir, output_full_correlation_dir, stderr_guard, join_summary_info=join_summary_info, server_flags=server_flags,
-            ))
-
     do_awaits(section_file, process_counter)  # waits for aalcalc
     do_lwaits(section_file, process_counter)  # waits for leccalc
 
@@ -3256,8 +3072,6 @@ def create_bash_outputs(
 
     if ri_output:
         do_ri_final_output(section_file, analysis_settings, num_reinsurance_iterations, output_dir)
-        if full_correlation:
-            do_ri_final_output(section_file, analysis_settings, num_reinsurance_iterations, output_full_correlation_dir)
 
     if remove_working_files:
         print_command(section_file, '')

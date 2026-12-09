@@ -1,5 +1,6 @@
 import importlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -374,34 +375,6 @@ class Genbash_rl(GenbashBase):
         self.assertEqual(get_rl_output_levels({'rl_inuring_priorities': [5]}, 3), [{'text': '', 'level': 4}])
 
 
-class Genbash_ri_full_correlation(TestCase):
-    """Fully correlated ri outputs are only produced for the final inuring priority."""
-
-    def test_full_correlation_ri_final_inuring_priority_only(self):
-        analysis_settings = {
-            'gul_output': False,
-            'il_output': False,
-            'ri_output': True,
-            'full_correlation': True,
-            'ri_inuring_priorities': [1, 2],
-            'ri_summaries': [{'id': 1, 'ord_output': {'elt_sample': True}}],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            script_path = os.path.join(tmp_dir, 'run_ri_fc.sh')
-            genbash(1, analysis_settings, filename=script_path, num_reinsurance_iterations=2, gulmc=False)
-            with open(script_path) as f:
-                full_correlation_lines = [line for line in f if 'full_correlation' in line]
-
-        # the intermediate inuring priority is not computed for the fully correlated output
-        self.assertFalse([line for line in full_correlation_lines if 'ri_IP1_' in line])
-
-        # the final inuring priority is collected and copied to ri_S1 in the fully correlated output dir
-        self.assertIn('katpy -s -f bin -i work/full_correlation/kat/ri_IP2_S1_elt_sample_P1 -o output/full_correlation/ri_IP2_S1_selt.csv',
-                      ''.join(full_correlation_lines))
-        self.assertIn('cp "$f" "output/full_correlation/ri_${f#output/full_correlation/ri_IP2_}"',
-                      ''.join(full_correlation_lines))
-
-
 # Special case: Custom gulcalc tests
 class Genbash_CustomGulcalc(GenbashBase):
     """Tests for custom gulcalc commands"""
@@ -674,3 +647,25 @@ def test_gulmc_accepts_the_section_merge_flag():
     assert parser.parse_args([]).section_merge == SECTION_MERGE_DEFAULT
     with pytest.raises(SystemExit):
         parser.parse_args(['--section-merge', 'maximum'])
+
+
+@pytest.mark.parametrize("gulmc", [False, True], ids=["gulpy", "gulmc"])
+def test_genbash_ignores_full_correlation(tmp_path, caplog, gulmc):
+    """No ground-up tool writes a fully correlated stream, so full_correlation must leave the script unchanged.
+
+    It used to add a pipeline that read from FIFOs nothing wrote to, and the run hung (#2311).
+    """
+    filename = str(tmp_path / 'run_kernel.sh')
+    scripts = {}
+    for full_correlation in (False, True):
+        settings = {**_all_outputs_settings(), 'full_correlation': full_correlation}
+        with caplog.at_level(logging.WARNING, logger='oasislmf.execution.bash'):
+            caplog.clear()
+            genbash(2, settings, filename=filename, num_reinsurance_iterations=2, gulmc=gulmc, fifo_tmp_dir=False)
+        with open(filename) as f:
+            scripts[full_correlation] = f.read()
+        warned = any('full_correlation is ignored' in record.getMessage() for record in caplog.records)
+        assert warned == full_correlation
+
+    assert scripts[True] == scripts[False]
+    assert 'full_correlation' not in scripts[True]
