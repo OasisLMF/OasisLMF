@@ -923,12 +923,18 @@ def get_damage_bins(storage: BaseStorage, ignore_file_type=set()):
 
 
 @nb.njit(cache=True)
-def write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulnerability_id, cdf, n_bins, mean_damage_bins):
+def write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulnerability_id, cdf, n_bins,
+                     mean_damage_bin_words, float_scratch, float_scratch_words):
     """Write one cdf record and return the cursor (in int32 words) just past it.
 
     The record is event_id, areaperil_id, vulnerability_id, number of damage bins, then a
     (prob_to, bin_mean) pair per damage bin. ``areaperil_words`` is the areaperil id viewed as
-    oasis_int words. ``cdf`` may be float64: it is written as oasis_float.
+    oasis_int words. ``cdf`` may be float64: each value is cast to oasis_float through
+    ``float_scratch`` (one oasis_float) and copied as its ``float_scratch_words``.
+
+    Floats are copied as words rather than through a float view of the buffer: a view per record
+    costs an NRT allocation, and a float view of the whole buffer cannot address a float that
+    starts on an odd word (an 8-byte oasis_float after a 5-word header with an 8-byte areaperil id).
     """
     int32_mv[cursor], cursor = event_id, cursor + 1
     for word_i in range(areaperil_int_relative_size):
@@ -936,18 +942,21 @@ def write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulnerability_
     cursor += areaperil_int_relative_size
     int32_mv[cursor], cursor = vulnerability_id, cursor + 1
     int32_mv[cursor], cursor = n_bins, cursor + 1
-    oasis_float_mv = int32_mv[cursor: cursor + n_bins * results_relative_size].view(oasis_float)
     for damage_bin_i in range(n_bins):
-        oasis_float_mv[2 * damage_bin_i] = cdf[damage_bin_i]
-        oasis_float_mv[2 * damage_bin_i + 1] = mean_damage_bins[damage_bin_i]
-    return cursor + n_bins * results_relative_size
+        float_scratch[0] = cdf[damage_bin_i]
+        mean_start = damage_bin_i * oasis_float_relative_size
+        for word_i in range(oasis_float_relative_size):
+            int32_mv[cursor + word_i] = float_scratch_words[word_i]
+            int32_mv[cursor + oasis_float_relative_size + word_i] = mean_damage_bin_words[mean_start + word_i]
+        cursor += results_relative_size
+    return cursor
 
 
 @nb.njit(cache=True, fastmath=True)
 def doCdf(event_id, footprint,
           areaperil_id_ind, areaperil_to_vulns_idx_array, areaperil_to_vulns,
           vuln_cdf, vuln_cdf_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
-          vulns_id, mean_damage_bins, int32_mv, max_result_relative_size,
+          vulns_id, mean_damage_bin_words, int32_mv, max_result_relative_size,
           pair_use, pair_kept_row, blended_cdf_areaperil_ids, blended_cdf_vuln_idxs, blended_cdf_ja_offsets,
           blended_cdf_ja_pair_idxs, blended_cdf_ja_probabilities,
           pair_to_blended_cdf_ja_offsets, pair_to_blended_cdf_ja_idxs,
@@ -961,6 +970,9 @@ def doCdf(event_id, footprint,
     records, in the order its pairs were met: gulpy matches records by (areaperil, vulnerability),
     not by position.
 
+    A pair is one entry of ``areaperil_to_vulns``; ``pair_idx`` is its index there, and every
+    per-pair array below is indexed by it.
+
     Args:
         event_id (int): the event the cdfs are for.
         footprint (np.ndarray): the event's footprint records, grouped by areaperil_id.
@@ -973,7 +985,8 @@ def doCdf(event_id, footprint,
         vuln_member_ja_rows (np.ndarray[int32]): the ``vuln_cdf`` row of each member.
         vuln_member_ja_weights (np.ndarray[float64]): the weight of each member.
         vulns_id (np.ndarray[int32]): vulnerability id per dense index.
-        mean_damage_bins (np.ndarray[oasis_float]): the mean of each damage bin.
+        mean_damage_bin_words (np.ndarray[oasis_int]): the mean of each damage bin, as oasis_float
+            viewed as oasis_int words.
         int32_mv (np.ndarray[int32]): int32 view of the output buffer the records are written into.
         max_result_relative_size (int): the largest record, in int32 words.
         pair_use (np.ndarray[int8]): per pair, PAIR_DIRECT when an item uses it directly (streamed),
@@ -1008,6 +1021,8 @@ def doCdf(event_id, footprint,
     cdf_acc = np.empty(num_damage_bins, dtype=np.float64)
     areaperil_id = np.zeros(1, dtype=areaperil_int)
     areaperil_words = areaperil_id.view(oasis_int)
+    float_scratch = np.zeros(1, dtype=oasis_float)
+    float_scratch_words = float_scratch.view(oasis_int)
     cursor = 0
     n_touched = 0
 
@@ -1053,7 +1068,7 @@ def doCdf(event_id, footprint,
                     yield cursor * oasis_int_size
                     cursor = 0
                 cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulns_id[vuln_i],
-                                          cdf_acc, n_bins, mean_damage_bins)
+                                          cdf_acc, n_bins, mean_damage_bin_words, float_scratch, float_scratch_words)
 
     # each blended cdf this event touched, mixed from its live pairs' kept cdfs as gulmc mixes a
     # blended mixed cdf group's
@@ -1078,7 +1093,8 @@ def doCdf(event_id, footprint,
             cursor = 0
         areaperil_id[0] = blended_cdf_areaperil_ids[blended_cdf_idx]
         cursor = write_cdf_record(int32_mv, cursor, event_id, areaperil_words, vulns_id[blended_cdf_vuln_idxs[blended_cdf_idx]],
-                                  cdf_acc, n_mixed, mean_damage_bins)
+                                  cdf_acc, n_mixed, mean_damage_bin_words, float_scratch,
+                                  float_scratch_words)
 
     yield cursor * oasis_int_size
 
@@ -1168,7 +1184,7 @@ def run(
         areaperil_to_vulns_idx_array = structures['areaperil_to_vulns_idx_array']
         areaperil_to_vulns = structures['areaperil_to_vulns']
         unique_areaperil_ids = structures['unique_areaperil_ids']
-        mean_damage_bins = structures['mean_damage_bins']
+        mean_damage_bin_words = np.ascontiguousarray(structures['mean_damage_bins'], dtype=oasis_float).view(oasis_int)
         num_damage_bins = structures['num_damage_bins']
         pair_use = structures['pair_use']
         blended_cdf_areaperil_ids = structures['blended_cdf_areaperil_ids']
@@ -1234,7 +1250,7 @@ def run(
                 for cursor_bytes in doCdf(event_id, event_footprint,
                                           areaperil_id_ind, areaperil_to_vulns_idx_array, areaperil_to_vulns,
                                           vuln_cdf, vuln_cdf_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
-                                          vuln_member_ja_weights, vulns_id, mean_damage_bins, int32_mv, max_result_relative_size,
+                                          vuln_member_ja_weights, vulns_id, mean_damage_bin_words, int32_mv, max_result_relative_size,
                                           pair_use, pair_kept_row, blended_cdf_areaperil_ids, blended_cdf_vuln_idxs,
                                           blended_cdf_ja_offsets, blended_cdf_ja_pair_idxs, blended_cdf_ja_probabilities,
                                           pair_to_blended_cdf_ja_offsets, pair_to_blended_cdf_ja_idxs,
