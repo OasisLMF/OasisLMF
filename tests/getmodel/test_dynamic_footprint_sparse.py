@@ -646,5 +646,5 @@ def test_confluence_counts_an_areaperil_once_per_section_across_return_periods()
     section_id = np.array([1, 1, 1, 1, 2, 2])
     return_period = np.array([10, 10, 20, 20, 10, 10])
     areaperil_id = np.array([5, 7, 7, 9, 5, 6], dtype=np.uint64)
-    runs = hazard_case_runs(section_id, return_period)
-    assert confluence_areaperils(areaperil_id, *runs).tolist() == [5]
+    run_sections, _, run_offsets = hazard_case_runs(section_id, return_period)
+    assert confluence_areaperils(areaperil_id, run_sections, run_offsets).tolist() == [5]

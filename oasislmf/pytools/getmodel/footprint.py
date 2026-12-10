@@ -921,7 +921,8 @@ class FootprintParquetDynamic(Footprint):
         self.df_hazard_case = df_hazard_case
         self.hazard = {column: df_hazard_case[column].to_numpy() for column in df_hazard_case.columns}
         self.hazard_runs = hazard_case_runs(self.hazard['section_id'], self.hazard['return_period'])
-        self.confluence_areaperils = confluence_areaperils(self.hazard['areaperil_id'], *self.hazard_runs)
+        run_sections, _, run_offsets = self.hazard_runs
+        self.confluence_areaperils = confluence_areaperils(self.hazard['areaperil_id'], run_sections, run_offsets)
 
     def save_shared(self, shared_dir):
         """Save the hazard case, and the event definition if partitioned, for other processes to
@@ -1142,10 +1143,10 @@ class FootprintParquetDynamic(Footprint):
             hazard = {column: values[np.lexsort((hazard['intensity'], hazard['areaperil_id'], hazard['return_period'],
                                                  hazard['section_id']))]
                       for column, values in hazard.items()}
-        runs = hazard_case_runs(hazard['section_id'], hazard['return_period'])
+        run_sections, run_return_periods, run_offsets = hazard_case_runs(hazard['section_id'], hazard['return_period'])
         if confluences is None:
-            confluences = confluence_areaperils(hazard['areaperil_id'], *runs)
-        return self._build_from_runs(hazard, *runs, df_event_definition, confluences)
+            confluences = confluence_areaperils(hazard['areaperil_id'], run_sections, run_offsets)
+        return self._build_from_runs(hazard, run_sections, run_return_periods, run_offsets, df_event_definition, confluences)
 
     def _build_from_runs(self, hazard, run_sections, run_return_periods, run_offsets, df_event_definition, confluences):
         """Build the interpolated footprint of an event from the hazard case's (section, return period) runs.
@@ -1449,12 +1450,11 @@ class SharedHazardCaseWriter:
         return True
 
 
-def confluence_areaperils(areaperil_id, run_sections, run_return_periods, run_offsets):
+def confluence_areaperils(areaperil_id, run_sections, run_offsets):
     """The areaperil_ids lying in more than one section of the hazard case, sorted.
 
-    Only those can need a section merge; with none, the merge is skipped. ``run_return_periods`` is
-    unused: the arguments are the hazard case's areaperils followed by its hazard_case_runs, offsets
-    starting at row 0, so callers can pass the runs as one tuple.
+    Only those can need a section merge; with none, the merge is skipped. ``run_sections`` and
+    ``run_offsets`` are the hazard case's hazard_case_runs, offsets starting at row 0.
     """
     areaperils, counts = np.unique(section_areaperils(run_sections, run_offsets, areaperil_id).astype(np.uint64),
                                    return_counts=True)
