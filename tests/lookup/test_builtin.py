@@ -1907,6 +1907,52 @@ def test_process_locations_logs_nested_combine_child_runs(caplog):
     ]
 
 
+class _MethodStepLookup(Lookup):
+    """A lookup with a step written as a method of the class, whose step_definition has no 'type'."""
+    @staticmethod
+    def add_keys(locations):
+        return locations.assign(peril_id="WTC", coverage_type=1, area_peril_id=1, vulnerability_id=1)
+
+
+@pytest.mark.parametrize("config, expected_runs", [
+    pytest.param(
+        {"step_definition": {"add_keys": {"columns": ["loc_id"]}}, "strategy": ["add_keys"]},
+        [
+            "Running 'add_keys' (custom) lookup step on 2 rows...",
+            "Completed 'add_keys' (custom) lookup step in <t>s.",
+        ],
+        id="top_level",
+    ),
+    pytest.param(
+        {
+            "step_definition": {
+                "add_keys": {"columns": ["loc_id"]},
+                "area": {"type": "combine", "parameters": {"id_columns": ["area_peril_id"], "strategy": ["add_keys"]}},
+            },
+            "strategy": ["area"],
+        },
+        [
+            "Running 'area' (combine) lookup step on 2 rows...",
+            "Running 'add_keys' (custom) lookup step on 2 rows...",
+            "Completed 'add_keys' (custom) lookup step in <t>s.",
+            "Completed 'area' (combine) lookup step in <t>s.",
+        ],
+        id="combine_child",
+    ),
+])
+def test_process_locations_logs_method_step_without_type(caplog, config, expected_runs):
+    """A step defined as a method of the lookup class needs no 'type': it runs and is logged as 'custom'."""
+    lookup = _MethodStepLookup(config=config)
+
+    with caplog.at_level("INFO", logger="oasislmf.lookup.builtin"):
+        keys = lookup.process_locations(pd.DataFrame({"loc_id": [1, 2]}))
+    runs = [_timed(m) for _, m in _step_log_messages(caplog) if m.startswith(("Running", "Completed"))]
+
+    assert runs == expected_runs
+    assert keys["area_peril_id"].tolist() == [1, 1]
+    assert (keys["status"] == OASIS_KEYS_STATUS["success"]["id"]).all()
+
+
 def test_process_locations_logs_later_chunk_runs_at_debug(caplog):
     """Steps are built once per lookup; later chunks log their runs at DEBUG so big portfolios don't flood INFO."""
     lookup = Lookup(config=_step_logging_config())

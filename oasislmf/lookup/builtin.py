@@ -959,7 +959,7 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                         step_config=child_step_config,
                         function_being_set=function_being_set)
                     functions.append({'name': child_step_name,
-                                      'function': self._logged_step_function(child_step_name, child_step_config['type'], child_fct),
+                                      'function': self._logged_step_function(child_step_name, self._step_type(child_step_config), child_fct),
                                       'columns': set(child_step_config.get("columns", []))})
                 step_config['parameters']['strategy'] = functions
 
@@ -968,6 +968,13 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                         self._step_log_prefix(), step_name, step_type, time.perf_counter() - start)
             setattr(self, step_name, step_function)
         return step_function
+
+    @staticmethod
+    def _step_type(step_config):
+        """Type of a step, for its log lines. A step defined as a method of the lookup class may have no
+        'type' in its step_definition, so it is logged as 'custom'.
+        """
+        return step_config.get('type', 'custom')
 
     def _step_log_prefix(self):
         """Prefix of the step log lines naming this lookup's worker (its lookup_id), so the lines of
@@ -1025,7 +1032,7 @@ class Lookup(AbstractBasicKeyLookup, MultiprocLookupMixin):
                 raise OasisException(
                     f"Key Server Issue: missing columns {needed_column.difference(locations.columns)} for step {step_name}")
             step_function = self.set_step_function(step_name, step_config)
-            locations = self._run_step(step_name, step_config['type'], step_function, locations)
+            locations = self._run_step(step_name, self._step_type(step_config), step_function, locations)
 
         key_columns = [
             'loc_id', 'peril_id', 'coverage_type', 'area_peril_id',
