@@ -1107,9 +1107,14 @@ class FootprintParquetDynamic(Footprint):
         """
         if self.hazard is None:
             return None
+        # run_sections is sorted (with repeats, one per return period): a binary search per row of
+        # the event, rather than np.isin hashing every run each event
         run_sections = self.hazard_runs[0]
-        df_event_definition = df_event_definition[
-            np.isin(df_event_definition['section_id'].to_numpy(np.int64), run_sections)]
+        if len(run_sections) == 0:
+            return None
+        event_section = df_event_definition['section_id'].to_numpy(np.int64)
+        at = np.minimum(np.searchsorted(run_sections, event_section), len(run_sections) - 1)
+        df_event_definition = df_event_definition[run_sections[at] == event_section]
         if df_event_definition.empty:
             return None
         return self._build_from_runs(self.hazard, *self.hazard_runs, df_event_definition, self.confluence_areaperils)
