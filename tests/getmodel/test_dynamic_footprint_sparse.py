@@ -24,7 +24,7 @@ from oasislmf.pytools.getmodel.common import (
     SECTION_MERGE_OPTIONS,
     event_defintion_filename, hazard_case_filename, parquetfootprint_meta_filename)
 from oasislmf.pytools.getmodel.footprint import (
-    Footprint, FootprintParquetDynamic, HazardCaseArrays, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
+    HAZARD_CASE_LAYOUT, Footprint, FootprintParquetDynamic, HazardCaseArrays, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
 from oasislmf.utils.path import setcwd
 
 # the sections a flat file holds are found by pushing a section_id filter down to the reader,
@@ -299,24 +299,26 @@ def test_a_save_in_parts_writes_what_a_save_in_one_part_does(tmp_path, monkeypat
 
 
 def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monkeypatch):
-    """hazard_case_prepared in the meta file skips the sort and validation, not the section order.
+    """hazard_case_layout in the meta file skips the sort and validation, not the section order.
 
+    Only the layout this version reads is trusted: no layout, or another one, is sorted and validated.
     With most sections needed the hazard case is one filtered dataset read, which lists the
     partitions by directory name: section_id=10 comes before section_id=2.
     """
     monkeypatch.setattr(FootprintParquetDynamic, 'partition_read_max_share', 1 / 8)
     saved = {}
-    for prepared in (False, True):
-        model_dir = tmp_path / str(prepared)
+    for layout in (None, HAZARD_CASE_LAYOUT + 1, HAZARD_CASE_LAYOUT):
+        model_dir = tmp_path / str(layout)
         storage, run_dir = build_many_section_model(model_dir, num_sections=12, sections=list(range(1, 13)))
-        meta_path = model_dir / 'static' / parquetfootprint_meta_filename
-        meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), 'hazard_case_prepared': prepared}))
+        if layout is not None:
+            meta_path = model_dir / 'static' / parquetfootprint_meta_filename
+            meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), 'hazard_case_layout': layout}))
         with open_footprint(storage, run_dir) as footprint:
-            assert footprint.hazard_case_prepared is prepared
+            assert footprint.hazard_case_prepared is (layout == HAZARD_CASE_LAYOUT)
         assert save_footprint(storage, run_dir, model_dir / 'shared')
-        saved[prepared] = {path.name: path.read_bytes() for path in (model_dir / 'shared').iterdir()}
-    assert saved[True] == saved[False]
-    sections = np.load(tmp_path / 'True' / 'shared' / 'hazard_case.section_id.npy')
+        saved[layout] = {path.name: path.read_bytes() for path in (model_dir / 'shared').iterdir()}
+    assert saved[HAZARD_CASE_LAYOUT] == saved[None] == saved[HAZARD_CASE_LAYOUT + 1]
+    sections = np.load(tmp_path / str(HAZARD_CASE_LAYOUT) / 'shared' / 'hazard_case.section_id.npy')
     assert (np.diff(sections) >= 0).all()
 
 

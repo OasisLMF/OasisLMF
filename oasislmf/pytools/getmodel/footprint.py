@@ -50,6 +50,11 @@ SHARED_MANIFEST = 'manifest.json'
 # what a save holds and in which order: the hazard case by (section, return period) runs (see
 # hazard_case_runs) and the event definition by event_id. A save in another layout is not used
 SHARED_LAYOUT = 'section_return_period_runs+event_definition_by_event'
+# the version of what a prepared hazard case guarantees: each section validated by validate_hazard_case
+# and its rows in sort_hazard_case's order. A model's preparation step writes it to the footprint meta
+# file as hazard_case_layout; a run trusts the data only for this version, and sorts and validates any
+# other. Bump it when that order or those checks change, so data prepared for the old ones is redone.
+HAZARD_CASE_LAYOUT = 1
 # (required, optional) columns the footprint build uses, the only ones saved; other columns are not needed
 SHARED_HAZARD_CASE_COLUMNS = (['section_id', 'areaperil_id', 'return_period', 'intensity'], ['probability'])
 SHARED_EVENT_DEFINITION_COLUMNS = (['event_id', 'section_id', 'rp_from', 'rp_to', 'interpolation'], [])
@@ -776,9 +781,11 @@ class FootprintParquetDynamic(Footprint):
 
         self.num_intensity_bins = int(meta_data['num_intensity_bins'])
         self.has_intensity_uncertainty = int(meta_data['has_intensity_uncertainty'] & intensityMask)
-        # set by the model's preparation step once the hazard case is validated and each section's rows
-        # are in sort_hazard_case's order; without it every run validates and sorts
-        self.hazard_case_prepared = bool(meta_data.get('hazard_case_prepared', False))
+        layout = meta_data.get('hazard_case_layout')
+        self.hazard_case_prepared = layout == HAZARD_CASE_LAYOUT
+        if layout is not None and not self.hazard_case_prepared:
+            logger.info(f"hazard case prepared for layout {layout}, this version reads layout {HAZARD_CASE_LAYOUT}: "
+                        f"it is sorted and validated at load")
 
         self.df_location_sections = pd.read_csv('input/sections.csv')
         self.location_sections = set(list(self.df_location_sections['section_id']))
@@ -1007,7 +1014,7 @@ class FootprintParquetDynamic(Footprint):
     def _prepare_hazard_case(self, df_hazard_case):
         """Validate and sort hazard case rows read by _read_sections, unless the model data is prepared.
 
-        Prepared data (``hazard_case_prepared`` in the footprint meta file) has each section's rows
+        Prepared data (``hazard_case_layout`` in the footprint meta file is HAZARD_CASE_LAYOUT) has each section's rows
         validated and in sort_hazard_case's order, but the sections may still come out of the reader
         in another order: a dataset read with a section filter lists partitions by directory name
         (section_id=113 before section_id=49). They are put back in section order, which the stable
