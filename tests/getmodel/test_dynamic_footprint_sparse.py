@@ -108,11 +108,17 @@ def build_model(tmp_path, event_definition=None, hazard_case=None,
 
 @contextmanager
 def open_footprint(storage, run_dir, areaperil_ids=None,
-                   df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader", lazy=False):
+                   df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader"):
     """Open a FootprintParquetDynamic with the run directory as cwd, as gulmc does."""
     with setcwd(run_dir):
-        with FootprintParquetDynamic(storage, df_engine=df_engine, areaperil_ids=areaperil_ids, lazy=lazy) as footprint:
+        with FootprintParquetDynamic(storage, df_engine=df_engine, areaperil_ids=areaperil_ids) as footprint:
             yield footprint
+
+
+def save_footprint(storage, run_dir, shared_dir):
+    """Save the footprint with the run directory as cwd, as create_gulmc_structure does."""
+    with setcwd(run_dir):
+        return FootprintParquetDynamic.save_shared(storage, str(shared_dir))
 
 
 def areaperils_of(event_footprint):
@@ -205,23 +211,22 @@ def test_portfolio_needing_most_sections_reads_each_file_once(tmp_path, footprin
     assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
 
 
-def test_a_lazy_footprint_loads_only_to_save(tmp_path, footprint_reads):
-    """gulmc's structure build opens the footprint for num_intensity_bins, and to save its sections when asked."""
+def test_num_intensity_bins_reads_no_model_data_and_a_save_reads_it_once(tmp_path, footprint_reads):
+    """gulmc's structure build needs num_intensity_bins alone, then saves the sections once."""
     storage, run_dir = build_model(tmp_path)
 
-    with open_footprint(storage, run_dir, lazy=True) as footprint:
-        assert footprint.num_intensity_bins == 10
-        assert footprint_reads == []
-        assert footprint.save_shared(str(tmp_path / 'shared'))
-        assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
+    assert Footprint.get_num_intensity_bins(storage) == 10
+    assert footprint_reads == []
+    assert save_footprint(storage, run_dir, tmp_path / 'shared')
+    assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
 
 
 @pytest.mark.parametrize('partition_hazard_case', [True, False])
-def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monkeypatch, partition_hazard_case):
-    """A lazy save reads the hazard case a few sections at a time, never holding it whole.
+def test_a_save_in_parts_writes_what_a_save_in_one_part_does(tmp_path, monkeypatch, partition_hazard_case):
+    """A save reads the hazard case a few sections at a time, never holding it whole.
 
     Read one section at a time here, with an areaperil in sections of different parts, it must still
-    write the same files as the save of a loaded footprint: rows in order, the (section, return period)
+    write the same files as a save reading it in one part: rows in order, the (section, return period)
     runs, and the areaperils lying in several sections.
     """
     hazard_case = make_hazard_case([(section, areaperil_id, return_period, intensity)
@@ -232,19 +237,17 @@ def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monk
     storage, run_dir = build_model(tmp_path, event_definition=event_definition, hazard_case=hazard_case,
                                    partition_hazard_case=partition_hazard_case)
 
-    with open_footprint(storage, run_dir) as footprint:
-        assert footprint.save_shared(str(tmp_path / 'from_memory'))
+    assert save_footprint(storage, run_dir, tmp_path / 'one_part')
     monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_chunk_rows', 1)
     monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_first_sections', 1)
-    with open_footprint(storage, run_dir, lazy=True) as footprint:
-        assert footprint.save_shared(str(tmp_path / 'in_parts'))
+    assert save_footprint(storage, run_dir, tmp_path / 'in_parts')
 
-    names = sorted(path.name for path in (tmp_path / 'from_memory').iterdir())
+    names = sorted(path.name for path in (tmp_path / 'one_part').iterdir())
     assert names == sorted(path.name for path in (tmp_path / 'in_parts').iterdir())
     for name in names:
         if name.endswith('.npy'):
-            assert (tmp_path / 'from_memory' / name).read_bytes() == (tmp_path / 'in_parts' / name).read_bytes(), name
-    assert json.loads((tmp_path / 'from_memory' / 'manifest.json').read_text()) == \
+            assert (tmp_path / 'one_part' / name).read_bytes() == (tmp_path / 'in_parts' / name).read_bytes(), name
+    assert json.loads((tmp_path / 'one_part' / 'manifest.json').read_text()) == \
         json.loads((tmp_path / 'in_parts' / 'manifest.json').read_text())
     assert np.load(tmp_path / 'in_parts' / 'confluence_areaperils.npy').tolist() == [500]
     # by section, then return period: each section's rows at 10, then at 20
@@ -253,8 +256,7 @@ def test_a_save_read_in_parts_writes_what_a_save_from_memory_does(tmp_path, monk
     assert np.load(tmp_path / 'in_parts' / 'hazard_case_run_offsets.npy').tolist() == [0, 2, 4, 5, 6, 8, 10]
 
 
-@pytest.mark.parametrize('lazy', [True, False])
-def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monkeypatch, lazy):
+def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monkeypatch):
     """hazard_case_prepared in the meta file skips the sort and validation, not the section order.
 
     With most sections needed the hazard case is one filtered dataset read, which lists the
@@ -267,9 +269,9 @@ def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monk
         storage, run_dir = build_many_section_model(model_dir, num_sections=12, sections=list(range(1, 13)))
         meta_path = model_dir / 'static' / parquetfootprint_meta_filename
         meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()), 'hazard_case_prepared': prepared}))
-        with open_footprint(storage, run_dir, lazy=lazy) as footprint:
+        with open_footprint(storage, run_dir) as footprint:
             assert footprint.hazard_case_prepared is prepared
-            assert footprint.save_shared(str(model_dir / 'shared'))
+        assert save_footprint(storage, run_dir, model_dir / 'shared')
         saved[prepared] = {path.name: path.read_bytes() for path in (model_dir / 'shared').iterdir()}
     assert saved[True] == saved[False]
     sections = np.load(tmp_path / 'True' / 'shared' / 'hazard_case.section_id.npy')
@@ -277,11 +279,7 @@ def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monk
 
 
 def test_opening_the_footprint_loads_its_sections(tmp_path, footprint_reads):
-    """By default the sections load when the footprint is opened, so unusable model data is refused there.
-
-    The footprint server catches each request's error and keeps serving: data refused only by a
-    get_event would leave its client waiting, or with an empty footprint, rather than stop the run.
-    """
+    """The sections load when the footprint is opened, so unusable model data is refused there, not by a get_event."""
     storage, run_dir = build_model(tmp_path)
 
     with open_footprint(storage, run_dir) as footprint:

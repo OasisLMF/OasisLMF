@@ -204,7 +204,6 @@ class Footprint:
         areaperil_ids=None,
         section_merge=None,
         shared_dir=None,
-        lazy=False,
         **kwargs
     ):
         """Loads the loading classes defined in this file checking to see if the files are in the static path
@@ -238,34 +237,62 @@ class Footprint:
             shared_dir (str or None): directory where a dynamic footprint's hazard was saved by
                 FootprintParquetDynamic.save_shared, memory-mapped instead of read from the model data
                 when present. Ignored by the other footprint formats.
-            lazy (bool): if True, a dynamic footprint does not load its sections when opened, only in
-                save_shared: for a caller that needs num_intensity_bins. Ignored by the other footprint formats.
             **kwargs: additional keyword arguments, accepted and ignored so that callers can
                 forward a wider parameter dict
 
         Returns: (Union[FootprintBinZ, FootprintBin, FootprintCsv]) the loaded class
         """
+        footprint_class = cls.get_footprint_class(storage, ignore_file_type)
+        if footprint_class is FootprintParquetDynamic:
+            return footprint_class(storage, df_engine=df_engine, areaperil_ids=areaperil_ids,
+                                   section_merge=section_merge, shared_dir=shared_dir)
+        return footprint_class(storage, df_engine=df_engine, areaperil_ids=areaperil_ids)
+
+    @classmethod
+    def get_footprint_class(cls, storage: BaseStorage, ignore_file_type=set()):
+        """The footprint class ``load`` opens the model's footprint with, the first format in priority order it has.
+
+        Args:
+            storage (BaseStorage): the storage object used to lookup files
+            ignore_file_type (Set[str]): file types to skip, as in ``load``
+
+        Returns: (type) a Footprint subclass
+
+        Raises:
+            OasisFootPrintError: if the model data holds no footprint in a format it can read
+        """
         for footprint_class in cls.get_footprint_fmt_priorities():
-            for filename in footprint_class.footprint_filenames:
-                if (not storage.exists(filename) or filename.rsplit('.', 1)[-1] in ignore_file_type):
-                    valid = False
-                    break
-            else:
-                valid = True
-            if valid:
+            if all(storage.exists(filename) and filename.rsplit('.', 1)[-1] not in ignore_file_type
+                   for filename in footprint_class.footprint_filenames):
                 for filename in footprint_class.footprint_filenames:
                     logger.debug(f"loading {filename}")
-                if footprint_class is FootprintParquetDynamic:
-                    return footprint_class(storage, df_engine=df_engine, areaperil_ids=areaperil_ids,
-                                           section_merge=section_merge, shared_dir=shared_dir, lazy=lazy)
-                return footprint_class(storage, df_engine=df_engine, areaperil_ids=areaperil_ids)
-        else:
-            if storage.isfile("footprint.parquet"):
-                raise OasisFootPrintError(
-                    message="footprint.parquet needs to be partitioned in order to work, please see: "
-                    "oasislmf.pytools.data_layer.conversions.footprint => convert_bin_to_parquet"
-                )
-            raise OasisFootPrintError(message="no valid footprint found")
+                return footprint_class
+        if storage.isfile("footprint.parquet"):
+            raise OasisFootPrintError(
+                message="footprint.parquet needs to be partitioned in order to work, please see: "
+                "oasislmf.pytools.data_layer.conversions.footprint => convert_bin_to_parquet"
+            )
+        raise OasisFootPrintError(message="no valid footprint found")
+
+    @classmethod
+    def get_num_intensity_bins(cls, storage: BaseStorage, ignore_file_type=set(),
+                               df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader"):
+        """The number of intensity bins of the model's footprint, without loading its events.
+
+        Args:
+            storage (BaseStorage): the storage object used to lookup files
+            ignore_file_type (Set[str]): file types to skip, as in ``load``
+            df_engine (str): the engine to use when loading dataframes
+
+        Returns: (int) the number of intensity bins
+        """
+        return cls.get_footprint_class(storage, ignore_file_type).read_num_intensity_bins(storage, df_engine)
+
+    @classmethod
+    def read_num_intensity_bins(cls, storage: BaseStorage, df_engine):
+        """This format's number of intensity bins, by opening it; a format that has it in a header overrides this."""
+        with cls(storage, df_engine=df_engine) as footprint:
+            return int(footprint.num_intensity_bins)
 
     def get_event(self, event_id):
         raise NotImplementedError()
@@ -652,10 +679,10 @@ class FootprintParquetDynamic(Footprint):
 
     __enter__ bulk-loads the hazard case for this portfolio's sections and areaperils, which is
     all get_event ever needs of it, so model data the footprint cannot use is refused when it is
-    opened. A lazy footprint (lazy=True) only loads in save_shared, for a caller that needs
-    num_intensity_bins. Every process loading the hazard case holds its own copy, so it can be saved
-    once with save_shared and memory-mapped by each process instead (shared_dir), in which case
-    __enter__ maps it straight away. The event definition is bulk-loaded too, for the portfolio's
+    opened. Every process loading the hazard case holds its own copy, so it can be saved once with
+    the save_shared classmethod and memory-mapped by each process instead (shared_dir), in which
+    case __enter__ maps it straight away. A caller needing only num_intensity_bins reads it with
+    Footprint.get_num_intensity_bins, which opens nothing. The event definition is bulk-loaded too, for the portfolio's
     sections and the run's events, and sorted by event_id: get_event looks an event up in it by
     binary search, whether it is in memory or memory-mapped.
 
@@ -673,13 +700,13 @@ class FootprintParquetDynamic(Footprint):
 
     # partitions are opened one by one when the portfolio needs at most this share of them
     partition_read_max_share = 1 / 1000
-    # rows of the hazard case a lazy save_shared reads at once, which bounds its memory, and the
+    # rows of the hazard case save_shared reads at once, which bounds its memory, and the
     # sections of its first read, before it knows how many rows a section has
     shared_save_chunk_rows = 10_000_000
     shared_save_first_sections = 16
 
     def __init__(self, storage: BaseStorage, df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
-                 areaperil_ids=None, section_merge=None, shared_dir=None, lazy=False, event_ids=None) -> None:
+                 areaperil_ids=None, section_merge=None, shared_dir=None, event_ids=None) -> None:
         """The constructor for the FootprintParquetDynamic class.
 
         Args:
@@ -691,8 +718,6 @@ class FootprintParquetDynamic(Footprint):
             shared_dir (str or None): directory written by save_shared. When it holds a complete save,
                 the hazard case and partitioned event definition are memory-mapped from it rather than
                 read from the model data.
-            lazy (bool): if True, __enter__ does not load the sections, save_shared does; get_event
-                is then not available.
             event_ids (list or None): the events the run computes, the only ones whose definition is
                 loaded. None takes input/events.bin, or every event when the run directory has none.
 
@@ -702,7 +727,6 @@ class FootprintParquetDynamic(Footprint):
         super().__init__(storage, df_engine=df_engine, areaperil_ids=areaperil_ids)
         self.section_merge = validate_section_merge(section_merge)
         self.shared_dir = shared_dir
-        self.lazy = lazy
         self.event_ids = event_ids
 
     def _section_partitions(self, filename):
@@ -727,9 +751,28 @@ class FootprintParquetDynamic(Footprint):
                 partitions.add(int(name[len('section_id='):]))
         return partitions or None
 
+    @staticmethod
+    def _read_meta(storage):
+        with storage.open(parquetfootprint_meta_filename, 'r') as outfile:
+            return json.load(outfile)
+
+    @classmethod
+    def read_num_intensity_bins(cls, storage, df_engine):
+        """From the footprint meta file alone."""
+        return int(cls._read_meta(storage)['num_intensity_bins'])
+
     def __enter__(self):
-        with self.storage.open(parquetfootprint_meta_filename, 'r') as outfile:
-            meta_data: Dict[str, Union[int, bool]] = json.load(outfile)
+        self._setup()
+        if self.shared_dir is not None and self._load_shared():
+            return self
+        # at open rather than on first use, so that model data the footprint refuses stops the run
+        # when it is opened
+        self._load()
+        return self
+
+    def _setup(self):
+        """Read the meta file and the run's sections, areaperils and events: what a load or a save reads by."""
+        meta_data: Dict[str, Union[int, bool]] = self._read_meta(self.storage)
 
         self.num_intensity_bins = int(meta_data['num_intensity_bins'])
         self.has_intensity_uncertainty = int(meta_data['has_intensity_uncertainty'] & intensityMask)
@@ -759,15 +802,6 @@ class FootprintParquetDynamic(Footprint):
         # (section, return period) runs, see hazard_case_runs; None when no section has hazard
         self.hazard = None
         self.hazard_runs = None
-
-        if self.shared_dir is not None and self._load_shared():
-            return self
-
-        if not self.lazy:
-            # at open rather than on first use, so that model data the footprint refuses stops the
-            # run when it is opened
-            self._load()
-        return self
 
     def _load(self):
         """Load the portfolio's sections from the model data.
@@ -922,8 +956,10 @@ class FootprintParquetDynamic(Footprint):
         run_sections, _, run_offsets = self.hazard_runs
         self.confluence_areaperils = confluence_areaperils(self.hazard['areaperil_id'], run_sections, run_offsets)
 
-    def save_shared(self, shared_dir):
-        """Save the hazard case and the event definition for other processes to memory-map (see shared_dir).
+    @classmethod
+    def save_shared(cls, storage: BaseStorage, shared_dir, df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
+                    areaperil_ids=None, event_ids=None):
+        """Save the portfolio's hazard case and event definition for other processes to memory-map (see shared_dir).
 
         Each column the footprint build uses (SHARED_HAZARD_CASE_COLUMNS, SHARED_EVENT_DEFINITION_COLUMNS)
         is saved as its own .npy file in the order the footprint build reads it (sort_hazard_case), with
@@ -931,21 +967,28 @@ class FootprintParquetDynamic(Footprint):
         manifest is written last, so a save that did not finish is not used; it records the layout, so a
         save in another one is not used either.
 
-        A lazy footprint never holds the hazard case: it is read a few sections at a time
+        The hazard case is never held whole: it is read a few sections at a time
         (``shared_save_chunk_rows``) and each part appended to the files, as the build walks it
-        section by section. A loaded one is saved from memory.
+        section by section. Like opening the footprint, it reads input/ from the working directory.
 
         Args:
+            storage (BaseStorage): the storage object used to lookup files
             shared_dir (str): the directory to save into
+            df_engine (str): the engine to use when loading dataframes
+            areaperil_ids (list or None): the portfolio's areaperil_ids; None reads input/keys.csv
+            event_ids (list or None): the run's events; None reads input/events.bin
 
         Returns: (bool) True if saved; False if there is nothing to share (no event or hazard affects
             the portfolio) or a column it uses is missing or not numeric, in which case each process reads
             the model data
         """
-        if self.lazy:
-            if not self._load_event_definitions():
-                return False
-        elif self.df_hazard_case is None:
+        footprint = cls(storage, df_engine=df_engine, areaperil_ids=areaperil_ids, event_ids=event_ids)
+        with footprint.stack:
+            footprint._setup()
+            return footprint._save(shared_dir)
+
+    def _save(self, shared_dir):
+        if not self._load_event_definitions():
             return False
 
         manifest_path = os.path.join(shared_dir, SHARED_MANIFEST)
@@ -962,11 +1005,7 @@ class FootprintParquetDynamic(Footprint):
         manifest['columns']['event_definition'] = columns
 
         writer = SharedHazardCaseWriter(shared_dir)
-        if self.lazy:
-            saved = self._stream_hazard_case(writer)
-        else:
-            saved = writer.write(self.df_hazard_case)
-        if not saved or not writer.close():
+        if not self._stream_hazard_case(writer) or not writer.close():
             return False
         manifest['columns']['hazard_case'] = writer.columns
         with open(manifest_path, 'w') as f:

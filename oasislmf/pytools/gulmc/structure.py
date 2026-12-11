@@ -553,8 +553,9 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     Returns:
         dict: mapping variable names to numpy arrays / scalars.
     """
-    # absolute, as the footprint is loaded with the run directory as cwd (setcwd below): a relative
-    # model storage root first resolved there would point to run_dir/run_dir/static
+    # absolute, so the model storage root resolves the same whatever the working directory: a dynamic
+    # footprint is saved and read with the run directory as cwd, where a relative root would point to
+    # run_dir/run_dir/static
     run_dir = os.path.abspath(run_dir)
     model_storage = get_storage_from_config_path(
         os.path.join(run_dir, 'model_storage.json'),
@@ -737,15 +738,11 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     coverage_source_id, coverage_dependents_ja_offsets, coverage_dependents_ja_data, source_item_idx = \
         build_coverage_dependency_forest(items, coverages.shape[0])
 
-    # --- footprint (temporary open to get num_intensity_bins) ------------------
-    # FootprintParquetDynamic.__enter__ reads input/sections.csv and input/keys.csv
-    # via relative paths, so cwd must be the run directory. Lazy: a dynamic footprint's sections
-    # are not loaded here; create_gulmc_structure saves them once these structures are freed.
+    # --- footprint: its number of intensity bins only ---------------------------
+    # a dynamic footprint's sections are not loaded here; create_gulmc_structure saves them once
+    # these structures are freed
     logger.debug('import footprint')
-    with setcwd(run_dir), Footprint.load(model_storage, ignore_file_type,
-                                         df_engine=model_df_engine,
-                                         areaperil_ids=item_map_ja_areaperil_ids, lazy=True) as footprint_obj:
-        num_intensity_bins = footprint_obj.num_intensity_bins
+    num_intensity_bins = Footprint.get_num_intensity_bins(model_storage, ignore_file_type, df_engine=model_df_engine)
 
     # --- vulnerabilities -------------------------------------------------------
     logger.debug('import vulnerabilities')
@@ -941,10 +938,12 @@ def save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine, areaperil
     run_dir = os.path.abspath(run_dir)
     model_storage = get_storage_from_config_path(os.path.join(run_dir, 'model_storage.json'),
                                                  os.path.join(run_dir, 'static'))
+    if Footprint.get_footprint_class(model_storage, set(ignore_file_type)) is not FootprintParquetDynamic:
+        return
     shared_dir = dynamic_footprint_path(run_dir)
-    with setcwd(run_dir), Footprint.load(model_storage, set(ignore_file_type), df_engine=model_df_engine,
-                                         areaperil_ids=areaperil_ids, lazy=True) as footprint_obj:
-        if isinstance(footprint_obj, FootprintParquetDynamic) and footprint_obj.save_shared(shared_dir):
+    # the footprint reads input/sections.csv, keys.csv and events.bin from the working directory
+    with setcwd(run_dir):
+        if FootprintParquetDynamic.save_shared(model_storage, shared_dir, df_engine=model_df_engine, areaperil_ids=areaperil_ids):
             logger.info(f"dynamic footprint saved to {shared_dir}")
 
 
