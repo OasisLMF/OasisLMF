@@ -17,7 +17,7 @@ from oasislmf.pytools.common.hashmap import (
 )
 from oasislmf.pytools.getmodel.manager import encode_peril_id
 from oasislmf.utils.exceptions import OasisException
-from oasislmf.pytools.gulmc.common import ItemAdjustment, agg_vuln_idx_weight_dtype
+from oasislmf.pytools.gulmc.common import GROUP_AREAPERIL_INDEX_TYPE_ENV, ItemAdjustment, agg_vuln_idx_weight_dtype, group_areaperil_int
 
 
 logger = logging.getLogger(__name__)
@@ -515,9 +515,17 @@ def build_mixed_cdf_group_areaperils(mixed_cdf_groups, blended_areaperil_ja_offs
     n_mixed_cdf_groups = mixed_cdf_groups.shape[0]
     blended_idx = mixed_cdf_groups['blended_areaperil_idx'].astype(np.int64)
     mixed_cdf_group_k = (blended_areaperil_ja_offsets[blended_idx + 1] - blended_areaperil_ja_offsets[blended_idx]).astype(np.int64)
-    mixed_cdf_group_areaperil_ja_offsets = np.zeros(n_mixed_cdf_groups + 1, dtype=oasis_int)
+    n_mixed_cdf_group_areaperils = int(mixed_cdf_group_k.sum())
+    # checked before the offsets are written: numpy casts a cumsum into a narrower out= silently
+    if n_mixed_cdf_group_areaperils > np.iinfo(group_areaperil_int).max:
+        raise OasisException(
+            f"{n_mixed_cdf_groups:,} mixed cdf groups read {n_mixed_cdf_group_areaperils:,} group areaperils (each group "
+            f"once per distinct areaperil of its blended areaperil), more than {group_areaperil_int} holds. Set the "
+            f"environment variable {GROUP_AREAPERIL_INDEX_TYPE_ENV}=i8 to allow it, at 4 more bytes per group areaperil, or "
+            f"reduce the groups: (blended areaperil, vulnerability) pairs, and under a dynamic footprint their "
+            f"intensity adjustments and protection return periods.")
+    mixed_cdf_group_areaperil_ja_offsets = np.zeros(n_mixed_cdf_groups + 1, dtype=group_areaperil_int)
     np.cumsum(mixed_cdf_group_k, out=mixed_cdf_group_areaperil_ja_offsets[1:])
-    n_mixed_cdf_group_areaperils = int(mixed_cdf_group_areaperil_ja_offsets[-1])
 
     entry_group = np.empty(n_mixed_cdf_group_areaperils, dtype=oasis_int)
     entry_areaperil_id = np.empty(n_mixed_cdf_group_areaperils, dtype=areaperil_int)
@@ -539,7 +547,7 @@ def build_mixed_cdf_group_areaperils(mixed_cdf_groups, blended_areaperil_ja_offs
             entry_areaperil_id,
             entry_vuln_id,
             entry_group,
-            order.astype(oasis_int),
+            order.astype(group_areaperil_int),
             cell_leads)
 
 
@@ -563,7 +571,7 @@ def generate_item_map(entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group
         entry_areaperil_ids (np.array[areaperil_int]): areaperil id per entry, in item map order.
         entry_vuln_ids (np.array[int32]): vulnerability id per entry.
         entry_mixed_cdf_group_idxs (np.array[oasis_int]): mixed cdf group index per entry.
-        entry_mixed_cdf_group_areaperil_idxs (np.array[oasis_int]): group areaperil index per entry.
+        entry_mixed_cdf_group_areaperil_idxs (np.array[group_areaperil_int]): group areaperil index per entry.
         mixed_cdf_groups (np.ndarray[mixed_cdf_group_dtype]): mixed cdf groups; 'vulnerability_idx' is written for
             non-aggregate ones.
         n_mixed_cdf_group_areaperils (int): number of group areaperils.
@@ -573,9 +581,9 @@ def generate_item_map(entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group
 
     Returns:
         item_map_ja_areaperil_ids (np.array[areaperil_int]): sorted unique footprint areaperil ids.
-        item_map_ja_offsets (np.array[oasis_int]): CSR offsets (N_areaperil + 1).
+        item_map_ja_offsets (np.array[group_areaperil_int]): CSR offsets (N_areaperil + 1).
         item_map_ja_mixed_cdf_group_idxs (np.array[oasis_int]): mixed cdf group index per entry.
-        item_map_ja_mixed_cdf_group_areaperil_idxs (np.array[oasis_int]): group areaperil index per entry.
+        item_map_ja_mixed_cdf_group_areaperil_idxs (np.array[group_areaperil_int]): group areaperil index per entry.
         mixed_cdf_group_areaperil_ja_areaperil_agg_vuln_idxs (np.array[oasis_int]): aggregate block per group areaperil, -1 if not aggregate.
         vuln_map (np.ndarray[uint8]): packed hashmap table mapping vuln_id to dense index.
         vuln_map_keys (np.ndarray[int32]): array of unique vulnerability ids.
@@ -600,9 +608,9 @@ def generate_item_map(entry_areaperil_ids, entry_vuln_ids, entry_mixed_cdf_group
                 n_agg_entries_total += nb_int32(agg_vuln_id_ja_offsets[agg_idx + 1] - agg_vuln_id_ja_offsets[agg_idx])
 
     item_map_ja_areaperil_ids = np.empty(n_unique_areaperils, dtype=areaperil_int)
-    item_map_ja_offsets = np.empty(n_unique_areaperils + 1, dtype=oasis_int)
+    item_map_ja_offsets = np.empty(n_unique_areaperils + 1, dtype=group_areaperil_int)
     item_map_ja_mixed_cdf_group_idxs = np.empty(n_entries, dtype=oasis_int)
-    item_map_ja_mixed_cdf_group_areaperil_idxs = np.empty(n_entries, dtype=oasis_int)
+    item_map_ja_mixed_cdf_group_areaperil_idxs = np.empty(n_entries, dtype=group_areaperil_int)
     mixed_cdf_group_areaperil_ja_areaperil_agg_vuln_idxs = np.full(n_mixed_cdf_group_areaperils, -1, dtype=oasis_int)
 
     # --- Hashmap for iterative vuln_id -> dense_index construction ---------------------------
@@ -717,7 +725,7 @@ def build_vuln_member_blocks(n_vulns, vuln_idx_to_cond_idx, areaperil_agg_vuln_i
         mixed_cdf_group_areaperil_ja_agg_blocks (np.array[oasis_int]): aggregate block per group
             areaperil, -1 when its vulnerability is not aggregate.
         mixed_cdf_groups (np.ndarray[mixed_cdf_group_dtype]): with 'vulnerability_idx' filled in.
-        mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per group, its group areaperils.
+        mixed_cdf_group_areaperil_ja_offsets (np.array[group_areaperil_int]): per group, its group areaperils.
 
     Returns:
         tuple: ``vuln_member_ja_offsets``, ``vuln_member_ja_rows`` (int32), ``vuln_member_ja_weights``

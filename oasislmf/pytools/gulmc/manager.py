@@ -622,12 +622,14 @@ def run(run_dir,
         # this event's group areaperils with hazard, and per group its run of them (see
         # reconstruct_coverages), with their groups and sort scratch: at most one per item map entry
         haz_group_areaperils = np.empty(n_item_map_entries, dtype=np.int64)
-        haz_group_areaperil_cells = np.empty(n_item_map_entries, dtype=np.int32)
+        # positions among the group areaperils, as wide as the structures were built with (group_areaperil_int)
+        position_dtype = item_map_ja_mixed_cdf_group_areaperil_idxs.dtype
+        haz_group_areaperil_cells = np.empty(n_item_map_entries, dtype=position_dtype)
         haz_group_areaperil_group_cells = np.empty(n_item_map_entries, dtype=np.int64)
         haz_sort_scratch = (np.empty(n_item_map_entries, dtype=np.int64), np.empty(n_item_map_entries, dtype=np.int64),
                             np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
-        mixed_cdf_group_haz_start = np.zeros(n_mixed_cdf_groups, dtype=np.int32)
-        mixed_cdf_group_haz_end = np.zeros(n_mixed_cdf_groups, dtype=np.int32)
+        mixed_cdf_group_haz_start = np.zeros(n_mixed_cdf_groups, dtype=position_dtype)
+        mixed_cdf_group_haz_end = np.zeros(n_mixed_cdf_groups, dtype=position_dtype)
         # per mixed cdf group, the event_tag of the last event it was reached in (0: none, the first
         # event's tag being 1), and the scratch reconstruct_coverages lists the groups reached in
         mixed_cdf_group_event_tag = np.zeros(n_mixed_cdf_groups, dtype=np.int64)
@@ -2259,7 +2261,7 @@ def compute_event_losses(compute_info,
           reconstruct_coverages, containing item_idx, rng_index and hazard_rng_index.
         items (np.ndarray): items table merged with correlation parameters.
         item_mixed_cdf_groups (np.array[int32]): per item, its mixed cdf group (see ``build_item_mixed_cdf_groups``).
-        mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of group
+        mixed_cdf_group_areaperil_ja_offsets (np.array[group_areaperil_int]): per mixed cdf group, its run of group
           areaperils, j-th for the group's j-th areaperil.
         mixed_cdf_group_is_direct (np.array[bool]): per mixed cdf group, whether it reads one areaperil
           directly, its cdf being that areaperil's own, rather than a blended areaperil.
@@ -2272,11 +2274,11 @@ def compute_event_losses(compute_info,
         event_rps (np.array[int32]): this event's return period per footprint number (dynamic footprint only).
         haz_group_areaperils (np.array[int64]): this event's group areaperils with hazard, ascending
           (see ``reconstruct_coverages``).
-        haz_group_areaperil_cells (np.array[int32]): the cell of each, whose cdf, the areaperil's own
+        haz_group_areaperil_cells (np.array[group_areaperil_int]): the cell of each, whose cdf, the areaperil's own
           under the group's vulnerability, is cached under the key ``n_mixed_cdf_groups + cell``.
-        mixed_cdf_group_haz_start (np.array[int32]): per mixed cdf group reached this event, the start
+        mixed_cdf_group_haz_start (np.array[group_areaperil_int]): per mixed cdf group reached this event, the start
           of its run in ``haz_group_areaperils``.
-        mixed_cdf_group_haz_end (np.array[int32]): per mixed cdf group reached this event, the end of
+        mixed_cdf_group_haz_end (np.array[group_areaperil_int]): per mixed cdf group reached this event, the end of
           its run in ``haz_group_areaperils``.
         blended_areaperil_ja_offsets (np.array[oasis_int]): per blended areaperil, its areaperils.
         blended_areaperil_ja_probabilities (np.array[float64]): probability the building is on
@@ -2723,14 +2725,14 @@ def reconstruct_coverages(compute_info,
           haz_arr_ptr[ap_i + 1] - haz_arr_ptr[ap_i] hazard intensity records. A count of 1 means the
           hazard is deterministic and no hazard rng row is needed.
         event_rps (np.array[int32]): per areaperil, its return period (dynamic only), same numbering.
-        item_map_ja_offsets (np.array[oasis_int]): item map CSR offsets (N_areaperil + 1).
+        item_map_ja_offsets (np.array[group_areaperil_int]): item map CSR offsets (N_areaperil + 1).
         item_map_ja_mixed_cdf_group_idxs (np.array[oasis_int]): mixed cdf group index per entry.
-        item_map_ja_mixed_cdf_group_areaperil_idxs (np.array[oasis_int]): group areaperil index per entry.
+        item_map_ja_mixed_cdf_group_areaperil_idxs (np.array[group_areaperil_int]): group areaperil index per entry.
         item_map_ja_cell_leads (np.array[oasis_int]): per entry, the offset from its areaperil's first
           entry of the first entry of its cell, the one that numbers the cell.
         items (np.ndarray): items table merged with correlation parameters, containing
           group_id, hazard_group_id, coverage_id, group_seq_id, hazard_group_seq_id, etc.
-        mixed_cdf_group_areaperil_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of group areaperils.
+        mixed_cdf_group_areaperil_ja_offsets (np.array[group_areaperil_int]): per mixed cdf group, its run of group areaperils.
         mixed_cdf_group_items_ja_offsets (np.array[oasis_int]): per mixed cdf group, its run of items.
         mixed_cdf_group_items_ja_item_idxs (np.array[oasis_int]): the items of each group, in item order.
         mixed_cdf_group_areaperil_ja_areaperil_idxs (np.array[oasis_int]): per group areaperil, the
@@ -2748,14 +2750,14 @@ def reconstruct_coverages(compute_info,
         haz_group_areaperils (np.array[int64]): written: this event's group areaperils with hazard,
           ascending, so each group's are a run in group order; their number is
           ``compute_info['n_haz_group_areaperils']``. Holds the previous event's on entry.
-        haz_group_areaperil_cells (np.array[int32]): written: the cell of each, numbered from 0 in the
+        haz_group_areaperil_cells (np.array[group_areaperil_int]): written: the cell of each, numbered from 0 in the
           order this event reaches them, ``compute_info['n_event_cells']`` of them. A cell is an
           (areaperil, vulnerability, intensity adjustment): the group areaperils of a cell read one cdf.
         haz_group_areaperil_group_cells (np.array[int64]): scratch: the cell and group of each, packed
           as ``cell << 32 | group`` to move with them as one sort payload.
         haz_sort_scratch (tuple): ``sort_codes`` scratch for the codes and that payload.
-        mixed_cdf_group_haz_start (np.array[int32]): written per group reached: the start of its run.
-        mixed_cdf_group_haz_end (np.array[int32]): written per group reached: the end of its run.
+        mixed_cdf_group_haz_start (np.array[group_areaperil_int]): written per group reached: the start of its run.
+        mixed_cdf_group_haz_end (np.array[group_areaperil_int]): written per group reached: the end of its run.
         coverages (numpy.array[coverage_type]): coverage data indexed by coverage_id. On entry,
           cur_items is non-zero only for the coverages in ``compute[:compute_info['coverage_n']]``
           (the previous event's), which are the only ones reset here.

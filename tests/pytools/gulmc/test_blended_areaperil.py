@@ -25,9 +25,11 @@ from oasislmf.pytools.common.event_stream import MEAN_IDX, STD_DEV_IDX
 from oasislmf.pytools.getmodel.common import FootprintHeader
 from oasislmf.pytools.converters.bintocsv.manager import bintocsv
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
+from oasislmf.pytools.gulmc import items as gulmc_items
 from oasislmf.pytools.gulmc import manager as gulmc_manager
+from oasislmf.pytools.gulmc.common import GROUP_AREAPERIL_INDEX_TYPE_ENV
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
-from oasislmf.pytools.gulmc.structure import create_gulmc_structure
+from oasislmf.pytools.gulmc.structure import STRUCTURE_DIR, create_gulmc_structure
 from oasislmf.utils.exceptions import OasisException
 from tests.pytools.utils import copy_test_model, read_gul_stream, set_coverage_buildings, write_correlations
 
@@ -522,6 +524,30 @@ def test_structures_built_by_the_cli_give_the_losses_of_a_fresh_build(tmp_path):
     subprocess.run(['gulmc', '--create-structures', f'-S{SAMPLES}', '--run-dir', str(prebuilt)], check=True)
     fresh = write_model(tmp_path / 'fresh', THREE_LOCATIONS, blend)
     pd.testing.assert_series_equal(gul_losses(prebuilt), gul_losses(fresh))
+
+
+def test_structures_built_with_wide_group_areaperil_positions_give_the_same_losses(tmp_path):
+    """OASIS_GROUP_AREAPERIL_INDEX_TYPE=i8 widens the positions among the group areaperils, nothing else: a run
+    reads them at the width its structures were built with, whatever its own environment says."""
+    blend = blend_rows([(3, A), (1, B)])
+    wide = write_model(tmp_path / 'wide', THREE_LOCATIONS, blend)
+    subprocess.run(['gulmc', '--create-structures', f'-S{SAMPLES}', '--run-dir', str(wide)], check=True,
+                   env={**os.environ, GROUP_AREAPERIL_INDEX_TYPE_ENV: 'i8'})
+    assert np.load(os.path.join(wide, 'input', STRUCTURE_DIR, 'item_map_ja_mixed_cdf_group_areaperil_idxs.npy'),
+                   mmap_mode='r').dtype == np.int64
+    fresh = write_model(tmp_path / 'fresh', THREE_LOCATIONS, blend)
+    pd.testing.assert_series_equal(gul_losses(wide), gul_losses(fresh))
+
+
+def test_more_group_areaperils_than_their_positions_hold_are_refused(monkeypatch):
+    """Past the width of group_areaperil_int the build stops, naming the variable that widens it, rather
+    than wrapping the offsets round to negative positions."""
+    monkeypatch.setattr(gulmc_items, 'group_areaperil_int', np.dtype('i1'))
+    groups = np.zeros(2, dtype=gulmc_items.mixed_cdf_group_dtype)
+    groups['blended_areaperil_idx'] = [0, 1]
+    blend_offsets = np.array([0, 100, 200], dtype=np.int32)  # two blends of 100 areaperils: 200 > 127
+    with pytest.raises(OasisException, match=GROUP_AREAPERIL_INDEX_TYPE_ENV):
+        gulmc_items.build_mixed_cdf_group_areaperils(groups, blend_offsets, np.arange(1, 201, dtype=np.uint32))
 
 
 def test_csv_and_parquet_summary_maps_place_buildings_alike(tmp_path):

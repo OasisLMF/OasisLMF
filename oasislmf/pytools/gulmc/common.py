@@ -1,3 +1,5 @@
+import os
+
 import numba as nb
 import numpy as np
 
@@ -12,6 +14,18 @@ DAMAGE_TYPE_DURATION = 3
 VALID_DAMAGE_TYPE = {DAMAGE_TYPE_DEFAULT, DAMAGE_TYPE_RELATIVE, DAMAGE_TYPE_ABSOLUTE, DAMAGE_TYPE_DURATION}
 
 ItemAdjustment = nb.from_dtype(item_adjustment_dtype)
+
+# The integer of a position among the group areaperils (a mixed cdf group's areaperils, see
+# build_mixed_cdf_group_areaperils): their offsets and the indexes into them, in the structures and
+# per event. A group areaperil is one per (group, distinct areaperil of its blend), so the count grows
+# with the groups times their blends' sizes, and can pass 2**31 for a model with large blended
+# areaperils. 'i8' allows that, for 4 more bytes per group areaperil in two structure arrays and one
+# array of each gulmc process. Signed: the event loop takes differences of these positions, and numba
+# types an unsigned 64-bit value combined with a signed one as a float.
+GROUP_AREAPERIL_INDEX_TYPE_ENV = 'OASIS_GROUP_AREAPERIL_INDEX_TYPE'
+group_areaperil_int = np.dtype(os.environ.get(GROUP_AREAPERIL_INDEX_TYPE_ENV, 'i4'))
+if group_areaperil_int not in (np.dtype('i4'), np.dtype('i8')):
+    raise ValueError(f"{GROUP_AREAPERIL_INDEX_TYPE_ENV} must be i4 or i8, not {group_areaperil_int}")
 
 items_data_type = nb.from_dtype(np.dtype([item_id[NAME_DTYPE_SLICE],
                                           ('damagecdf_i', oasis_int),

@@ -133,6 +133,14 @@ blended areaperil, `mixed_cdf_group_areaperil_ja_offsets[item_mixed_cdf_groups[i
 an item's j-th. A blended areaperil of K cells read by L items of one vulnerability therefore costs
 K entries, not K * L, both in the structure and in the per-event walk of `reconstruct_coverages`.
 
+The group areaperils number the groups times their blended areaperils' distinct areaperils, which a
+portfolio of many groups on large blended areaperils can take past 2^31. Positions among them are
+`group_areaperil_int` (`gulmc/common.py`): int32 unless the environment variable
+`OASIS_GROUP_AREAPERIL_INDEX_TYPE=i8` is set when the structures are built, which costs 4 more bytes per group
+areaperil in two structure arrays and in one array of each gulmc process. Without it, a build past
+2^31 stops with an error naming the variable. gulmc reads the positions at the width the structures
+were built with.
+
 An areaperil read directly is a **direct group** (`mixed_cdf_group_is_direct`): one areaperil of
 probability 1, whose cdf is the areaperil's own. Protection does not change that cdf, only whether
 an item counts it, so it is not in a direct group's key. Without blending every group is a direct
