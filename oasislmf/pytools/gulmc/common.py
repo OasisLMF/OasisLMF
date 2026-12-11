@@ -51,24 +51,33 @@ listed_sample_dtype = np.dtype([('code', np.int64), ('placement', np.int32)], al
 sample_value_dtype = np.dtype([('vuln', np.float64), ('haz', np.float64)], align=True)
 # - sample a sparse item keeps: its item code, and the damage bin a source of coverage dependency drew
 kept_sample_dtype = np.dtype([('code', np.int64), ('bin', np.int32)], align=True)
-# - listed (sparse) item: its row in items_event_data and its location; its run of its location's
-#   list [sample_start, sample_end), and the code of its first building's first sample within the
-#   location; where its base random values are read, at the slot plus the position (haz_slot only when
-#   it draws hazard); where the core writes the samples it keeps [kept_start, kept_end); and, for a
-#   dependent of coverage dependency, its source's row here, whose kept samples carry the bins it reads
-listed_item_dtype = np.dtype([('item_i', np.int64), ('location', np.int64), ('sample_start', np.int64),
-                              ('sample_end', np.int64), ('code_start', np.int64), ('vuln_slot', np.int64),
-                              ('haz_slot', np.int64), ('kept_start', np.int64), ('kept_end', np.int64),
-                              ('source', np.int64)], align=True)
-# - placement location, kept across events: its run of slots (its distinct blended areaperils), the
-#   event it was last found in, its list and the last code an item reaches, the draw stamp and first
-#   draw run that found it last, and the last position of the event's coverages it has an item in and
-#   the count of those items
-location_info_dtype = np.dtype([('slot_start', np.int64), ('slot_end', np.int64), ('stamp', np.int64),
-                                ('list_start', np.int64), ('list_end', np.int64), ('code_end', np.int64),
-                                ('run_stamp', np.int64), ('run_first', np.int64), ('last_position', np.int64),
-                                ('n_items', np.int64)],
-                               align=True)
+# - listed (sparse) item:
+listed_item_dtype = np.dtype([
+    ('item_i', np.int64),  # its row in items_event_data
+    ('location', np.int64),  # its location
+    ('sample_start', np.int64),  # its run of its location's list: [sample_start, sample_end)
+    ('sample_end', np.int64),
+    ('code_start', np.int64),  # the code of its first building's first sample within the location
+    ('vuln_slot', np.int64),  # where its base random values are read, at the slot plus the position
+    ('haz_slot', np.int64),  # the same for hazard, only when it draws hazard
+    ('kept_start', np.int64),  # where the core writes the samples it keeps: [kept_start, kept_end)
+    ('kept_end', np.int64),
+    ('source', np.int64),  # a dependent of coverage dependency: its source's row here, whose kept samples
+                           # carry the bins it reads
+], align=True)
+# - placement location, kept across events:
+location_info_dtype = np.dtype([
+    ('slot_start', np.int64),  # its run of slots, one per distinct blended areaperil: [slot_start, slot_end)
+    ('slot_end', np.int64),
+    ('stamp', np.int64),  # the event it was last found in
+    ('list_start', np.int64),  # its list of samples: [list_start, list_end)
+    ('list_end', np.int64),
+    ('code_end', np.int64),  # the last code an item reaches
+    ('run_stamp', np.int64),  # the draw stamp that found it last
+    ('run_first', np.int64),  # the first draw run that found it last
+    ('last_position', np.int64),  # the last position of the event's coverages it has an item in
+    ('n_items', np.int64),  # the count of those items
+], align=True)
 # - (location, blended areaperil) slot: its blend, the event it was last read in, and the group of an
 #   item reading it then, whose hazard list names the blend's areaperils with hazard
 location_slot_dtype = np.dtype([('blend', np.int64), ('stamp', np.int64), ('group', np.int64)], align=True)
