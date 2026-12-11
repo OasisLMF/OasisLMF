@@ -247,8 +247,9 @@ def get_corr_rval_norm(x_norm, y, y_is_norm, rho, x_min, norm_inv_cdf, inv_facto
     The item's own values ``y`` are uniforms, or already their normal quantiles when ``y_is_norm``
     (``fill_norm_row``), in which case only the combination's cdf is looked up.
     """
-    sqrt_rho = sqrt(rho)
-    sqrt_1_minus_rho = sqrt(1. - rho)
+    # as in get_corr_rval: numba types sqrt(rho) as rho's own float width; round explicitly so the pure-Python path matches
+    sqrt_rho = oasis_float_type(sqrt(rho))
+    sqrt_1_minus_rho = sqrt(1. - np.float64(rho))
     N = len(norm_inv_cdf)
 
     for i in range(Nsamples):
