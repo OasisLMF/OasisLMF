@@ -105,16 +105,18 @@ def unique_sorted(values):
     return values[is_first]
 
 
-def isin_sorted(values, test_values):
+def isin_sorted(values, test_values, sorted_unique=False):
     """``np.isin(values, test_values)`` by binary search over the sorted distinct ``test_values``.
 
-    For integer arrays; the result has the shape of ``values``.
+    For integer arrays; the result has the shape of ``values``. ``sorted_unique=True`` takes
+    ``test_values`` as already sorted and distinct, skipping their sort: for a caller testing
+    many arrays against the same large set.
 
     >>> isin_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 5]))
     array([ True, False, False,  True])
     """
     values = np.asarray(values)
-    test_values = unique_sorted(test_values)
+    test_values = np.asarray(test_values) if sorted_unique else unique_sorted(test_values)
     if test_values.shape[0] == 0:
         return np.zeros(values.shape, dtype=np.bool_)
     pos = np.searchsorted(test_values, values)

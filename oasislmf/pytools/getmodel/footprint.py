@@ -31,7 +31,7 @@ from .common import (
     SECTION_MERGE_OPTIONS, SECTION_MERGE_DEFAULT,
 )
 from oasislmf.pytools.common.data import (
-    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed, unique_sorted
+    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed, isin_sorted, unique_sorted
 )
 from oasislmf.pytools.getmodel.dynamic_footprint import (
     LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, bracket_rows, collapse, empty_distributions, interpolate_brackets,
@@ -1042,11 +1042,20 @@ class FootprintParquetDynamic(Footprint):
         section read so far, and at most doubles from one part to the next. An unpartitioned file is
         read in one part: each part would scan it whole.
 
+        Read through a discovered dataset (_hazard_case_dataset), a part is filtered to the portfolio's
+        areaperils after it is read, by binary search: pushed down to pyarrow, the filter builds a hash
+        set of every areaperil id on each read, seconds per part for millions of ids. A part's size
+        counts its rows before that filter, so the rows it drops are bounded too.
+
         Returns: (bool) False if the sink refused the columns or no section has hazard
         """
         partitions = self._section_partitions(hazard_case_filename)
         columns = self._columns(hazard_case_filename, SHARED_HAZARD_CASE_COLUMNS, partitions)
         dataset = self._hazard_case_dataset(partitions)
+        if dataset is None:
+            filters, areaperil_ids = self.areaperil_ids_filter, None
+        else:
+            filters, areaperil_ids = None, unique_sorted(np.asarray(self.areaperil_ids))
         sections = sorted(int(section) for section in self.location_sections)
         n_sections = len(sections) if partitions is None else self.hazard_case_first_part_sections
         n_read_sections = n_read_rows = 0
@@ -1054,11 +1063,16 @@ class FootprintParquetDynamic(Footprint):
         while i < len(sections):
             part = sections[i:i + n_sections]
             i += len(part)
-            df_hazard_case = self._read_sections(hazard_case_filename, part, partitions, filters=self.areaperil_ids_filter,
+            df_hazard_case = self._read_sections(hazard_case_filename, part, partitions, filters=filters,
                                                  columns=columns, dataset=dataset)
             n_read_sections += len(part)
             n_read_rows += len(df_hazard_case)
             n_sections = max(1, min(2 * n_sections, self.hazard_case_part_rows * n_read_sections // max(n_read_rows, 1)))
+            if areaperil_ids is not None and not df_hazard_case.empty:
+                df_hazard_case = df_hazard_case[isin_sorted(df_hazard_case['areaperil_id'].to_numpy(), areaperil_ids, sorted_unique=True)]
+                # a section left with none of the portfolio's areaperils is not at risk, as when the filter is pushed down
+                present = set(np.unique(df_hazard_case['section_id'].to_numpy())) if len(df_hazard_case) else set()
+                self._report_absent_sections(hazard_case_filename, set(part) - present)
             if df_hazard_case.empty:
                 continue
             if not sink.write(self._prepare_hazard_case(df_hazard_case)):
