@@ -9,7 +9,7 @@ import numpy as np
 from numba import njit
 from oasislmf.utils.ping import EventProgress
 
-from oasislmf.pytools.common.data import correlations_dtype, items_dtype
+from oasislmf.pytools.common.data import correlations_dtype, items_dtype, unique_sorted
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, check_packed_item_fits, check_packing_supported,
                                                   encode_sidx, max_emitted_blocks,
                                                   mv_write_item_header, write_mv_to_stream,
@@ -256,7 +256,7 @@ def run(run_dir, ignore_file_type, sample_size, loss_threshold, alloc_rule, debu
         cursor = 0
 
         # create the array to store the seeds
-        seeds = np.zeros(len(np.unique(items['group_id'])), dtype=items_dtype['group_id'])
+        seeds = np.zeros(len(unique_sorted(items['group_id'])), dtype=items_dtype['group_id'])
 
         # --- correlation setup from pre-computed structures --------------------
         do_correlation = bool(structures['do_correlation'])
@@ -303,9 +303,17 @@ def run(run_dir, ignore_file_type, sample_size, loss_threshold, alloc_rule, debu
         losses_buffer = np.zeros((sample_size + NUM_IDX + 1, max_items_per_coverage), dtype=oasis_float)
         # Per-building samples: the specials stay on losses_buffer, being building-independent.
         # write_losses reduces across items at a fixed building and then sums the buildings, so a
-        # coverage's every building has to be resident before any of it can be written.
-        building_losses = np.zeros((max(sample_size, 1), max_items_per_coverage, max_buildings),
-                                   dtype=oasis_float)
+        # coverage's every building has to be resident before any of it can be written: one run of
+        # N * S per item, at run_offsets, every code in order (run_code_starts -1). The other
+        # arrays are write_losses' scratch.
+        sample_losses = np.zeros(max(sample_size, 1) * max_items_per_coverage * max_buildings, dtype=oasis_float)
+        run_offsets = np.zeros(max_items_per_coverage, dtype=np.int64)
+        run_lengths = np.zeros(max_items_per_coverage, dtype=np.int64)
+        run_code_starts = np.full(max_items_per_coverage, -1, dtype=np.int64)
+        no_codes = np.zeros(0, dtype=np.int64)
+        item_cursor = np.zeros(max_items_per_coverage, dtype=np.int64)
+        item_values = np.zeros(max_items_per_coverage, dtype=oasis_float)
+        sample_acc = np.zeros(max(sample_size, 1), dtype=np.float64)
         # per item of the current coverage, the correlation between two of its buildings'
         # LOSSES -- 0 unless the item is summed and correlated, the only case that reads it
         loss_correlation_by_item = np.zeros(max_items_per_coverage, dtype=oasis_float)
@@ -373,7 +381,8 @@ def run(run_dir, ignore_file_type, sample_size, loss_threshold, alloc_rule, debu
                     last_processed_coverage_ids_idx, sample_size, recs, rec_idx_ptr,
                     damage_bins, loss_threshold, losses_buffer, alloc_rule, do_correlation, eps_ij, corr_data_by_item_id,
                     arr_min, arr_inv_factor, norm_inv_cdf, arr_min_cdf, arr_norm_factor, norm_cdf, z_unif, debug,
-                    building_losses, rndms_base,
+                    sample_losses, run_offsets, run_lengths, run_code_starts, no_codes,
+                    item_cursor, item_values, sample_acc, rndms_base,
                     seeds, lazy_draws, draw_scratch, perm_scratch,
                     loss_correlation_by_item, hermite_coeffs,
                     n_buildings_by_item_id, damage_correlation_by_item_id,
@@ -412,7 +421,8 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
                          last_processed_coverage_ids_idx, sample_size, recs, rec_idx_ptr, damage_bins,
                          loss_threshold, losses, alloc_rule, do_correlation, eps_ij, corr_data_by_item_id,
                          arr_min, arr_inv_factor, norm_inv_cdf, arr_min_cdf, arr_norm_factor, norm_cdf,
-                         z_unif, debug, building_losses, rndms_base,
+                         z_unif, debug, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                         item_cursor, item_values, sample_acc, rndms_base,
                          seeds, lazy_draws, draw_scratch, perm_scratch,
                          loss_correlation_by_item, hermite_coeffs,
                          n_buildings_by_item_id, damage_correlation_by_item_id,
@@ -448,8 +458,15 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
         z_unif (np.array[float]): reusable buffer for correlated random values.
         debug (bool): if True, for each random sample, print to the output stream the random value
           instead of the loss.
-        building_losses (numpy.array[oasis_float]): 3d (sample_size, max_items, max_buildings)
-          reusable buffer for the per-building samples.
+        sample_losses (numpy.array[oasis_float]): reusable buffer of the coverage's per-building
+          samples, one run of N * S per item (see write_losses).
+        run_offsets (numpy.array[int64]): per item of the coverage, where its run starts.
+        run_lengths (numpy.array[int64]): per item of the coverage, the length of its run.
+        run_code_starts (numpy.array[int64]): -1 for every item: a run holds every code in order.
+        codes (numpy.array[int64]): empty; no run lists its codes.
+        item_cursor (numpy.array[int64]): write_losses' scratch, one per item.
+        item_values (numpy.array[oasis_float]): write_losses' scratch, one per item.
+        sample_acc (numpy.array[float64]): write_losses' scratch of S.
         rndms_base (numpy.array[float64]): 2d (rng groups, sample_size) random values, one row
           per group. Empty when lazy_draws is set, where it is never read.
         seeds (numpy.array[int]): per rng group, the Philox key. Read only when lazy_draws is
@@ -490,8 +507,11 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
         if cursor + Nitem_ids * max_bytes_per_item > byte_mv.shape[0]:
             return cursor, last_processed_coverage_ids_idx
 
+        run_offset = 0
         for item_i in range(coverage['cur_items']):
             item = items[item_i]
+            run_offsets[item_i] = run_offset
+            run_lengths[item_i] = 0
             damagecdf_i = item['damagecdf_i']
             rng_index = item['rng_index']
             rec = recs[rec_idx_ptr[damagecdf_i]:rec_idx_ptr[damagecdf_i + 1]]
@@ -528,6 +548,8 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
                 # One block per building. An unpacked item is the N == 1 case, whose single block
                 # is the legacy draw byte-for-byte. The specials above are building-independent.
                 item_n_buildings = abs(n_buildings_by_item_id[item['item_id']])
+                run_lengths[item_i] = item_n_buildings * sample_size
+                run_offset += item_n_buildings * sample_size
 
                 for building_i in range(item_n_buildings):
                     if lazy_draws:
@@ -547,9 +569,10 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
                         )
                         rndms = z_unif
 
+                    building_start = run_offsets[item_i] + building_i * sample_size
                     if debug:
                         for sample_idx in range(1, sample_size + 1):
-                            building_losses[sample_idx - 1, item_i, building_i] = rndms[sample_idx - 1]
+                            sample_losses[building_start + sample_idx - 1] = rndms[sample_idx - 1]
                     else:
                         for sample_idx in range(1, sample_size + 1):
                             # cap `rval` to the maximum `prob_to` value (which should be 1.)
@@ -576,16 +599,16 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
                             )
 
                             if gul >= loss_threshold:
-                                building_losses[sample_idx - 1, item_i, building_i] = gul
+                                sample_losses[building_start + sample_idx - 1] = gul
                             else:
-                                building_losses[sample_idx - 1, item_i, building_i] = 0
+                                sample_losses[building_start + sample_idx - 1] = 0
 
+        n_items = items.shape[0]
         cursor = write_losses(
-            event_id, sample_size, loss_threshold, losses[:, :items.shape[0]],
-            building_losses[:, :items.shape[0], :], items['item_id'],
-            n_buildings_by_item_id[items['item_id']],
-            loss_correlation_by_item[:items.shape[0]],
-            alloc_rule, tiv, byte_mv, cursor)
+            event_id, sample_size, loss_threshold, losses[:, :n_items], items['item_id'],
+            n_buildings_by_item_id[items['item_id']], loss_correlation_by_item[:n_items], alloc_rule, tiv,
+            sample_losses, run_offsets[:n_items], run_lengths[:n_items], run_code_starts[:n_items], codes,
+            item_cursor, item_values, sample_acc, byte_mv, cursor)
 
         # register that another `coverage_id` has been processed
         last_processed_coverage_ids_idx += 1
@@ -610,28 +633,6 @@ def write_packed_building_specials(byte_mv, cursor, item_specials, b, sample_siz
     for special_idx in SPECIAL_SIDX:
         cursor = mv_write_sidx_loss(byte_mv, cursor, encode_sidx(b, special_idx, sample_size),
                                     item_specials[special_idx])
-    return cursor
-
-
-@njit(cache=True, fastmath=True)
-def write_packed_building_samples(byte_mv, cursor, b, sample_losses, sample_size, loss_threshold):
-    """Emit one building's random samples, those above the threshold.
-
-    Args:
-        byte_mv (numpy.ndarray): byte view of the output buffer.
-        cursor (int): index in byte_mv at which to start writing.
-        b (int): 1-based building index.
-        sample_losses (numpy.array[oasis_float]): this building's S sample losses.
-        sample_size (int): logical number of random samples per building (S).
-        loss_threshold (float): threshold above which random samples are written.
-
-    Returns:
-        int: updated cursor.
-    """
-    for sample_idx in range(1, sample_size + 1):
-        loss = sample_losses[sample_idx - 1]
-        if loss >= loss_threshold:
-            cursor = mv_write_sidx_loss(byte_mv, cursor, encode_sidx(b, sample_idx, sample_size), loss)
     return cursor
 
 
@@ -675,11 +676,156 @@ def write_summed_specials(byte_mv, cursor, item_specials, nb_buildings, loss_cor
     return cursor
 
 
+@njit(cache=True, inline='always')
+def run_code(run_code_starts, codes, item_j, k):
+    """The code ``(building - 1) * S + sample`` of entry ``k`` of an item's run of samples.
+
+    A run that lists its codes starts at ``run_code_starts[item_j]`` in ``codes``. One that holds
+    every code in order from ``c`` has ``-1 - c`` there instead: -1 for a run from the first
+    building, less for a run from a later one (a window of buildings, see gulmc).
+    """
+    start = run_code_starts[item_j]
+    return codes[start + k] if start >= 0 else -1 - start + k
+
+
 @njit(cache=True, fastmath=True)
-def write_losses(event_id, sample_size, loss_threshold, losses, building_losses,
-                 item_ids, n_buildings, loss_correlation, alloc_rule, tiv,
-                 byte_mv, cursor):
+def cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                    item_cursor, item_values):
+    """Cap a coverage's sample losses at its TIV, in place, across its items at each code (see write_losses).
+
+    The runs are merged by code: at each code, the items that have it, the others as 0. The specials
+    are capped separately, once.
+    """
+    n_items = run_offsets.shape[0]
+    # the items' values at one code, apply_alloc_rule's vector: sliced once here, not once per code
+    # (a view per code is a reference count pair per code)
+    values = item_values[:n_items]
+    for item_j in range(n_items):
+        item_cursor[item_j] = 0
+    while True:
+        code = -1
+        for item_j in range(n_items):
+            if item_cursor[item_j] < run_lengths[item_j]:
+                item_code = run_code(run_code_starts, codes, item_j, item_cursor[item_j])
+                if code < 0 or item_code < code:
+                    code = item_code
+        if code < 0:
+            break
+        for item_j in range(n_items):
+            values[item_j] = 0.
+            if (item_cursor[item_j] < run_lengths[item_j]
+                    and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
+                values[item_j] = sample_losses[run_offsets[item_j] + item_cursor[item_j]]
+        apply_alloc_rule(values, alloc_rule, tiv)
+        for item_j in range(n_items):
+            if (item_cursor[item_j] < run_lengths[item_j]
+                    and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
+                sample_losses[run_offsets[item_j] + item_cursor[item_j]] = values[item_j]
+                item_cursor[item_j] += 1
+
+
+@njit(cache=True, fastmath=True)
+def add_run(sample_acc, sample_size, sample_losses, run_offset, run_length, run_code_starts, codes, item_j):
+    """Add an item's run of sample losses into ``sample_acc``, per sample, in building order.
+
+    How an item summed at source gets its samples. A run is whole buildings, so a run holding
+    every code starts at a sample 1 whatever its first code.
+    """
+    if run_code_starts[item_j] < 0:
+        # every code in order: building after building, a contiguous add the compiler
+        # vectorises across the samples
+        # (a step of at least 1: with S = 0 the run is empty, but range refuses a 0 step)
+        for building_start in range(run_offset, run_offset + run_length, max(sample_size, 1)):
+            for sample_idx in range(sample_size):
+                sample_acc[sample_idx] += sample_losses[building_start + sample_idx]
+    else:
+        # the codes ascend, so the building is recomputed only when a code leaves it
+        building_code = 0
+        for k in range(run_length):
+            code = run_code(run_code_starts, codes, item_j, k)
+            if code - building_code >= sample_size:
+                building_code = (code // sample_size) * sample_size
+            sample_acc[code - building_code] += sample_losses[run_offset + k]
+
+
+@njit(cache=True, fastmath=True)
+def write_item(event_id, item_id, packed_item, item_specials, loss_correlation, sample_size, loss_threshold,
+               sample_losses, run_offset, run_length, run_code_starts, codes, item_j, sample_acc, byte_mv, cursor):
+    """Write one item of a coverage (see write_losses): its buildings separate, or summed, from ``sample_acc`` (add_run).
+
+    Returns:
+        int: updated cursor.
+    """
+    cursor = mv_write_item_header(byte_mv, cursor, event_id, item_id)
+    # Unpack the signed count into an unsigned bound and a flag. The raw value must never reach
+    # a range(), which would silently iterate zero times and drop the item's buildings.
+    nb_buildings = abs(packed_item)
+
+    if packed_item < 0:
+        # Every building's analytics, then every building's samples. A building's specials
+        # encode to local - NUM_SPECIAL_SIDX * (b - 1), so they ascend as b FALLS, and the
+        # samples ascend as b rises: the item comes out ascending end to end, which is what
+        # the loss stream requires and what lets a repeated sidx be caught by a comparison.
+        # The analytic values do not vary by building, so this only reorders writes.
+        for b in range(nb_buildings, 0, -1):
+            cursor = write_packed_building_specials(byte_mv, cursor, item_specials, b, sample_size)
+        if loss_threshold > 0:
+            # a sample the run does not list lost 0, below the threshold: only the run's count.
+            # The codes ascend, so the building is recomputed only when a code leaves it.
+            building_i = 0
+            building_code = 0
+            for k in range(run_length):
+                loss = sample_losses[run_offset + k]
+                if loss >= loss_threshold:
+                    code = run_code(run_code_starts, codes, item_j, k)
+                    if code - building_code >= sample_size:
+                        building_i = code // sample_size
+                        building_code = building_i * sample_size
+                    cursor = mv_write_sidx_loss(byte_mv, cursor,
+                                                encode_sidx(building_i + 1, code - building_code + 1, sample_size),
+                                                loss)
+        else:
+            # every sample is written: entry `code` of a run holding every code (an item kept
+            # separate is computed whole, never a window of its buildings), otherwise the run's
+            # entry for it or 0
+            every_code = run_code_starts[item_j] < 0
+            k = 0
+            for building_i in range(nb_buildings):
+                for sample_idx in range(sample_size):
+                    code = building_i * sample_size + sample_idx
+                    loss = 0.
+                    if every_code:
+                        if code < run_length:
+                            loss = sample_losses[run_offset + code]
+                    elif k < run_length and run_code(run_code_starts, codes, item_j, k) == code:
+                        loss = sample_losses[run_offset + k]
+                        k += 1
+                    if loss >= loss_threshold:
+                        cursor = mv_write_sidx_loss(byte_mv, cursor, encode_sidx(building_i + 1, sample_idx + 1, sample_size), loss)
+    else:
+        # summed at source: an ordinary unpacked item covering all its buildings, each sample
+        # the sum of its buildings', added in building order (add_run)
+        cursor = write_summed_specials(byte_mv, cursor, item_specials, nb_buildings, loss_correlation)
+        for sample_idx in range(1, sample_size + 1):
+            loss = sample_acc[sample_idx - 1]
+            if loss >= loss_threshold:
+                cursor = mv_write_sidx_loss(byte_mv, cursor, sample_idx, loss)
+
+    # one delimiter terminates the whole (multi-building) item
+    return mv_write_sidx_loss(byte_mv, cursor, 0, 0)  # item delimiter
+
+
+@njit(cache=True, fastmath=True)
+def write_losses(event_id, sample_size, loss_threshold, losses, item_ids, n_buildings, loss_correlation,
+                 alloc_rule, tiv, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                 item_cursor, item_values, sample_acc, byte_mv, cursor):
     """Write building-packed losses for one coverage to the output byte buffer.
+
+    Each item's sample losses are a run in ``sample_losses``, ordered by code ``(building - 1) *
+    S + sample`` (0-based building and sample). An item computed for every sample has every code
+    0 .. N * S - 1, implicit (``run_code_starts`` -1, see run_code). Any other lists its codes in
+    ``codes``: a code it does not list lost nothing. So an item of N buildings costs its run, not N * S, except
+    where the stream itself needs every sample (kept separate with no loss threshold).
 
     A single item multiplexes its N buildings into the sample dimension via ``encode_sidx``:
     one stream item (header + delimiter) carries, per building ``b`` (1-based), that building's
@@ -704,7 +850,9 @@ def write_losses(event_id, sample_size, loss_threshold, losses, building_losses,
     the cap applies within each building block rather than across the location — which is exactly
     what row disaggregation does, where each building is its own coverage. The building-independent
     specials are capped once across items. Blocks are capped before they are summed, so a
-    summed-at-source item comes out capped at ``n_buildings * tiv``, the location's TIV.
+    summed-at-source item comes out capped at ``n_buildings * tiv``, the location's TIV. The cap
+    runs across the items at each code any of them has, the runs being merged by code; an item
+    without the code takes part as a 0, which is what it lost there.
 
     Args:
         event_id (int32): event id.
@@ -712,10 +860,6 @@ def write_losses(event_id, sample_size, loss_threshold, losses, building_losses,
         loss_threshold (float): threshold above which random samples are written.
         losses (numpy.array[oasis_float]): 2d (S + NUM_IDX + 1, max_items) buffer; only the
           special rows (negative sidx) are read here.
-        building_losses (numpy.array[oasis_float]): 3d (S, max_items, max_buildings) buffer of
-          per-building random sample losses. Only the first ``n_buildings[item_j]`` slots of each
-          item are read as written; the rest are zeroed here before the alloc-rule passes, so a
-          caller need not clear the buffer between coverages.
         item_ids (numpy.array): item ids for the coverage being written.
         n_buildings (numpy.array[int]): per item in ``item_ids``, the SIGNED building count. The
             magnitude is how many buildings the item carries; a negative sign means they must be
@@ -728,74 +872,34 @@ def write_losses(event_id, sample_size, loss_threshold, losses, building_losses,
             combine its buildings' variances.
         alloc_rule (int): back-allocation rule, deciding how the per-coverage TIV cap applies.
         tiv (oasis_float): the coverage's total insured value, per building.
+        sample_losses (numpy.array[oasis_float]): the items' runs of sample losses; capped in place.
+        run_offsets (numpy.array[int64]): per item, where its run starts in ``sample_losses``.
+        run_lengths (numpy.array[int64]): per item, the length of its run.
+        run_code_starts (numpy.array[int64]): per item, where its run's codes start in ``codes``,
+          or -1 when its run holds every code in order (see run_code).
+        codes (numpy.array[int64]): the codes of the runs that list theirs, ascending per run.
+        item_cursor (numpy.array[int64]): scratch, one per item.
+        item_values (numpy.array[oasis_float]): scratch, one per item.
+        sample_acc (numpy.array[float64]): scratch of S, a summed item's samples.
         byte_mv (numpy.ndarray): byte view of the output buffer.
         cursor (int): index in byte_mv at which to start writing.
 
     Returns:
         int: updated cursor.
     """
-    # n_buildings is SIGNED. Take the magnitude for anything used as a bound: comparing the raw
-    # value would leave max_buildings_coverage at 0 for the keep-separate items, and ranging
-    # over it would index building_losses negatively.
-    max_buildings_coverage = 0
-    for item_j in range(item_ids.shape[0]):
-        nb_buildings = abs(n_buildings[item_j])
-        if nb_buildings > max_buildings_coverage:
-            max_buildings_coverage = nb_buildings
-
-    # The alloc-rule passes below work across items at a fixed building index, so a slot no item
-    # on this coverage wrote must read 0 rather than whatever a previous coverage left in the
-    # reused buffer. Done here rather than in each compute loop because both bounds are known
-    # here: n_buildings per item, and max_buildings_coverage, past which nothing is read at all.
-    if alloc_rule != 0:
-        for item_j in range(item_ids.shape[0]):
-            nb_buildings = abs(n_buildings[item_j])
-            for b in range(nb_buildings, max_buildings_coverage):
-                for sample_idx in range(sample_size):
-                    building_losses[sample_idx, item_j, b] = 0
-
-    # The cap runs across the items at one (sample, building), which is why every building of the
-    # coverage has to be resident before any of it is written.
+    n_items = item_ids.shape[0]
     if alloc_rule != 0:
         for special in (TIV_IDX, MAX_LOSS_IDX, MEAN_IDX):
             apply_alloc_rule(losses[special], alloc_rule, tiv)
-        for b in range(max_buildings_coverage):
+        cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, run_code_starts, codes,
+                        item_cursor, item_values)
+    for item_j in range(n_items):
+        if n_buildings[item_j] >= 0:
             for sample_idx in range(sample_size):
-                apply_alloc_rule(building_losses[sample_idx, :, b], alloc_rule, tiv)
-
-    for item_j in range(item_ids.shape[0]):
-        cursor = mv_write_item_header(byte_mv, cursor, event_id, item_ids[item_j])
-        # Unpack the signed count into an unsigned bound and a flag. The raw value must never reach
-        # a range(), which would silently iterate zero times and drop the item's buildings.
-        packed_item = n_buildings[item_j]
-        nb_buildings = abs(packed_item)
-        keep_separate = packed_item < 0
-
-        if keep_separate:
-            # Every building's analytics, then every building's samples. A building's specials
-            # encode to local - NUM_SPECIAL_SIDX * (b - 1), so they ascend as b FALLS, and the
-            # samples ascend as b rises: the item comes out ascending end to end, which is what
-            # the loss stream requires and what lets a repeated sidx be caught by a comparison.
-            # The analytic values do not vary by building, so this only reorders writes.
-            for b in range(nb_buildings, 0, -1):
-                cursor = write_packed_building_specials(byte_mv, cursor, losses[:, item_j], b,
-                                                        sample_size)
-            for b in range(1, nb_buildings + 1):
-                cursor = write_packed_building_samples(byte_mv, cursor, b,
-                                                       building_losses[:, item_j, b - 1],
-                                                       sample_size, loss_threshold)
-        else:
-            # summed at source: an ordinary unpacked item covering all its buildings
-            cursor = write_summed_specials(byte_mv, cursor, losses[:, item_j], nb_buildings,
-                                           loss_correlation[item_j])
-            for sample_idx in range(1, sample_size + 1):
-                loss = 0.
-                for b in range(nb_buildings):
-                    loss += building_losses[sample_idx - 1, item_j, b]
-                if loss >= loss_threshold:
-                    cursor = mv_write_sidx_loss(byte_mv, cursor, sample_idx, loss)
-
-        # one delimiter terminates the whole (multi-building) item
-        cursor = mv_write_sidx_loss(byte_mv, cursor, 0, 0)  # item delimiter
-
+                sample_acc[sample_idx] = 0.
+            add_run(sample_acc, sample_size, sample_losses, run_offsets[item_j], run_lengths[item_j],
+                    run_code_starts, codes, item_j)
+        cursor = write_item(event_id, item_ids[item_j], n_buildings[item_j], losses[:, item_j], loss_correlation[item_j],
+                            sample_size, loss_threshold, sample_losses, run_offsets[item_j], run_lengths[item_j],
+                            run_code_starts, codes, item_j, sample_acc, byte_mv, cursor)
     return cursor

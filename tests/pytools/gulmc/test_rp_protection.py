@@ -1,717 +1,110 @@
 """
-Tests for the return period (RP) protection feature in the dynamic footprint model.
+Return period protection with a dynamic footprint, end to end.
 
-The RP protection feature zeroes out losses for an item when the event's effective
-return period is below the item's RP protection threshold (item_adjustments.csv).
+An item whose ``return_period`` in item_adjustments.csv exceeds the event's return period at its
+areaperil loses nothing in that event: neither its samples nor its analytic values (mean, standard
+deviation, maximum loss). At or below the event's return period, or with no protection (0), it
+loses as usual. A dependent of coverage dependency is protected by its own return period, and a
+protected source passes "no damage" to its dependents.
 
-Three levels of coverage:
-  1. process_areaperils_in_footprint  – areaperil_to_event_rp is built correctly
-  2. reconstruct_coverages            – event_rp is stored in items_event_data
-  3. compute_event_losses             – losses are zeroed when event_rp < item_rp
+The model is ``write_model`` + ``make_dynamic`` (test_blended_areaperil): every event reaches
+areaperil A at a return period of 20 and areaperil B at 200, at damaging intensities.
 """
-import numpy as np
+import pandas as pd
 import pytest
 
-from oasislmf.pytools.common.data import areaperil_int, oasis_float, oasis_int, damagebin_dtype
-from oasislmf.pytools.common.event_stream import MAX_LOSS_IDX, MEAN_IDX
-from oasislmf.pytools.common.id_index import build as id_index_build
-from oasislmf.pytools.getmodel.common import EventDynamic
-from oasislmf.pytools.gulmc.common import (
-    items_MC_data_type, coverage_type, haz_arr_type, gulmc_compute_info_type, NormInversionParameters,
-    agg_vuln_idx_weight_dtype,
-)
-from oasislmf.pytools.gul.core import HERMITE_TERMS
-from oasislmf.pytools.gulmc.manager import process_areaperils_in_footprint, compute_event_losses, CDF_CACHE_EMPTY
-from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
+from oasislmf.pytools.common.event_stream import MAX_LOSS_IDX, MEAN_IDX, STD_DEV_IDX
+from oasislmf.pytools.gulmc.manager import run as run_gulmc
+from tests.pytools.gulmc.test_blended_areaperil import A, B, make_dynamic, write_model, with_conditional_dependency
+from tests.pytools.utils import read_gul_stream
+
+EVENT_RP_AT_A = 20
+EVENT_RP_AT_B = 200
+SAMPLES = 10
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+def protected_model(run_dir, items, protection, uncertain_hazard=False, dependent_to_source=None):
+    """A dynamic footprint model of ``items`` (item_id, coverage_id, areaperil_id, location, building_id),
+    each protected to ``protection[item_id]`` (0: none).
 
-PERIL_ID = np.int32(1)
-AREAPERIL_ID = np.uint32(10)
-VULN_ID = np.int32(1)
-COVERAGE_ID = np.uint32(1)
-EVENT_ID = np.int32(1)
-TIV = np.float64(1000.0)
-
-# A single hazard footprint entry: intensity=100, probability=1.0
-HAZ_INTENSITY = np.int32(100)
-HAZ_BIN_ID = np.int32(1)
-
-# RP values used in tests
-ITEM_RP_PROTECTION = np.int32(25)   # item's protection threshold
-EVENT_RP_BELOW = np.int32(12)       # event RP below threshold → zero loss
-EVENT_RP_ABOVE = np.int32(50)       # event RP at or above threshold → normal loss
-
-
-def _make_event_footprint(areaperil_id=AREAPERIL_ID, return_period=EVENT_RP_BELOW,
-                          intensity=HAZ_INTENSITY, probability=1.0):
-    """Build a minimal EventDynamic footprint array (1 record per areaperil)."""
-    ev = np.zeros(1, dtype=EventDynamic)
-    ev[0]['areaperil_id'] = areaperil_id
-    ev[0]['return_period'] = return_period
-    ev[0]['intensity'] = intensity
-    ev[0]['intensity_bin_id'] = HAZ_BIN_ID
-    ev[0]['probability'] = probability
-    return ev
-
-
-def _make_present_areaperils(*areaperil_ids):
-    """Build an id_index for the given areaperil_ids."""
-    keys = np.array(sorted(areaperil_ids), dtype=areaperil_int)
-    return id_index_build(keys)
-
-
-def _make_items_array(intensity_adjustment=0, return_period=0):
+    With ``uncertain_hazard`` every event reaches each areaperil with two intensities of equal
+    probability at its return period, so an item's areaperil has several footprint records.
     """
-    Build the fully-merged items structured array that compute_event_losses expects.
-
-    Includes all fields added by the successive join_by calls in run():
-      items_dtype + correlations + vulnerability_idx + dynamic footprint fields
-      + group_seq_id + hazard_group_seq_id
-    """
-    full_dtype = np.dtype([
-        ('item_id', np.int32),
-        ('coverage_id', np.uint32),
-        ('areaperil_id', np.uint32),
-        ('vulnerability_id', np.int32),
-        ('group_id', np.uint32),
-        ('peril_correlation_group', np.int32),
-        ('damage_correlation_value', np.float32),
-        ('hazard_group_id', np.int32),
-        ('hazard_correlation_value', np.float32),
-        ('vulnerability_idx', oasis_int),
-        ('areaperil_agg_vuln_idx', oasis_int),
-        ('intensity_adjustment', np.int32),
-        ('return_period', np.int32),
-        ('peril_id', np.int32),
-        ('group_seq_id', np.int32),
-        ('hazard_group_seq_id', np.int32),
-    ])
-    items = np.zeros(1, dtype=full_dtype)
-    items[0]['item_id'] = 1
-    items[0]['coverage_id'] = COVERAGE_ID
-    items[0]['areaperil_id'] = AREAPERIL_ID
-    items[0]['vulnerability_id'] = VULN_ID
-    items[0]['group_id'] = 1
-    items[0]['vulnerability_idx'] = 0
-    items[0]['areaperil_agg_vuln_idx'] = -1
-    items[0]['peril_id'] = PERIL_ID
-    items[0]['intensity_adjustment'] = intensity_adjustment
-    items[0]['return_period'] = return_period
-    items[0]['group_seq_id'] = 0
-    items[0]['hazard_group_seq_id'] = 0
-    return items
-
-
-def _make_compute_event_losses_args(event_rp, item_rp, item_intensity_adjustment=0,
-                                    sample_size=0, n_haz_records=1, dependent=False):
-    """
-    Build the full argument set for a single-item, single-coverage call to
-    compute_event_losses. Defaults give sample_size=0 and effective_damageability=True.
-
-    Args:
-        event_rp (int): the event's effective return period for the item's areaperil.
-        item_rp (int): the item's RP protection threshold (0 = unprotected).
-        item_intensity_adjustment (int): dynamic-footprint intensity shift.
-        sample_size (int): number of samples; > 0 switches to full Monte Carlo
-          (effective_damageability=False) with deterministic spread-out random values.
-        n_haz_records (int): number of footprint hazard records for the item's areaperil.
-          More than one takes the multi-hazard-bin path.
-        dependent (bool): make the coverage a coverage-dependency dependent at depth 1, driven
-          by a fully damaged source held on the depth-0 stacks via an identity conditional matrix.
-
-    Returns (args_tuple, losses_array) where losses_array is the buffer
-    that will be written by the function.
-    """
-    Ndamage_bins = 2
-    Nintensity_bins = 1
-
-    # --- compute_info ---
-    compute_info = np.zeros(1, dtype=gulmc_compute_info_type)[0]
-    compute_info['event_id'] = EVENT_ID
-    compute_info['Ndamage_bins_max'] = Ndamage_bins
-    compute_info['loss_threshold'] = 0.0
-    compute_info['alloc_rule'] = 0
-    compute_info['effective_damageability'] = 0 if sample_size > 0 else 1
-    compute_info['do_coverage_dependency'] = 1 if dependent else 0
-    compute_info['do_correlation'] = 0
-    compute_info['do_haz_correlation'] = 0
-    compute_info['debug'] = 0
-    # byte buffer: generous upper bound
-    compute_info['max_bytes_per_item'] = 2048
-    compute_info['cursor'] = 0
-    compute_info['coverage_i'] = 0
-    compute_info['coverage_n'] = 1
-
-    # --- coverages ---
-    coverages = np.zeros(2, dtype=coverage_type)  # index 0 unused; 1 is our coverage
-    coverages[COVERAGE_ID]['tiv'] = TIV
-    coverages[COVERAGE_ID]['max_items'] = 1
-    coverages[COVERAGE_ID]['start_items'] = 0
-    coverages[COVERAGE_ID]['cur_items'] = 1
-
-    # coverage_ids (compute) array – contains the one coverage to process
-    coverage_ids = np.array([COVERAGE_ID], dtype=np.uint32)
-
-    # --- items_event_data ---
-    items_event_data = np.zeros(1, dtype=items_MC_data_type)
-    items_event_data[0]['item_id'] = 1
-    items_event_data[0]['item_idx'] = 0       # index into items array
-    items_event_data[0]['haz_arr_i'] = 0      # index into haz_arr_ptr
-    items_event_data[0]['rng_index'] = 0
-    items_event_data[0]['hazard_rng_index'] = 0
-    items_event_data[0]['intensity_adjustment'] = item_intensity_adjustment
-    items_event_data[0]['return_period'] = item_rp
-    items_event_data[0]['event_rp'] = event_rp
-    items_event_data[0]['eff_cdf_id'] = 0
-    items_event_data[0]['packed_buildings'] = 1   # one building: the unpacked identity
-
-    # --- items ---
-    items = _make_items_array(intensity_adjustment=item_intensity_adjustment, return_period=item_rp)
-
-    # --- haz_pdf: n_haz_records entries (intensity=100), probability split evenly ---
-    haz_pdf = np.zeros(n_haz_records, dtype=haz_arr_type)
-    haz_pdf['probability'] = 1.0 / n_haz_records
-    haz_pdf['intensity_bin_id'] = HAZ_BIN_ID
-    haz_pdf['intensity'] = HAZ_INTENSITY
-
-    haz_arr_ptr = np.array([0, n_haz_records], dtype=np.int64)
-
-    # --- vulnerability array: shape (1, Ndamage_bins, Nintensity_bins) ---
-    # All probability in damage bin 1 (index 1) → always max damage
-    vuln_array = np.zeros((1, Ndamage_bins, Nintensity_bins), dtype=oasis_float)
-    vuln_array[0, 1, 0] = 1.0  # P(damage bin index 1) = 1.0 at intensity bin 0
-    # coverage dependency: an identity conditional matrix (source damage bin k -> dependent bin k)
-    # and the item's vuln marked conditional; otherwise no conditional vulns and all vulns normal.
-    if dependent:
-        conditional_vuln_array = np.zeros((1, Ndamage_bins, Ndamage_bins), dtype=oasis_float)
-        for damage_bin_i in range(Ndamage_bins):
-            conditional_vuln_array[0, damage_bin_i, damage_bin_i] = 1.0
-        vuln_idx_to_cond_idx = np.zeros(vuln_array.shape[0], dtype=np.int64)
-    else:
-        conditional_vuln_array = np.zeros((0, Ndamage_bins, Ndamage_bins), dtype=oasis_float)
-        vuln_idx_to_cond_idx = np.full(vuln_array.shape[0], -1, dtype=np.int64)
-
-    # --- damage_bins ---
-    damage_bins = np.zeros(Ndamage_bins, dtype=damagebin_dtype)
-    damage_bins[0]['bin_from'] = 0.0
-    damage_bins[0]['bin_to'] = 0.5
-    damage_bins[0]['interpolation'] = 0.25
-    damage_bins[0]['damage_type'] = 0
-    damage_bins[1]['bin_from'] = 0.5
-    damage_bins[1]['bin_to'] = 1.0
-    damage_bins[1]['interpolation'] = 0.75
-    damage_bins[1]['damage_type'] = 0
-
-    # --- CDF cache (power-of-two sized, array-based) ---
-    Nvulns_cached = 16  # power of two
-    cdf_cache_mask = np.int64(Nvulns_cached - 1)
-    cdf_cache_tag = np.full(1, CDF_CACHE_EMPTY, dtype=np.int64)  # 1 triplet
-    cdf_cache_nbins = np.zeros(Nvulns_cached, dtype=np.int32)
-    cached_vuln_cdfs = np.zeros((Nvulns_cached, Ndamage_bins), dtype=oasis_float)
-
-    # --- aggregate vulnerability CRS arrays (empty – no aggregate vulns) ---
-    areaperil_agg_vuln_idx_ja_data = np.empty(0, dtype=agg_vuln_idx_weight_dtype)
-    areaperil_agg_vuln_idx_ja_offsets = np.zeros(1, dtype=oasis_int)  # single sentinel: [0]
-
-    # --- losses buffer ---
-    losses = np.zeros((sample_size + 6, 1), dtype=oasis_float)  # 6 = NUM_IDX + 1
-
-    # --- random arrays (stubs when sample_size=0; a deterministic spread otherwise) ---
-    # one row of S per rng group, which is also a packed item's first building; the seeds and
-    # scratch below are allocated but never read, nothing here being packed
-    _S = max(sample_size, 1)
-    vuln_rndms_base = np.zeros((1, _S), dtype=np.float64)
-    haz_rndms_base = np.zeros((1, _S), dtype=np.float64)
-    vuln_seeds = np.zeros(8, dtype=np.int64)
-    haz_seeds = np.zeros(8, dtype=np.int64)
-    vuln_draw_scratch = np.zeros(_S, dtype=np.float64)
-    haz_draw_scratch = np.zeros(_S, dtype=np.float64)
-    perm_scratch = np.zeros(_S, dtype=np.float64)
-    if sample_size > 0:
-        vuln_rndms_base[0, :] = np.linspace(0.05, 0.95, sample_size)
-        haz_rndms_base[0, :] = np.linspace(0.05, 0.95, sample_size)
-    vuln_adj = np.ones(1, dtype=oasis_float)      # no per-vulnerability adjustment
-    haz_eps_ij = np.zeros((1, max(sample_size, 1)), dtype=np.float64)
-    damage_eps_ij = np.zeros((1, max(sample_size, 1)), dtype=np.float64)
-
-    # NormInversionParameters (unused when do_correlation=False)
-    norm_inv_parameters = np.zeros(1, dtype=NormInversionParameters)[0]
-    norm_inv_cdf = np.zeros(1, dtype=np.float64)
-    norm_cdf = np.zeros(1, dtype=np.float64)
-    vuln_z_unif = np.zeros(max(sample_size, 1), dtype=np.float64)
-    haz_z_unif = np.zeros(max(sample_size, 1), dtype=np.float64)
-
-    # --- output byte buffer ---
-    byte_mv = np.zeros(PIPE_CAPACITY * 2, dtype='b')
-
-    # --- intensity bin lookup arrays: peril_ids and 2D bins ---
-    intensity_bin_peril_ids = np.array([PERIL_ID], dtype=np.int32)
-    intensity_bins = np.zeros((1, int(HAZ_INTENSITY) + 1), dtype=np.int32)
-    intensity_bins[0, HAZ_INTENSITY] = HAZ_BIN_ID
-
-    dynamic_footprint = True  # truthy, enables dynamic footprint path
-
-    # one block per building; a single building here, so this is the unpacked N == 1 case
-    building_losses = np.zeros((max(sample_size, 1), losses.shape[1], 1), dtype=oasis_float)
-    # float64 to match the precision write_losses accumulates a summed item at
-    # only a summed, correlated item reads these; the RP path never does
-    loss_correlation_by_item = np.zeros(losses.shape[1], dtype=oasis_float)
-    hermite_coeffs = np.zeros(HERMITE_TERMS, dtype=np.float64)
-
-    # coverage dependency: depth 1 with a fully damaged source on the depth-0 stacks when
-    # `dependent`, otherwise depth 0 (all roots) with unused single-depth stacks.
-    Ndepths = 2 if dependent else 1
-    compute_depth = np.full(len(coverage_ids), 1 if dependent else 0, dtype=np.int32)
-    # per coverage_id, whether anything below reads its sampled bins. This harness exists to
-    # exercise the source stacks, so the coverage is treated as having dependents; whether the
-    # stacks are actually touched is then decided by do_coverage_dependency alone.
-    coverage_has_dependents = np.ones(len(coverages), dtype=np.int8)
-    source_damage_bin_stack = np.zeros((Ndepths, 1, max(sample_size, 1)), dtype=np.int32)
-    source_eff_damage_cdf_stack = np.zeros((Ndepths, 1, Ndamage_bins), dtype=oasis_float)
-    source_eff_damage_cdf_len_stack = np.zeros((Ndepths, 1), dtype=np.int64)
-    if dependent:
-        # source's effective damage cdf [0, 1]: all mass in the last damage bin (full damage)
-        source_eff_damage_cdf_stack[0, 0, Ndamage_bins - 1] = 1.
-        source_eff_damage_cdf_len_stack[0, 0] = Ndamage_bins
-        source_damage_bin_stack[0, 0, :] = Ndamage_bins - 1
-
-    args = (
-        compute_info, coverages, coverage_ids, items_event_data, items,
-        sample_size, haz_pdf, haz_arr_ptr, vuln_array, conditional_vuln_array, vuln_idx_to_cond_idx, damage_bins,
-        cdf_cache_tag, cdf_cache_nbins, cdf_cache_mask, cached_vuln_cdfs,
-        areaperil_agg_vuln_idx_ja_offsets, areaperil_agg_vuln_idx_ja_data,
-        losses, vuln_adj,
-        haz_eps_ij, damage_eps_ij,
-        norm_inv_parameters, norm_inv_cdf, norm_cdf, vuln_z_unif, haz_z_unif,
-        byte_mv, dynamic_footprint, intensity_bin_peril_ids, intensity_bins,
-        building_losses, loss_correlation_by_item, hermite_coeffs,
-        vuln_rndms_base, haz_rndms_base,
-        vuln_seeds, haz_seeds, vuln_draw_scratch, haz_draw_scratch, perm_scratch,
-        coverage_has_dependents, compute_depth, source_damage_bin_stack, source_eff_damage_cdf_stack,
-        source_eff_damage_cdf_len_stack,
-    )
-    return args, losses, building_losses
-
-
-# ---------------------------------------------------------------------------
-# Tests: process_areaperils_in_footprint
-# ---------------------------------------------------------------------------
-
-def _make_fp_buffers(n):
-    """Pre-allocate reusable per-event footprint buffers for n areaperils.
-    The first buffer holds dense areaperil indices (uint32), not raw IDs."""
-    return (
-        np.empty(n, dtype=np.uint32),
-        np.empty(n, dtype=np.int32),
-        np.empty(n + 1, dtype=np.int64),
-    )
-
-
-def test_process_areaperils_builds_event_rp_dict():
-    """event_rps array is populated from EventDynamic return_period values."""
-    ev = np.zeros(2, dtype=EventDynamic)
-    ev[0]['areaperil_id'] = 1
-    ev[0]['return_period'] = 20
-    ev[0]['probability'] = 1.0
-    ev[0]['intensity_bin_id'] = 1
-    ev[0]['intensity'] = 100
-    ev[1]['areaperil_id'] = 2
-    ev[1]['return_period'] = 50
-    ev[1]['probability'] = 1.0
-    ev[1]['intensity_bin_id'] = 2
-    ev[1]['intensity'] = 200
-
-    present = _make_present_areaperils(1, 2)
-    fp_ap_inds, fp_event_rps, fp_haz_arr_ptr = _make_fp_buffers(2)
-    N, _ = process_areaperils_in_footprint(ev, present, True, fp_ap_inds, fp_event_rps, fp_haz_arr_ptr)
-
-    assert N == 2
-    assert int(fp_event_rps[0]) == 20
-    assert int(fp_event_rps[1]) == 50
-
-
-def test_process_areaperils_event_rp_empty_when_non_dynamic():
-    """No areaperils with event_rp are populated for non-dynamic footprints (dynamic_footprint=None)."""
-    ev = np.zeros(1, dtype=EventDynamic)
-    ev[0]['areaperil_id'] = 1
-    ev[0]['return_period'] = 30
-    ev[0]['probability'] = 1.0
-    ev[0]['intensity_bin_id'] = 1
-    ev[0]['intensity'] = 0
-
-    present = _make_present_areaperils(1)
-    fp_ap_inds, fp_event_rps, fp_haz_arr_ptr = _make_fp_buffers(1)
-    N, _ = process_areaperils_in_footprint(ev, present, None, fp_ap_inds, fp_event_rps, fp_haz_arr_ptr)
-
-    # event_rps is not written for non-dynamic, N tells us how many areaperils were found
-    assert N == 1
-
-
-def test_process_areaperils_excludes_absent_areaperil():
-    """Areaperils not in present_areaperils are excluded."""
-    ev = np.zeros(2, dtype=EventDynamic)
-    ev[0]['areaperil_id'] = 1
-    ev[0]['return_period'] = 20
-    ev[0]['probability'] = 1.0
-    ev[0]['intensity_bin_id'] = 1
-    ev[0]['intensity'] = 100
-    ev[1]['areaperil_id'] = 2  # NOT in present
-    ev[1]['return_period'] = 50
-    ev[1]['probability'] = 1.0
-    ev[1]['intensity_bin_id'] = 2
-    ev[1]['intensity'] = 200
-
-    present = _make_present_areaperils(1)  # only areaperil 1
-    fp_ap_inds, fp_event_rps, fp_haz_arr_ptr = _make_fp_buffers(2)
-    N, _ = process_areaperils_in_footprint(ev, present, True, fp_ap_inds, fp_event_rps, fp_haz_arr_ptr)
-
-    assert N == 1
-    # AP 1 in an id_index built from [1] has dense index 0
-    assert fp_ap_inds[0] == 0
-
-
-def test_process_areaperils_multi_bin_areaperil_uses_first_record_rp():
-    """When an areaperil has multiple probability records, the RP is taken from the first record."""
-    ev = np.zeros(3, dtype=EventDynamic)
-    # areaperil 1 has 2 records (different intensity bins, same RP)
-    ev[0]['areaperil_id'] = 1
-    ev[0]['return_period'] = 25
-    ev[0]['probability'] = 0.6
-    ev[0]['intensity_bin_id'] = 1
-    ev[0]['intensity'] = 80
-    ev[1]['areaperil_id'] = 1
-    ev[1]['return_period'] = 25
-    ev[1]['probability'] = 0.4
-    ev[1]['intensity_bin_id'] = 2
-    ev[1]['intensity'] = 120
-    # areaperil 2 has 1 record
-    ev[2]['areaperil_id'] = 2
-    ev[2]['return_period'] = 100
-    ev[2]['probability'] = 1.0
-    ev[2]['intensity_bin_id'] = 3
-    ev[2]['intensity'] = 200
-
-    present = _make_present_areaperils(1, 2)
-    fp_ap_inds, fp_event_rps, fp_haz_arr_ptr = _make_fp_buffers(2)
-    N, haz_pdf = process_areaperils_in_footprint(ev, present, True, fp_ap_inds, fp_event_rps, fp_haz_arr_ptr)
-
-    assert N == 2
-    assert int(fp_event_rps[0]) == 25
-    assert int(fp_event_rps[1]) == 100
-    # Both probability records for areaperil 1 should be in haz_pdf
-    assert len(haz_pdf) == 3
-
-
-# ---------------------------------------------------------------------------
-# Tests: compute_event_losses RP protection
-# ---------------------------------------------------------------------------
-
-def test_rp_protection_zeros_all_losses_when_event_rp_below_item_rp():
-    """
-    When event_rp (12) < item return_period (25), all losses for that item
-    must be zero regardless of the vulnerability function.
-    """
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW,     # 12
-        item_rp=ITEM_RP_PROTECTION,  # 25
-    )
-    compute_event_losses(*args)
-
-    # Every row of the losses column for item_j=0 must be 0
-    assert np.all(losses[:, 0] == 0.0), (
-        f"Expected all-zero losses for RP-protected item, got {losses[:, 0]}"
-    )
-
-
-def test_rp_protection_does_not_zero_losses_when_event_rp_equals_item_rp():
-    """When event_rp == item_rp the protection does not trigger; losses are non-zero."""
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=ITEM_RP_PROTECTION,  # 25 == 25
-        item_rp=ITEM_RP_PROTECTION,   # 25
-    )
-    compute_event_losses(*args)
-
-    # At least the mean loss should be non-zero (vulnerability always produces max damage)
-    assert np.any(losses[:, 0] != 0.0), (
-        f"Expected non-zero losses when event_rp == item_rp, got {losses[:, 0]}"
-    )
-
-
-def test_rp_protection_does_not_zero_losses_when_event_rp_above_item_rp():
-    """When event_rp (50) > item_rp (25) the protection does not trigger."""
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_ABOVE,     # 50
-        item_rp=ITEM_RP_PROTECTION,  # 25
-    )
-    compute_event_losses(*args)
-
-    assert np.any(losses[:, 0] != 0.0), (
-        f"Expected non-zero losses when event_rp > item_rp, got {losses[:, 0]}"
-    )
-
-
-def test_rp_protection_does_not_trigger_when_item_rp_is_zero():
-    """When item return_period is 0 (no protection configured), losses are non-zero."""
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW,  # 12 — would trigger if item_rp > 0
-        item_rp=np.int32(0),      # no protection
-    )
-    compute_event_losses(*args)
-
-    assert np.any(losses[:, 0] != 0.0), (
-        f"Expected non-zero losses when item_rp=0, got {losses[:, 0]}"
-    )
-
-
-def test_rp_protection_only_affects_protected_items():
-    """
-    In a two-item coverage, only the item with event_rp < item_rp gets zeroed;
-    the other item retains its losses.
-    """
-    sample_size = 0
-    Ndamage_bins = 2
-    Nintensity_bins = 1
-
-    compute_info = np.zeros(1, dtype=gulmc_compute_info_type)[0]
-    compute_info['event_id'] = EVENT_ID
-    compute_info['Ndamage_bins_max'] = Ndamage_bins
-    compute_info['loss_threshold'] = 0.0
-    compute_info['alloc_rule'] = 0
-    compute_info['effective_damageability'] = 1
-    compute_info['max_bytes_per_item'] = 2048
-    compute_info['cursor'] = 0
-    compute_info['coverage_i'] = 0
-    compute_info['coverage_n'] = 1
-
-    coverages = np.zeros(2, dtype=coverage_type)
-    coverages[COVERAGE_ID]['tiv'] = TIV
-    coverages[COVERAGE_ID]['max_items'] = 2
-    coverages[COVERAGE_ID]['start_items'] = 0
-    coverages[COVERAGE_ID]['cur_items'] = 2
-
-    coverage_ids = np.array([COVERAGE_ID], dtype=np.uint32)
-
-    full_dtype = np.dtype([
-        ('item_id', np.int32), ('coverage_id', np.uint32), ('areaperil_id', np.uint32),
-        ('vulnerability_id', np.int32), ('group_id', np.uint32),
-        ('peril_correlation_group', np.int32), ('damage_correlation_value', np.float32),
-        ('hazard_group_id', np.int32), ('hazard_correlation_value', np.float32),
-        ('vulnerability_idx', oasis_int), ('areaperil_agg_vuln_idx', oasis_int),
-        ('intensity_adjustment', np.int32),
-        ('return_period', np.int32), ('peril_id', np.int32),
-        ('group_seq_id', np.int32), ('hazard_group_seq_id', np.int32),
-    ])
-    items = np.zeros(2, dtype=full_dtype)
-    for i in range(2):
-        items[i]['item_id'] = i + 1
-        items[i]['coverage_id'] = COVERAGE_ID
-        items[i]['areaperil_id'] = AREAPERIL_ID
-        items[i]['vulnerability_id'] = VULN_ID
-        items[i]['group_id'] = 1
-        items[i]['vulnerability_idx'] = 0
-        items[i]['areaperil_agg_vuln_idx'] = -1
-        items[i]['peril_id'] = PERIL_ID
-        items[i]['group_seq_id'] = 0
-        items[i]['hazard_group_seq_id'] = 0
-    # Item 0: RP-protected (event_rp=12 < item_rp=25) → zero loss
-    items[0]['return_period'] = ITEM_RP_PROTECTION  # 25
-    # Item 1: not protected (event_rp=12, item_rp=0) → non-zero loss
-    items[1]['return_period'] = 0
-
-    items_event_data = np.zeros(2, dtype=items_MC_data_type)
-    items_event_data['packed_buildings'] = 1      # one building each: the unpacked identity
-    items_event_data[0]['item_id'] = 1
-    items_event_data[0]['item_idx'] = 0
-    items_event_data[0]['haz_arr_i'] = 0
-    items_event_data[0]['return_period'] = ITEM_RP_PROTECTION
-    items_event_data[0]['event_rp'] = EVENT_RP_BELOW  # 12 < 25 → protected
-    items_event_data[1]['item_id'] = 2
-    items_event_data[1]['item_idx'] = 1
-    items_event_data[1]['haz_arr_i'] = 0
-    items_event_data[1]['return_period'] = 0
-    items_event_data[1]['event_rp'] = EVENT_RP_BELOW  # irrelevant when item_rp=0
-
-    haz_pdf = np.zeros(1, dtype=haz_arr_type)
-    haz_pdf[0]['probability'] = 1.0
-    haz_pdf[0]['intensity_bin_id'] = HAZ_BIN_ID
-    haz_pdf[0]['intensity'] = HAZ_INTENSITY
-    haz_arr_ptr = np.array([0, 1], dtype=np.int64)
-
-    vuln_array = np.zeros((1, Ndamage_bins, Nintensity_bins), dtype=oasis_float)
-    vuln_array[0, 1, 0] = 1.0
-    conditional_vuln_array = np.zeros((0, Ndamage_bins, Ndamage_bins), dtype=oasis_float)
-    # int64 as build_structures produces it, so this exercises the specialisation the engine compiles
-    vuln_idx_to_cond_idx = np.full(vuln_array.shape[0], -1, dtype=np.int64)
-
-    damage_bins = np.zeros(Ndamage_bins, dtype=damagebin_dtype)
-    damage_bins[0] = (0, 0.0, 0.5, 0.25, 0)
-    damage_bins[1] = (0, 0.5, 1.0, 0.75, 0)
-
-    Nvulns_cached = 16  # power of two
-    cdf_cache_mask = np.int64(Nvulns_cached - 1)
-    cdf_cache_tag = np.full(1, CDF_CACHE_EMPTY, dtype=np.int64)  # 1 triplet (both items share it)
-    cdf_cache_nbins = np.zeros(Nvulns_cached, dtype=np.int32)
-    cached_vuln_cdfs = np.zeros((Nvulns_cached, Ndamage_bins), dtype=oasis_float)
-
-    areaperil_agg_vuln_idx_ja_data = np.empty(0, dtype=agg_vuln_idx_weight_dtype)
-    areaperil_agg_vuln_idx_ja_offsets = np.zeros(1, dtype=oasis_int)
-
-    losses = np.zeros((sample_size + 6, 2), dtype=oasis_float)
-
-    vuln_adj = np.ones(1, dtype=oasis_float)
-    haz_eps_ij = np.zeros((1, 1), dtype=np.float64)
-    damage_eps_ij = np.zeros((1, 1), dtype=np.float64)
-    norm_inv_parameters = np.zeros(1, dtype=NormInversionParameters)[0]
-    norm_inv_cdf = np.zeros(1, dtype=np.float64)
-    norm_cdf = np.zeros(1, dtype=np.float64)
-    vuln_z_unif = np.zeros(1, dtype=np.float64)
-    haz_z_unif = np.zeros(1, dtype=np.float64)
-    byte_mv = np.zeros(PIPE_CAPACITY * 2, dtype='b')
-
-    intensity_bin_peril_ids = np.array([PERIL_ID], dtype=np.int32)
-    intensity_bins = np.zeros((1, int(HAZ_INTENSITY) + 1), dtype=np.int32)
-    intensity_bins[0, HAZ_INTENSITY] = HAZ_BIN_ID
-
-    # one block per building; a single building here, so this is the unpacked N == 1 case
-    building_losses = np.zeros((max(sample_size, 1), losses.shape[1], 1), dtype=oasis_float)
-    # float64 to match the precision write_losses accumulates a summed item at
-    # only a summed, correlated item reads these; the RP path never does
-    loss_correlation_by_item = np.zeros(losses.shape[1], dtype=oasis_float)
-    hermite_coeffs = np.zeros(HERMITE_TERMS, dtype=np.float64)
-    # the draws are materialised per rng group; the seeds and
-    # scratch below are allocated but never read
-    vuln_rndms_base = np.zeros((1, max(sample_size, 1)), dtype=np.float64)
-    haz_rndms_base = np.zeros((1, max(sample_size, 1)), dtype=np.float64)
-    vuln_seeds = np.zeros(8, dtype=np.int64)
-    haz_seeds = np.zeros(8, dtype=np.int64)
-    vuln_draw_scratch = np.zeros(max(sample_size, 1), dtype=np.float64)
-    haz_draw_scratch = np.zeros(max(sample_size, 1), dtype=np.float64)
-    perm_scratch = np.zeros(max(sample_size, 1), dtype=np.float64)
-
-    # coverage dependency inactive (do_coverage_dependency defaults to 0): depth 0, empty stacks
-    compute_depth = np.zeros(len(coverage_ids), dtype=np.int32)
-    coverage_has_dependents = np.zeros(len(coverages), dtype=np.int8)
-    source_damage_bin_stack = np.zeros((1, 1, max(sample_size, 1)), dtype=np.int32)
-    source_eff_damage_cdf_stack = np.zeros((1, 1, Ndamage_bins), dtype=oasis_float)
-    source_eff_damage_cdf_len_stack = np.zeros((1, 1), dtype=np.int64)
-
-    compute_event_losses(
-        compute_info, coverages, coverage_ids, items_event_data, items,
-        sample_size, haz_pdf, haz_arr_ptr, vuln_array, conditional_vuln_array, vuln_idx_to_cond_idx, damage_bins,
-        cdf_cache_tag, cdf_cache_nbins, cdf_cache_mask, cached_vuln_cdfs,
-        areaperil_agg_vuln_idx_ja_offsets, areaperil_agg_vuln_idx_ja_data,
-        losses, vuln_adj,
-        haz_eps_ij, damage_eps_ij,
-        norm_inv_parameters, norm_inv_cdf, norm_cdf, vuln_z_unif, haz_z_unif,
-        byte_mv, True, intensity_bin_peril_ids, intensity_bins,
-        building_losses, loss_correlation_by_item, hermite_coeffs,
-        vuln_rndms_base, haz_rndms_base,
-        vuln_seeds, haz_seeds, vuln_draw_scratch, haz_draw_scratch, perm_scratch,
-        coverage_has_dependents, compute_depth, source_damage_bin_stack, source_eff_damage_cdf_stack,
-        source_eff_damage_cdf_len_stack,
-    )
-
-    # Item 0 (RP-protected): all losses must be zero
-    assert np.all(losses[:, 0] == 0.0), (
-        f"Expected zero losses for RP-protected item 0, got {losses[:, 0]}"
-    )
-    # Item 1 (not protected): mean loss must be non-zero
-    assert np.any(losses[:, 1] != 0.0), (
-        f"Expected non-zero losses for unprotected item 1, got {losses[:, 1]}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Tests: RP protection interaction with coverage dependency
-# ---------------------------------------------------------------------------
-
-def test_rp_protection_records_no_damage_source_state_for_dependents():
-    """
-    A protected item is skipped before both source-state recording sites (sample_item_losses and
-    the effective-damage-CDF block), but a dependent coverage below it in the DFS still reads
-    ``source_*_stack[depth, item_j]``. The protected item must therefore leave "no damage" there
-    (per-sample damage bin 0, point-mass CDF on bin 0) rather than whatever the previously
-    processed coverage wrote.
-    """
-    args, losses, building_losses = _make_compute_event_losses_args(event_rp=EVENT_RP_BELOW, item_rp=ITEM_RP_PROTECTION)
-    compute_info = args[0]
-    compute_info['do_coverage_dependency'] = 1
-
-    source_damage_bin_stack, source_eff_damage_cdf_stack, source_eff_damage_cdf_len_stack = args[-3:]
-    # stale state from a previously processed coverage at the same (depth, item_j)
-    source_damage_bin_stack[0, 0, :] = 1
-    source_eff_damage_cdf_stack[0, 0, :] = [0.0, 1.0]
-    source_eff_damage_cdf_len_stack[0, 0] = 2
-
-    assert compute_event_losses(*args) is True
-    assert np.all(losses == 0.0), "protected item still yields zero losses"
-    assert np.all(building_losses == 0.0), "protected item still yields zero samples"
-
-    assert np.all(source_damage_bin_stack[0, 0, :] == 0), \
-        "protected source must expose damage bin 0 to its dependents, not the stale bin"
-    assert source_eff_damage_cdf_len_stack[0, 0] == 1
-    np.testing.assert_allclose(source_eff_damage_cdf_stack[0, 0, 0], 1.0)
-
-
-def test_rp_protection_leaves_source_stacks_untouched_without_dependency():
-    """Without coverage dependency the stacks are unused, so the protected path must not touch
-    them (they are dummy-sized arrays in that configuration)."""
-    args, _, _ = _make_compute_event_losses_args(event_rp=EVENT_RP_BELOW, item_rp=ITEM_RP_PROTECTION)
-    assert args[0]['do_coverage_dependency'] == 0
-
-    source_damage_bin_stack, source_eff_damage_cdf_stack, source_eff_damage_cdf_len_stack = args[-3:]
-    source_damage_bin_stack[0, 0, :] = 7
-    source_eff_damage_cdf_len_stack[0, 0] = 2
-
-    assert compute_event_losses(*args) is True
-    assert np.all(source_damage_bin_stack[0, 0, :] == 7)
-    assert source_eff_damage_cdf_len_stack[0, 0] == 2
-
-
-@pytest.mark.parametrize("n_haz_records", [1, 2], ids=["single-hazard-bin", "multi-hazard-bin"])
-def test_rp_protection_zeros_samples_and_analytics_whatever_the_bin_count(n_haz_records):
-    """A protected item is skipped whole: the samples AND the analytic sidx (mean, std dev, max
-    loss) are all zero. The return period is a per-item-event value, not a per-hazard-bin one, so
-    the number of footprint hazard records for the item's areaperil must not change this.
-    """
-    sample_size = 8
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW, item_rp=ITEM_RP_PROTECTION,
-        sample_size=sample_size, n_haz_records=n_haz_records)
-    assert compute_event_losses(*args) is True
-    assert np.all(losses == 0.0), f"protected item reported {losses[:, 0]}"
-    assert np.all(building_losses == 0.0), f"protected item reported samples {building_losses[:, 0, 0]}"
-
-    # the same item unprotected does have losses, so the assertion above is not vacuous
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW, item_rp=0,
-        sample_size=sample_size, n_haz_records=n_haz_records)
-    assert compute_event_losses(*args) is True
-    assert (building_losses[:sample_size, 0, 0] > 0).all()
-    assert losses[MEAN_IDX, 0] > 0 and losses[MAX_LOSS_IDX, 0] > 0
-
-
-@pytest.mark.parametrize("n_haz_records", [1, 2], ids=["single-hazard-bin", "multi-hazard-bin"])
-def test_rp_protection_applies_to_a_dependent_item(n_haz_records):
-    """RP protection is upstream of how an item's damage is computed, so a dependent coverage's own
-    return period protects it just like any other item's — even though its hazard axis is its
-    source's damage bins rather than the footprint's, and whatever the footprint record count.
-    """
-    sample_size = 8
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW, item_rp=ITEM_RP_PROTECTION,
-        sample_size=sample_size, n_haz_records=n_haz_records, dependent=True)
-    assert compute_event_losses(*args) is True
-    assert np.all(losses == 0.0), f"protected dependent reported {losses[:, 0]}"
-    assert np.all(building_losses == 0.0), f"protected dependent reported samples {building_losses[:, 0, 0]}"
-
-    # unprotected, the dependent is driven by its fully damaged source and does have losses
-    args, losses, building_losses = _make_compute_event_losses_args(
-        event_rp=EVENT_RP_BELOW, item_rp=0,
-        sample_size=sample_size, n_haz_records=n_haz_records, dependent=True)
-    assert compute_event_losses(*args) is True
-    assert (building_losses[:sample_size, 0, 0] > 0).all()
+    run_dir = write_model(run_dir, items, dependent_to_source=dependent_to_source)
+    for dependent in (dependent_to_source or {}):
+        with_conditional_dependency(run_dir, dependent)
+    make_dynamic(run_dir, protection=0)
+    if uncertain_hazard:
+        hazard_case = pd.read_parquet(run_dir / 'static' / 'hazard_case.parquet')
+        pd.concat([hazard_case, hazard_case.assign(intensity=hazard_case['intensity'] + 2)]).to_parquet(
+            run_dir / 'static' / 'hazard_case.parquet', index=False)
+    pd.DataFrame({'item_id': [item[0] for item in items], 'intensity_adjustment': 0,
+                  'return_period': [protection.get(item[0], 0) for item in items]}).to_csv(
+        run_dir / 'input' / 'item_adjustments.csv', index=False)
+    return run_dir
+
+
+def gul_losses(run_dir, monkeypatch, sample_size):
+    """gulmc's losses of every event, indexed by (item_id, sidx)."""
+    monkeypatch.chdir(run_dir)
+    out = run_dir / 'gul.bin'
+    run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
+              sample_size=sample_size, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2,
+              dynamic_footprint=True)
+    return read_gul_stream(out)[2].set_index(['item_id', 'sidx'])['loss']
+
+
+def item_losses(losses, item_id):
+    """An item's losses over every event: its samples, and its mean, standard deviation and maximum loss."""
+    own = losses.xs(item_id, level='item_id')
+    return own[own.index > 0], own[own.index.isin([MEAN_IDX, STD_DEV_IDX, MAX_LOSS_IDX])]
+
+
+def loses_nothing(losses, item_id):
+    samples, analytics = item_losses(losses, item_id)
+    return (samples == 0).all() and (analytics == 0).all()
+
+
+def loses(losses, item_id, sample_size):
+    samples, analytics = item_losses(losses, item_id)
+    return (sample_size == 0 or (samples > 0).any()) and (analytics.loc[[MEAN_IDX]] > 0).any()
+
+
+@pytest.mark.parametrize('uncertain_hazard', [False, True], ids=['one-record', 'several-records'])
+@pytest.mark.parametrize('sample_size', [0, SAMPLES])
+def test_an_item_loses_nothing_where_the_event_is_below_its_protection(tmp_path, monkeypatch, sample_size,
+                                                                       uncertain_hazard):
+    """Protected above the event's return period at its areaperil, an item loses nothing, samples and
+    analytic values alike, whatever the number of hazard records; at it, below it, unprotected, or on
+    an areaperil the event reaches at a higher return period, it loses."""
+    items = [(1, 1, A, 1, 1), (2, 2, A, 2, 1), (3, 3, A, 3, 1), (4, 4, A, 4, 1), (5, 5, B, 5, 1)]
+    protection = {1: EVENT_RP_AT_A + 5, 2: EVENT_RP_AT_A, 3: EVENT_RP_AT_A - 10, 5: EVENT_RP_AT_A + 5}
+    losses = gul_losses(protected_model(tmp_path / 'model', items, protection, uncertain_hazard), monkeypatch,
+                        sample_size)
+
+    assert loses_nothing(losses, 1), "protected above the event's return period"
+    for item_id in (2, 3, 4, 5):
+        assert loses(losses, item_id, sample_size), f"item {item_id} is not protected from this event"
+
+
+def test_a_protected_dependent_loses_nothing_while_its_source_loses(tmp_path, monkeypatch):
+    """A dependent is protected by its own return period, though its hazard is its source's damage."""
+    items = [(1, 1, A, 1, 1), (2, 2, A, 1, 1)]
+    run_dir = protected_model(tmp_path / 'model', items, {2: EVENT_RP_AT_A + 5}, dependent_to_source={2: 1})
+    losses = gul_losses(run_dir, monkeypatch, SAMPLES)
+
+    assert loses(losses, 1, SAMPLES)
+    assert loses_nothing(losses, 2)
+
+
+def test_a_protected_source_passes_no_damage_to_its_dependent(tmp_path, monkeypatch):
+    """A protected source loses nothing, so its unprotected dependent, which lands in its source's damage
+    bin, loses nothing either; unprotected, the same source does damage it."""
+    items = [(1, 1, A, 1, 1), (2, 2, A, 1, 1)]
+    protected = gul_losses(protected_model(tmp_path / 'protected', items, {1: EVENT_RP_AT_A + 5},
+                                           dependent_to_source={2: 1}), monkeypatch, SAMPLES)
+    unprotected = gul_losses(protected_model(tmp_path / 'unprotected', items, {}, dependent_to_source={2: 1}),
+                             monkeypatch, SAMPLES)
+
+    assert loses_nothing(protected, 1) and loses_nothing(protected, 2)
+    assert loses(unprotected, 1, SAMPLES) and loses(unprotected, 2, SAMPLES)

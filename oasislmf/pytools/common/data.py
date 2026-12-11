@@ -82,6 +82,48 @@ def memmap_or_empty_path(path, dtype):
     return np.memmap(path, dtype=dtype, mode='r')
 
 
+# numpy 2.x answers a plain ``np.unique`` (no return_index / return_inverse / return_counts, no axis)
+# through a hash table. On integer arrays with many distinct values that is about 1 us an element,
+# 40-120 times slower than sorting: 20 s against 0.2 s for 12.5M areaperil ids on numpy 2.4.6.
+# np.isin, np.intersect1d, np.union1d, np.setdiff1d and np.setxor1d call it internally on their
+# inputs. Few distinct values hash quickly, and floats do not take that path.
+
+def unique_sorted(values):
+    """``np.unique(values)`` by sorting: the distinct values, ascending, flattened, in the input's dtype.
+
+    For integer arrays. Unlike ``np.unique``, NaNs are not collapsed into one.
+
+    >>> unique_sorted(np.array([3, 1, 3, 2, 1], dtype=np.int32))
+    array([1, 2, 3], dtype=int32)
+    """
+    values = np.sort(np.asarray(values).ravel())
+    if values.shape[0] < 2:
+        return values
+    is_first = np.empty(values.shape[0], dtype=np.bool_)
+    is_first[0] = True
+    np.not_equal(values[1:], values[:-1], out=is_first[1:])
+    return values[is_first]
+
+
+def isin_sorted(values, test_values, sorted_unique=False):
+    """``np.isin(values, test_values)`` by binary search over the sorted distinct ``test_values``.
+
+    For integer arrays; the result has the shape of ``values``. ``sorted_unique=True`` takes
+    ``test_values`` as already sorted and distinct, skipping their sort: for a caller testing
+    many arrays against the same large set.
+
+    >>> isin_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 5]))
+    array([ True, False, False,  True])
+    """
+    values = np.asarray(values)
+    test_values = np.asarray(test_values) if sorted_unique else unique_sorted(test_values)
+    if test_values.shape[0] == 0:
+        return np.zeros(values.shape, dtype=np.bool_)
+    pos = np.searchsorted(test_values, values)
+    np.minimum(pos, test_values.shape[0] - 1, out=pos)
+    return test_values[pos] == values
+
+
 def generate_output_metadata(output):
     """Generates ``*_header``, ``*_dtype`` and ``*_fmt`` items given a list of tuples describing some output description
     output description has type List(Tuple({name: str}, {type: Any}, {format: str}))
@@ -496,6 +538,28 @@ vulnerability_weight_output = [
     vulnerability_weight,
 ]
 vulnerability_weight_headers, vulnerability_weight_dtype, vulnerability_weight_fmt = generate_output_metadata(vulnerability_weight_output)
+
+# Blended areaperil table (model data): one row per (blended areaperil, candidate position).
+# The weight column depends on the file's weight type, so there is one record layout per type;
+# see pytools/common/blended_areaperil.py for the binary header that says which one a file holds.
+blended_areaperil_id = ("blended_areaperil_id", areaperil_int, "%d")
+placement_scheme_id = ("placement_scheme_id", 'i4', "%d")
+placement_id = ("placement_id", 'i4', "%d")
+# f8, not oasis_float: probabilities are accumulated and compared against a uniform, and an f4
+# running sum drifts enough to move a position boundary. Fixed rather than following OASIS_FLOAT
+# because it is part of an on-disk record.
+placement_weight_float = ("weight", 'f8', "%.15g")
+placement_weight_count = ("weight", 'i4', "%d")
+
+blended_areaperil_equal_output = [blended_areaperil_id, placement_scheme_id, placement_id, areaperil_id]
+blended_areaperil_count_output = [blended_areaperil_id, placement_scheme_id, placement_id, placement_weight_count, areaperil_id]
+blended_areaperil_float_output = [blended_areaperil_id, placement_scheme_id, placement_id, placement_weight_float, areaperil_id]
+(blended_areaperil_equal_headers, blended_areaperil_equal_dtype,
+ blended_areaperil_equal_fmt) = generate_output_metadata(blended_areaperil_equal_output)
+(blended_areaperil_count_headers, blended_areaperil_count_dtype,
+ blended_areaperil_count_fmt) = generate_output_metadata(blended_areaperil_count_output)
+(blended_areaperil_float_headers, blended_areaperil_float_dtype,
+ blended_areaperil_float_fmt) = generate_output_metadata(blended_areaperil_float_output)
 
 loss_pair_dtype = np.dtype([('sidx', sidx[1]), ('loss', loss[1])], align=False)
 loss_pair_size = loss_pair_dtype.itemsize
