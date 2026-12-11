@@ -697,6 +697,9 @@ def cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, ru
     are capped separately, once.
     """
     n_items = run_offsets.shape[0]
+    # the items' values at one code, apply_alloc_rule's vector: sliced once here, not once per code
+    # (a view per code is a reference count pair per code)
+    values = item_values[:n_items]
     for item_j in range(n_items):
         item_cursor[item_j] = 0
     while True:
@@ -709,15 +712,15 @@ def cap_sample_runs(alloc_rule, tiv, sample_losses, run_offsets, run_lengths, ru
         if code < 0:
             break
         for item_j in range(n_items):
-            item_values[item_j] = 0.
+            values[item_j] = 0.
             if (item_cursor[item_j] < run_lengths[item_j]
                     and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
-                item_values[item_j] = sample_losses[run_offsets[item_j] + item_cursor[item_j]]
-        apply_alloc_rule(item_values[:n_items], alloc_rule, tiv)
+                values[item_j] = sample_losses[run_offsets[item_j] + item_cursor[item_j]]
+        apply_alloc_rule(values, alloc_rule, tiv)
         for item_j in range(n_items):
             if (item_cursor[item_j] < run_lengths[item_j]
                     and run_code(run_code_starts, codes, item_j, item_cursor[item_j]) == code):
-                sample_losses[run_offsets[item_j] + item_cursor[item_j]] = item_values[item_j]
+                sample_losses[run_offsets[item_j] + item_cursor[item_j]] = values[item_j]
                 item_cursor[item_j] += 1
 
 
