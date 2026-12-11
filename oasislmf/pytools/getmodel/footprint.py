@@ -1370,28 +1370,33 @@ def shared_columns(name, df, columns):
 class NpyAppender:
     """A one-dimensional .npy file written a part at a time, its length set in its header when closed.
 
-    The header is reserved at its final size, the one ``np.save`` writes for a vector, so the data
-    starts at the same aligned offset and the file reads back with ``np.load``.
+    numpy pads a header to a multiple of 64 bytes, so a vector's header has the same size whatever
+    its length: the one written for length 0 at open is rewritten in place at close.
     """
-    header_size = 128
 
     def __init__(self, path, dtype):
         self.dtype = np.dtype(dtype)
         self.n = 0
         self.file = open(path, 'wb')
-        self.file.write(b' ' * self.header_size)
+        self.header_size = self._write_header()
+
+    def _write_header(self):
+        """Write the header for the current length at the start of the file and return its size."""
+        self.file.seek(0)
+        np.lib.format.write_array_header_1_0(
+            self.file, {'descr': np.lib.format.dtype_to_descr(self.dtype), 'fortran_order': False, 'shape': (self.n,)})
+        return self.file.tell()
 
     def append(self, values):
         np.ascontiguousarray(values, dtype=self.dtype).tofile(self.file)
         self.n += len(values)
 
     def close(self):
-        header = "{'descr': %r, 'fortran_order': False, 'shape': (%d,), }" % (np.lib.format.dtype_to_descr(self.dtype), self.n)
-        prefix = np.lib.format.magic(1, 0)
-        header_len = self.header_size - len(prefix) - 2
-        self.file.seek(0)
-        self.file.write(prefix + header_len.to_bytes(2, 'little') + header.ljust(header_len - 1).encode('latin1') + b'\n')
+        header_size = self._write_header()
         self.file.close()
+        if header_size != self.header_size:
+            raise OasisFootPrintError(message=f"{self.file.name}: the .npy header of {self.n} rows takes {header_size} "
+                                      f"bytes, not the {self.header_size} reserved for it")
 
 
 class SharedHazardCaseWriter:
