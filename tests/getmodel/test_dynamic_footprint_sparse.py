@@ -146,11 +146,12 @@ def test_every_partitioning_layout_builds_the_same_footprint(tmp_path, df_engine
 
 @pytest.mark.parametrize('partition_event_definition', [True, False])
 @pytest.mark.parametrize('partition_hazard_case', [True, False])
-def test_hazard_case_is_read_once_per_run(tmp_path, footprint_reads, partition_event_definition, partition_hazard_case):
-    """The hazard case does not depend on the event, so no layout may re-read it per event.
+def test_model_data_is_read_once_per_run(tmp_path, footprint_reads, partition_event_definition, partition_hazard_case):
+    """Neither file is re-read per event, whatever its layout.
 
-    Re-reading it per call would cost a read of every portfolio section each time, which
-    scales with the events in the model rather than once per run.
+    Re-reading the hazard case per call would cost a read of every portfolio section each time, and
+    re-reading a flat event definition a scan of the whole file: both scale with the events in the
+    model rather than once per run.
     """
     storage, run_dir = build_model(tmp_path, partition_event_definition=partition_event_definition,
                                    partition_hazard_case=partition_hazard_case)
@@ -159,9 +160,10 @@ def test_hazard_case_is_read_once_per_run(tmp_path, footprint_reads, partition_e
         for event_id in (1, 2, 3, 1, 2, 3):
             footprint.get_event(event_id)
 
-    hazard_reads = [path for path in footprint_reads if path.split('/')[0] == hazard_case_filename]
-    assert hazard_reads
-    assert len(hazard_reads) == len(set(hazard_reads))
+    for filename in (hazard_case_filename, event_defintion_filename):
+        reads = [path for path in footprint_reads if path.split('/')[0] == filename]
+        assert reads, filename
+        assert len(reads) == len(set(reads)), filename
 
 
 def build_many_section_model(tmp_path, num_sections, sections):
@@ -621,15 +623,15 @@ def test_unusable_hazard_values_are_refused_at_load(tmp_path, column, value, rea
     ('rp_from', np.nan, 'rp_from that is missing or not a whole number'),
     ('rp_to', 20.5, 'rp_to that is missing or not a whole number'),
 ])
-def test_unusable_event_definition_values_are_refused(tmp_path, partition_event_definition, column, value, reason):
-    """Refused at load when the event definition is read whole, when the event is read otherwise."""
+def test_unusable_event_definition_values_are_refused_at_load(tmp_path, partition_event_definition, column, value, reason):
+    """Refused when the footprint is opened, whatever the layout: the event definition is read whole."""
     event_definition = make_event_definition().astype({'rp_from': 'float64', 'rp_to': 'float64'})
     event_definition.loc[0, column] = value
     storage, run_dir = build_model(tmp_path, event_definition=event_definition,
                                    partition_event_definition=partition_event_definition)
     with pytest.raises(OasisFootPrintError, match=reason):
-        with open_footprint(storage, run_dir) as footprint:
-            footprint.get_event(1)
+        with open_footprint(storage, run_dir):
+            pass
 
 
 def test_a_distribution_with_no_probability_is_refused_at_load(tmp_path):

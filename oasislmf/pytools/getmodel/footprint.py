@@ -47,8 +47,9 @@ EVENTS_FILE = os.path.join('input', 'events.bin')
 
 # files of a dynamic footprint's hazard saved for sharing between processes, see FootprintParquetDynamic.save_shared
 SHARED_MANIFEST = 'manifest.json'
-# the order and index of the saved hazard case (see hazard_case_runs); a save in another layout is not used
-SHARED_LAYOUT = 'section_return_period_runs'
+# what a save holds and in which order: the hazard case by (section, return period) runs (see
+# hazard_case_runs) and the event definition by event_id. A save in another layout is not used
+SHARED_LAYOUT = 'section_return_period_runs+event_definition_by_event'
 # (required, optional) columns the footprint build uses, the only ones saved; other columns are not needed
 SHARED_HAZARD_CASE_COLUMNS = (['section_id', 'areaperil_id', 'return_period', 'intensity'], ['probability'])
 SHARED_EVENT_DEFINITION_COLUMNS = (['event_id', 'section_id', 'rp_from', 'rp_to', 'interpolation'], [])
@@ -652,10 +653,11 @@ class FootprintParquetDynamic(Footprint):
     __enter__ bulk-loads the hazard case for this portfolio's sections and areaperils, which is
     all get_event ever needs of it, so model data the footprint cannot use is refused when it is
     opened. A lazy footprint (lazy=True) only loads in save_shared, for a caller that needs
-    num_intensity_bins. Every process loading the hazard case holds its own copy, so it can be saved once with save_shared and memory-mapped by each
-    process instead (shared_dir), in which case __enter__ maps it straight away. The event
-    definition is bulk-loaded too when it is partitioned, giving indexed per-event lookups;
-    when it is unpartitioned it is instead filtered to the event per get_event call.
+    num_intensity_bins. Every process loading the hazard case holds its own copy, so it can be saved
+    once with save_shared and memory-mapped by each process instead (shared_dir), in which case
+    __enter__ maps it straight away. The event definition is bulk-loaded too, for the portfolio's
+    sections and the run's events, and sorted by event_id: get_event looks an event up in it by
+    binary search, whether it is in memory or memory-mapped.
 
     Both files may also be sparse: a section that is absent from the event definition has no
     events affecting it, and a section absent from the hazard case is unaffected by the
@@ -748,10 +750,11 @@ class FootprintParquetDynamic(Footprint):
             ("event_id", "in", unique_sorted(np.asarray(self.event_ids, dtype=np.int64)))]
         self.absent_sections_reported = {}
 
-        self.df_event_definition = None
+        # the event definition get_event looks events up in, loaded or memory-mapped: its columns,
+        # sorted by event_id; None when no event affects the portfolio
+        self.event_definition = None
         self.df_hazard_case = None
         self.confluence_areaperils = np.empty(0, np.uint64)
-        self.event_set = set()
         # the hazard case get_event builds from, loaded or memory-mapped: its columns, and its
         # (section, return period) runs, see hazard_case_runs; None when no section has hazard
         self.hazard = None
@@ -761,21 +764,18 @@ class FootprintParquetDynamic(Footprint):
             return self
 
         if not self.lazy:
-            # at open rather than on first use: the footprint server catches each request's error and
-            # keeps serving, so model data refused by a get_event would not stop the run
+            # at open rather than on first use, so that model data the footprint refuses stops the
+            # run when it is opened
             self._load()
         return self
 
     def _load(self):
-        """Load the portfolio's sections from the model data and set get_event to the layout's path.
+        """Load the portfolio's sections from the model data.
 
         The hazard case is not read when no event in the model data affects the portfolio.
         """
-        partitions = self._section_partitions(event_defintion_filename)
-        self.event_definition_partitioned = partitions is not None
-        if not self.event_definition_partitioned or self._load_event_definitions(partitions):
+        if self._load_event_definitions():
             self._load_hazard_case(self._section_partitions(hazard_case_filename))
-        self.get_event = self._get_event_partitioned if self.event_definition_partitioned else self._get_event_flat
 
     def _report_absent_sections(self, filename, absent):
         reported = self.absent_sections_reported.setdefault(filename, set())
@@ -875,14 +875,12 @@ class FootprintParquetDynamic(Footprint):
             return pd.DataFrame({'section_id': pd.Series(dtype='int64')})
         return pd.concat(df_partitions, ignore_index=True)
 
-    def _load_event_definitions(self, partitions):
-        """Bulk-load the event definitions of this portfolio's sections.
-
-        Args:
-            partitions (set[int]): the section_ids the event definition is partitioned into
+    def _load_event_definitions(self):
+        """Bulk-load the event definitions of this portfolio's sections, for the run's events.
 
         Returns: (bool) False if no event in the model data affects the portfolio at all
         """
+        partitions = self._section_partitions(event_defintion_filename)
         df_event_definition = self._read_sections(
             event_defintion_filename, self.location_sections, partitions, filters=self.event_ids_filter,
             columns=self._columns(event_defintion_filename, SHARED_EVENT_DEFINITION_COLUMNS, partitions))
@@ -892,10 +890,10 @@ class FootprintParquetDynamic(Footprint):
             return False
 
         validate_event_definition(df_event_definition)
-        # sorted so that the per-event .loc lookups in _get_event_partitioned are indexed;
-        # a stable sort keeps the row order the model data was written in
-        self.df_event_definition = df_event_definition.set_index('event_id').sort_index(kind='stable')
-        self.event_set = set(df_event_definition['event_id'].unique())
+        # sorted by event_id, which get_event searches; the order of an event's rows does not
+        # matter, _build_from_runs puts them in section order
+        order = np.argsort(df_event_definition['event_id'].to_numpy(), kind='stable')
+        self.event_definition = {column: df_event_definition[column].to_numpy()[order] for column in df_event_definition.columns}
         return True
 
     def _load_hazard_case(self, partitions):
@@ -925,8 +923,7 @@ class FootprintParquetDynamic(Footprint):
         self.confluence_areaperils = confluence_areaperils(self.hazard['areaperil_id'], run_sections, run_offsets)
 
     def save_shared(self, shared_dir):
-        """Save the hazard case, and the event definition if partitioned, for other processes to
-        memory-map (see shared_dir).
+        """Save the hazard case and the event definition for other processes to memory-map (see shared_dir).
 
         Each column the footprint build uses (SHARED_HAZARD_CASE_COLUMNS, SHARED_EVENT_DEFINITION_COLUMNS)
         is saved as its own .npy file in the order the footprint build reads it (sort_hazard_case), with
@@ -946,13 +943,9 @@ class FootprintParquetDynamic(Footprint):
             the model data
         """
         if self.lazy:
-            partitions = self._section_partitions(event_defintion_filename)
-            self.event_definition_partitioned = partitions is not None
-            if self.event_definition_partitioned and not self._load_event_definitions(partitions):
+            if not self._load_event_definitions():
                 return False
         elif self.df_hazard_case is None:
-            return False
-        if self.event_definition_partitioned and self.df_event_definition is None:
             return False
 
         manifest_path = os.path.join(shared_dir, SHARED_MANIFEST)
@@ -960,15 +953,13 @@ class FootprintParquetDynamic(Footprint):
             os.remove(manifest_path)
         os.makedirs(shared_dir, exist_ok=True)
 
-        manifest = {'layout': SHARED_LAYOUT, 'event_definition_partitioned': self.event_definition_partitioned, 'columns': {}}
-        if self.event_definition_partitioned:
-            df_event_definition = self.df_event_definition.reset_index()
-            columns = shared_columns('event_definition', df_event_definition, SHARED_EVENT_DEFINITION_COLUMNS)
-            if columns is None:
-                return False
-            for column in columns:
-                np.save(os.path.join(shared_dir, f'event_definition.{column}.npy'), df_event_definition[column].to_numpy())
-            manifest['columns']['event_definition'] = columns
+        manifest = {'layout': SHARED_LAYOUT, 'columns': {}}
+        columns = shared_columns('event_definition', pd.DataFrame(self.event_definition), SHARED_EVENT_DEFINITION_COLUMNS)
+        if columns is None:
+            return False
+        for column in columns:
+            np.save(os.path.join(shared_dir, f'event_definition.{column}.npy'), self.event_definition[column])
+        manifest['columns']['event_definition'] = columns
 
         writer = SharedHazardCaseWriter(shared_dir)
         if self.lazy:
@@ -1036,7 +1027,7 @@ class FootprintParquetDynamic(Footprint):
         return True
 
     def _load_shared(self):
-        """Memory-map the hazard case, and the event definition if partitioned, saved by save_shared.
+        """Memory-map the hazard case and the event definition saved by save_shared.
 
         Returns: (bool) False if shared_dir holds no complete save for this model data's layout
         """
@@ -1047,10 +1038,6 @@ class FootprintParquetDynamic(Footprint):
             manifest = json.load(f)
         if manifest.get('layout') != SHARED_LAYOUT:
             return False
-        event_definition_partitioned = self._section_partitions(event_defintion_filename) is not None
-        if manifest['event_definition_partitioned'] != event_definition_partitioned:
-            return False
-        self.event_definition_partitioned = event_definition_partitioned
 
         def load(name):
             return np.load(os.path.join(self.shared_dir, f'{name}.npy'), mmap_mode='r')
@@ -1059,41 +1046,21 @@ class FootprintParquetDynamic(Footprint):
         # one entry per (section, return period): small, so read whole rather than mapped
         self.hazard_runs = tuple(np.asarray(load(f'hazard_case_run_{name}')) for name in ('sections', 'return_periods', 'offsets'))
         self.confluence_areaperils = np.asarray(load('confluence_areaperils'))
-        if self.event_definition_partitioned:
-            self.shared_event_definition = {column: load(f'event_definition.{column}')
-                                            for column in manifest['columns']['event_definition']}
-            self.get_event = self._get_event_shared
-        else:
-            self.get_event = self._get_event_flat
+        self.event_definition = {column: load(f'event_definition.{column}') for column in manifest['columns']['event_definition']}
         logger.info(f"dynamic footprint memory-mapped from {self.shared_dir}")
         return True
 
-    def _get_event_shared(self, event_id):
-        """Shared path: the event definition is memory-mapped and sorted by event_id."""
-        event_ids = self.shared_event_definition['event_id']
+    def get_event(self, event_id):
+        """Build the footprint of an event, or None if it affects none of the portfolio's sections."""
+        if self.event_definition is None:
+            return None
+        event_ids = self.event_definition['event_id']
         start, end = np.searchsorted(event_ids, event_id, 'left'), np.searchsorted(event_ids, event_id, 'right')
         if start == end:
             return None
 
         return self._build_event(pd.DataFrame(
-            {column: np.array(values[start:end]) for column, values in self.shared_event_definition.items()}))
-
-    def _get_event_partitioned(self, event_id):
-        """Fast path: the event definition is indexed in memory, so look the event up."""
-        if event_id not in self.event_set:
-            return None
-
-        return self._build_event(self.df_event_definition.loc[[event_id]].reset_index())
-
-    def _get_event_flat(self, event_id):
-        """Lazy path: an unpartitioned event definition is filtered to the event per call."""
-        df_event_definition = self.get_df_reader(
-            event_defintion_filename, filters=[("event_id", "==", event_id)]).as_pandas()
-        if df_event_definition.empty:
-            return None
-
-        validate_event_definition(df_event_definition)
-        return self._build_event(df_event_definition)
+            {column: np.asarray(values[start:end]) for column, values in self.event_definition.items()}))
 
     def _build_event(self, df_event_definition):
         """Build one event's footprint from the sections it affects that carry hazard.
