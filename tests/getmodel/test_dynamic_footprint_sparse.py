@@ -24,7 +24,7 @@ from oasislmf.pytools.getmodel.common import (
     SECTION_MERGE_OPTIONS,
     event_defintion_filename, hazard_case_filename, parquetfootprint_meta_filename)
 from oasislmf.pytools.getmodel.footprint import (
-    Footprint, FootprintParquetDynamic, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
+    Footprint, FootprintParquetDynamic, HazardCaseArrays, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
 from oasislmf.utils.path import setcwd
 
 # the sections a flat file holds are found by pushing a section_id filter down to the reader,
@@ -211,6 +211,48 @@ def test_portfolio_needing_most_sections_reads_each_file_once(tmp_path, footprin
     assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
 
 
+def test_most_sections_read_in_many_parts_discover_the_file_once(tmp_path, footprint_reads, monkeypatch):
+    """Read a section at a time, the hazard case is still discovered once, for a load and for a save.
+
+    Each part filtering the file anew would list every section_id=N/ directory again: on a model
+    with tens of thousands of sections, that is the cost of a discovery times the number of parts.
+    """
+    storage, run_dir = build_many_section_model(tmp_path, num_sections=16, sections=list(range(1, 13)))
+    monkeypatch.setattr(FootprintParquetDynamic, 'partition_read_max_share', 1 / 8)  # 12 of 16 is past it
+    monkeypatch.setattr(FootprintParquetDynamic, 'hazard_case_part_rows', 1)
+    monkeypatch.setattr(FootprintParquetDynamic, 'hazard_case_first_part_sections', 1)
+
+    with open_footprint(storage, run_dir) as footprint:
+        assert areaperils_of(footprint.get_event(1)) == {1000 + section for section in range(1, 13)}
+    assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
+
+    footprint_reads.clear()
+    assert save_footprint(storage, run_dir, tmp_path / 'shared')
+    assert sorted(footprint_reads) == [event_defintion_filename, hazard_case_filename]
+
+
+def test_a_column_typed_differently_across_parts_is_cast_or_refused():
+    """A part is cast to the type of the first part's column when no value is lost, and refused otherwise.
+
+    The type a part comes back with depends on which sections it holds: pandas widens a column read
+    from sections of different types, so without a check the same data could be truncated or not
+    depending on where the parts fall.
+    """
+    def part(section, intensity_dtype):
+        return make_hazard_case([(section, 100, 10, 4), (section, 100, 20, 8)]).astype({'intensity': intensity_dtype})
+
+    arrays = HazardCaseArrays()
+    assert arrays.write(part(1, 'float64')) and arrays.write(part(2, 'int32'))
+    arrays.close()
+    assert arrays.hazard['intensity'].dtype == np.float64
+    assert arrays.hazard['intensity'].tolist() == [4, 8, 4, 8]
+
+    arrays = HazardCaseArrays()
+    assert arrays.write(part(1, 'int32'))
+    with pytest.raises(OasisFootPrintError, match='intensity is int32 in some sections and float64 in others'):
+        arrays.write(part(2, 'float64'))
+
+
 def test_num_intensity_bins_reads_no_model_data_and_a_save_reads_it_once(tmp_path, footprint_reads):
     """gulmc's structure build needs num_intensity_bins alone, then saves the sections once."""
     storage, run_dir = build_model(tmp_path)
@@ -238,8 +280,8 @@ def test_a_save_in_parts_writes_what_a_save_in_one_part_does(tmp_path, monkeypat
                                    partition_hazard_case=partition_hazard_case)
 
     assert save_footprint(storage, run_dir, tmp_path / 'one_part')
-    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_chunk_rows', 1)
-    monkeypatch.setattr(FootprintParquetDynamic, 'shared_save_first_sections', 1)
+    monkeypatch.setattr(FootprintParquetDynamic, 'hazard_case_part_rows', 1)
+    monkeypatch.setattr(FootprintParquetDynamic, 'hazard_case_first_part_sections', 1)
     assert save_footprint(storage, run_dir, tmp_path / 'in_parts')
 
     names = sorted(path.name for path in (tmp_path / 'one_part').iterdir())

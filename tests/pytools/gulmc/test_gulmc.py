@@ -644,7 +644,7 @@ def test_dynamic_footprint_incomplete_save_is_not_used(tmp_path, monkeypatch):
     (Path(shared_dir) / SHARED_MANIFEST).unlink()
     with Footprint.load(storage, shared_dir=shared_dir) as footprint:
         np.testing.assert_array_equal(footprint.get_event(1), shared_event)
-        assert not isinstance(footprint.hazard['intensity'], np.memmap) and footprint.df_hazard_case is not None
+        assert not isinstance(footprint.hazard['intensity'], np.memmap)
 
 
 def test_dynamic_footprint_saved_in_another_layout_is_not_used(tmp_path, monkeypatch):
