@@ -24,7 +24,8 @@ from oasislmf.pytools.getmodel.common import (
     SECTION_MERGE_OPTIONS,
     event_defintion_filename, hazard_case_filename, parquetfootprint_meta_filename)
 from oasislmf.pytools.getmodel.footprint import (
-    HAZARD_CASE_LAYOUT, Footprint, FootprintParquetDynamic, HazardCaseArrays, OasisFootPrintError, confluence_areaperils, hazard_case_runs)
+    HAZARD_CASE_LAYOUT, Footprint, FootprintParquetDynamic, HazardCaseArrays, OasisFootPrintError, confluence_areaperils, hazard_case_runs,
+    sort_hazard_case)
 from oasislmf.utils.path import setcwd
 
 # the sections a flat file holds are found by pushing a section_id filter down to the reader,
@@ -320,6 +321,19 @@ def test_a_prepared_hazard_case_saves_what_an_unprepared_one_does(tmp_path, monk
     assert saved[HAZARD_CASE_LAYOUT] == saved[None] == saved[HAZARD_CASE_LAYOUT + 1]
     sections = np.load(tmp_path / str(HAZARD_CASE_LAYOUT) / 'shared' / 'hazard_case.section_id.npy')
     assert (np.diff(sections) >= 0).all()
+
+
+@pytest.mark.parametrize('rows, how', [
+    # (section, return period, areaperil, intensity) as read
+    ([(10, 10, 1, 1.), (10, 20, 1, 2.), (2, 10, 5, 1.), (2, 10, 6, 3.)], 'whole sections out of order'),
+    ([(2, 20, 5, 1.), (2, 10, 5, 1.), (10, 10, 1, 1.)], 'a section out of order inside'),
+    ([(2, 10, 6, 1.), (10, 10, 1, 1.), (2, 10, 5, 1.)], 'a section split over two blocks'),
+])
+def test_the_hazard_case_is_sorted_however_its_rows_arrive(rows, how):
+    """sort_hazard_case gives the full order, whether whole sections only need moving or the rows need sorting."""
+    df = pd.DataFrame(rows, columns=['section_id', 'return_period', 'areaperil_id', 'intensity'])
+    expected = df.sort_values(['section_id', 'return_period', 'areaperil_id', 'intensity'], kind='stable')
+    pd.testing.assert_frame_equal(sort_hazard_case(df), expected)
 
 
 def test_opening_the_footprint_loads_its_sections(tmp_path, footprint_reads):

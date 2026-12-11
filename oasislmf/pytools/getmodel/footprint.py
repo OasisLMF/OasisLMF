@@ -35,7 +35,7 @@ from oasislmf.pytools.common.data import (
 )
 from oasislmf.pytools.getmodel.dynamic_footprint import (
     LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, bracket_rows, collapse, empty_distributions, interpolate_brackets,
-    is_sorted, merge_sections, section_areaperils)
+    is_sorted, merge_sections, section_areaperils, sorted_within_sections)
 
 logger = logging.getLogger(__name__)
 
@@ -1024,10 +1024,7 @@ class FootprintParquetDynamic(Footprint):
             df_hazard_case = sort_hazard_case(df_hazard_case)
             validate_hazard_case(df_hazard_case)
             return df_hazard_case
-        section_id = df_hazard_case['section_id'].to_numpy()
-        if len(section_id) > 1 and (section_id[1:] < section_id[:-1]).any():
-            df_hazard_case = df_hazard_case.iloc[np.argsort(section_id, kind='stable')]
-        return df_hazard_case
+        return in_section_order(df_hazard_case)
 
     def _hazard_case_dataset(self, partitions):
         """The partitioned hazard case discovered once, for a read of most of its sections; else None.
@@ -1352,13 +1349,30 @@ def sort_hazard_case(df_hazard_case):
     hazard_case_runs), and an event reads only the runs of its sections' two brackets. Within a run
     by areaperil_id, intensity, the order interpolate_brackets walks a bracket in.
 
-    Data already in this order is returned as is: checking costs a fraction of sorting.
+    Data already in this order is returned as is: checking costs a fraction of sorting. So is data whose
+    sections are each in order but not in section order, as a filtered dataset read gives a hazard case
+    sorted on disk (partitions listed by directory name: section_id=10 before section_id=2): only
+    whole sections are moved, at a small fraction of the cost of the full sort.
     """
     columns = ['section_id', 'return_period', 'areaperil_id', 'intensity']
-    if all(df_hazard_case[column].dtype.kind in 'iuf' for column in columns) and is_sorted(
-            *(df_hazard_case[column].to_numpy() for column in columns)):
-        return df_hazard_case
+    if all(df_hazard_case[column].dtype.kind in 'iuf' for column in columns):
+        values = [df_hazard_case[column].to_numpy() for column in columns]
+        if is_sorted(*values):
+            return df_hazard_case
+        if sorted_within_sections(*values):
+            # a section split over several blocks of rows may still be out of order once joined up
+            df_sections = in_section_order(df_hazard_case)
+            if is_sorted(*(df_sections[column].to_numpy() for column in columns)):
+                return df_sections
     return df_hazard_case.sort_values(columns, kind='stable')
+
+
+def in_section_order(df_hazard_case):
+    """``df_hazard_case`` with whole sections moved into section order, the rows of each kept in theirs."""
+    section_id = df_hazard_case['section_id'].to_numpy()
+    if len(section_id) > 1 and (section_id[1:] < section_id[:-1]).any():
+        return df_hazard_case.iloc[np.argsort(section_id, kind='stable')]
+    return df_hazard_case
 
 
 def hazard_case_runs(section_id, return_period, start=0):

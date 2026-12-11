@@ -62,6 +62,23 @@ def is_sorted(section_id, return_period, areaperil_id, intensity):
 
 
 @nb.njit(cache=True)
+def sorted_within_sections(section_id, return_period, areaperil_id, intensity):
+    """is_sorted, except that a section may follow any other: only rows of the same section are compared."""
+    for i in range(1, len(section_id)):
+        if section_id[i] != section_id[i - 1]:
+            continue
+        if return_period[i] != return_period[i - 1]:
+            if return_period[i] < return_period[i - 1]:
+                return False
+        elif areaperil_id[i] != areaperil_id[i - 1]:
+            if areaperil_id[i] < areaperil_id[i - 1]:
+                return False
+        elif intensity[i] < intensity[i - 1]:
+            return False
+    return True
+
+
+@nb.njit(cache=True)
 def empty_distributions(section_id, return_period, areaperil_id, probability):
     """Flag the rows of each (section_id, return_period, areaperil_id) distribution whose probabilities add up to 0 or less.
 
