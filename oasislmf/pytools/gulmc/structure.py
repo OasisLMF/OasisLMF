@@ -385,6 +385,18 @@ def align_conditional_damage_axis(conditional_vuln_array, Ndamage_bins_max):
     )
 
 
+@nb.njit(cache=True)
+def _fill_group_areaperil_areaperil_idxs(item_map_ja_offsets, item_map_ja_mixed_cdf_group_areaperil_idxs, out):
+    """Write into ``out``, at each item map entry's group areaperil, the index of the entry's areaperil.
+
+    The loop over the offsets replaces a ``np.repeat`` of the areaperil indices, a temporary as long
+    as the group areaperils (about 450 MB for JBA India flood).
+    """
+    for areaperil_idx in range(item_map_ja_offsets.shape[0] - 1):
+        for entry in range(item_map_ja_offsets[areaperil_idx], item_map_ja_offsets[areaperil_idx + 1]):
+            out[item_map_ja_mixed_cdf_group_areaperil_idxs[entry]] = areaperil_idx
+
+
 def build_vuln_idx_to_cond_idx(items, item_is_aggregate, cond_vuln_ids, n_vulns):
     """Map each vulnerability's dense index to its conditional (damage-transition) matrix row.
 
@@ -413,7 +425,7 @@ def build_vuln_idx_to_cond_idx(items, item_is_aggregate, cond_vuln_ids, n_vulns)
     if cond_vuln_ids.shape[0] == 0:
         return vuln_idx_to_cond_idx
 
-    present = np.isin(items['vulnerability_id'], cond_vuln_ids) & ~item_is_aggregate
+    present = isin_sorted(items['vulnerability_id'], cond_vuln_ids, sorted_unique=True) & ~item_is_aggregate
     # cond_vuln_ids is ascending, so searchsorted gives the conditional row
     vuln_idx_to_cond_idx[items['vulnerability_idx'][present]] = \
         np.searchsorted(cond_vuln_ids, items['vulnerability_id'][present]).astype(np.int64)
@@ -702,7 +714,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     blended_areaperil_ja_placement_offsets, blended_areaperil_ja_placements = build_areaperil_placements(
         blended_areaperil_ja_offsets, blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_areaperil_j)
     # an item counts once in its coverage however many areaperils it reads
-    np.add.at(coverages['max_items'], items['coverage_id'], 1)
+    coverages['max_items'] += np.bincount(items['coverage_id'], minlength=coverages.shape[0]).astype(coverages.dtype['max_items'])
 
     # --- item map (areaperil -> group areaperils) ------------------------------
     (item_map_ja_areaperil_ids, item_map_ja_offsets,
@@ -718,8 +730,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     item_map_ja_id_ind = id_index_build(item_map_ja_areaperil_ids)
     # each group areaperil is one item map entry: its areaperil, by which gulmc reads its hazard
     mixed_cdf_group_areaperil_ja_areaperil_idxs = np.empty(n_mixed_cdf_group_areaperils, dtype=oasis_int)
-    mixed_cdf_group_areaperil_ja_areaperil_idxs[item_map_ja_mixed_cdf_group_areaperil_idxs] = np.repeat(
-        np.arange(item_map_ja_areaperil_ids.shape[0], dtype=oasis_int), np.diff(item_map_ja_offsets))
+    _fill_group_areaperil_areaperil_idxs(item_map_ja_offsets, item_map_ja_mixed_cdf_group_areaperil_idxs,
+                                         mixed_cdf_group_areaperil_ja_areaperil_idxs)
     # an aggregate group keeps vulnerability_idx 0, never read (see generate_item_map)
     items['vulnerability_idx'] = mixed_cdf_groups['vulnerability_idx'][item_mixed_cdf_groups]
 
