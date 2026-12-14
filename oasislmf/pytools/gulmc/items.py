@@ -741,11 +741,22 @@ def build_vuln_member_blocks(n_vulns, vuln_idx_to_cond_idx, areaperil_agg_vuln_i
                                              (n_vulns + areaperil_agg_vuln_idx_ja_offsets[:n_agg_blocks + 1]).astype(oasis_int)])
     vuln_member_ja_rows = np.concatenate([single_rows, areaperil_agg_vuln_idx_ja_data['vuln_idx']]).astype(np.int32)
     vuln_member_ja_weights = np.concatenate([np.ones(n_vulns, dtype=np.float64), agg_weights])
-    entry_group = np.repeat(np.arange(mixed_cdf_groups.shape[0]), np.diff(mixed_cdf_group_areaperil_ja_offsets))
-    mixed_cdf_group_areaperil_ja_member_blocks = np.where(
-        mixed_cdf_group_areaperil_ja_agg_blocks >= 0, n_vulns + mixed_cdf_group_areaperil_ja_agg_blocks,
-        mixed_cdf_groups['vulnerability_idx'][entry_group]).astype(np.int32)
+    mixed_cdf_group_areaperil_ja_member_blocks = np.empty(mixed_cdf_group_areaperil_ja_agg_blocks.shape[0], dtype=np.int32)
+    _fill_member_blocks(n_vulns, mixed_cdf_group_areaperil_ja_agg_blocks, mixed_cdf_groups['vulnerability_idx'],
+                        mixed_cdf_group_areaperil_ja_offsets, mixed_cdf_group_areaperil_ja_member_blocks)
     return vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights, mixed_cdf_group_areaperil_ja_member_blocks
+
+
+@nb.njit(cache=True)
+def _fill_member_blocks(n_vulns, agg_blocks, group_vulnerability_idx, group_offsets, member_blocks):
+    """Each group areaperil's member block: its aggregate block after the single ones, else its group's vulnerability index.
+
+    A loop, group by group, as the vectorised form holds three temporaries the size of the result.
+    """
+    for g in range(group_offsets.shape[0] - 1):
+        for e in range(group_offsets[g], group_offsets[g + 1]):
+            block = agg_blocks[e]
+            member_blocks[e] = n_vulns + block if block >= 0 else group_vulnerability_idx[g]
 
 
 def item_is_aggregate_vuln(item_mixed_cdf_groups, mixed_cdf_group_areaperil_ja_offsets, group_areaperil_is_aggregate):
