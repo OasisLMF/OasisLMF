@@ -560,8 +560,8 @@ def run(run_dir,
         # another (see cap_sample_runs). An item computed for every sample takes N * S, so without
         # sparse items the largest coverage sizes it; a sparse item takes its live samples only,
         # and prepare_event_samples gives the size each event needs.
-        coverage_buildings = np.zeros(coverages.shape[0], dtype=np.int64)
-        np.add.at(coverage_buildings, items['coverage_id'], np.abs(items['packed_buildings']).astype(np.int64))
+        coverage_buildings = np.bincount(items['coverage_id'], weights=np.abs(items['packed_buildings']),
+                                         minlength=coverages.shape[0]).astype(np.int64)
         sample_losses = np.zeros(max(1, sample_size if list_item_samples else int(coverage_buildings.max()) * sample_size),
                                  dtype=oasis_float)
         del coverage_buildings
