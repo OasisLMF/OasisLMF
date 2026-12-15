@@ -62,6 +62,7 @@ import sys
 import tempfile
 from collections import Counter
 from functools import partial
+from importlib.metadata import entry_points
 
 import pandas as pd
 
@@ -1902,6 +1903,48 @@ def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings, path=None)
         analysis_settings.get('model_supplier_id'),
         analysis_settings.get('model_name_id'))
     return inferred_gulcalc_cmd if shutil.which(inferred_gulcalc_cmd, path=path) else None
+
+
+# splits a line of a kernel script into words: whitespace and the shell operators | & ; ( ) < >
+_SHELL_WORD_SEPARATORS = re.compile(r'[\s|&;()<>]+')
+
+
+def check_kernel_commands_on_path(script_path, path):
+    """Raise before a kernel script starts if an oasislmf command it calls is not on its PATH.
+
+    bash doesn't stop at a missing command: it logs "command not found" and carries on, the
+    processes at the other ends of that command's FIFOs block forever, and when the missing
+    command is ``oasis_exec_monitor.sh`` nothing is left to kill the run, so it hangs (#2285).
+
+    Only commands oasislmf installs are checked (its console scripts and the watchdog), and only
+    those this script calls: a gulpy run doesn't need gulmc. System tools such as ``tee`` and
+    ``awk``, and commands given by full path, are left to the shell. Comment lines are skipped,
+    since the scripts carry commented-out commands such as ``#fmpy ... --create-financial-structure-files``.
+
+    Args:
+        script_path (str): the generated kernel script.
+        path (str): the PATH the script will run with, i.e. ``kernel_env()['PATH']``.
+
+    Raises:
+        OasisException: if any of those commands is not found on ``path``.
+    """
+    oasis_commands = {ep.name for ep in entry_points(group='console_scripts') if ep.value.startswith('oasislmf.')}
+    oasis_commands.add('oasis_exec_monitor.sh')
+
+    words = set()
+    with open(script_path) as script:
+        for line in script:
+            if not line.lstrip().startswith('#'):
+                words.update(_SHELL_WORD_SEPARATORS.split(line))
+
+    missing = sorted(cmd for cmd in words & oasis_commands if shutil.which(cmd, path=path) is None)
+    if missing:
+        raise OasisException(
+            f"Run error: {script_path} calls {', '.join(missing)}, not found on its PATH, so the run would hang. "
+            f"oasislmf installs these with the Python running it, normally in {os.path.dirname(sys.executable)}. "
+            f"Check that oasislmf is fully installed in this environment, or add the directory that holds them to PATH. "
+            f"PATH searched: {path}"
+        )
 
 
 # where a complex model's maintainer finds what building packing asks of their gulcalc

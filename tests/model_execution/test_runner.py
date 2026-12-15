@@ -6,11 +6,24 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 from unittest.mock import patch
 
+import pytest
+
 from oasislmf.execution import bash, runner
 from oasislmf.execution.resource_monitor import ResourceMonitor
-from oasislmf.execution.bash import bash_params, get_complex_model_cmd
+from oasislmf.execution.bash import bash_params, genbash, get_complex_model_cmd
 from oasislmf.execution.runner import rerun
 from oasislmf.utils.exceptions import OasisException
+
+
+@pytest.fixture(autouse=True)
+def _skip_kernel_command_check():
+    """Most tests here mock genbash/create_bash_*, so there is no script for the #2285 PATH check to read.
+
+    TestCheckKernelCommandsOnPath tests the check itself, and patches the runner's reference again where
+    it tests the call sites.
+    """
+    with mock.patch('oasislmf.execution.runner.check_kernel_commands_on_path'):
+        yield
 
 
 class TestSnapshotLogDir(TestCase):
@@ -655,3 +668,109 @@ class TestKernelEnv(TestCase):
         for call in popen.call_args_list:
             self.assertEqual(call.kwargs['env']['PATH'], os.pathsep.join([self.bin_dir, '/usr/bin']))
         self.assertEqual(popen.call_count, 2)
+
+
+class TestCheckKernelCommandsOnPath(TestCase):
+    """#2285 part 2: a run fails fast, naming the command, instead of hanging when a kernel command is missing."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bin_dir = os.path.join(self.tmp.name, 'bin')
+        os.makedirs(self.bin_dir)
+        self.script = os.path.join(self.tmp.name, 'run_kernel.sh')
+
+    def _install(self, *names):
+        for name in names:
+            tool = os.path.join(self.bin_dir, name)
+            with open(tool, 'w') as f:
+                f.write('#!/bin/sh\n')
+            os.chmod(tool, 0o755)
+
+    def _write_script(self, *lines):
+        with open(self.script, 'w') as f:
+            f.write('\n'.join(('#!/bin/bash',) + lines) + '\n')
+
+    def _missing(self):
+        """The command names the check reports, or [] when it passes."""
+        try:
+            bash.check_kernel_commands_on_path(self.script, self.bin_dir)
+        except OasisException as e:
+            return str(e).split(' calls ')[1].split(', not found')[0].split(', ')
+        return []
+
+    def test_passes_when_every_command_is_found(self):
+        self._install('evepy', 'gulmc', 'oasis_exec_monitor.sh')
+        self._write_script('oasis_exec_monitor.sh $$ $LOG_DIR & pid0=$!',
+                           '( ( evepy 1 2 | gulmc -S10 -L0 -a0 > fifo/gul_P1 ) 2>> $LOG_DIR/stderror.err ) & pid1=$!')
+        self.assertEqual(self._missing(), [])
+
+    def test_names_every_missing_command_wherever_it_is_called(self):
+        self._install('evepy')
+        self._write_script('( ( evepy 1 2 | gulmc -S10 | tee fifo/gul_P1 | fmpy -a2 > fifo/il_P1 ) 2>> err ) & pid1=$!',
+                           '( summarypy -t gul -1 fifo/gul_S1_summary_P1 < fifo/gul_P1 ) 2>> err &',
+                           'katpy -s -f bin -i work/kat/a -o output/a.csv & kpid1=$!',
+                           'n=$(lecpy -h)')
+        self.assertEqual(self._missing(), ['fmpy', 'gulmc', 'katpy', 'lecpy', 'summarypy'])
+
+    def test_only_commands_the_script_calls_are_checked(self):
+        self._install('evepy', 'gulpy', 'modelpy')
+        self._write_script('( ( evepy 1 2 | modelpy | gulpy -S10 > fifo/gul_P1 ) 2>> err ) & pid1=$!')
+        self.assertEqual(self._missing(), [])
+
+    def test_comment_lines_are_not_commands(self):
+        self._write_script('# --- Do ground up loss computes ---', '    #fmpy -a2 --create-financial-structure-files')
+        self.assertEqual(self._missing(), [])
+
+    def test_system_tools_and_full_paths_are_left_to_the_shell(self):
+        self._write_script('mkfifo fifo/gul_P1', 'tee < fifo/a fifo/b > /dev/null & pid1=$!',
+                           '/opt/model/bin/gulmc -S10 > fifo/gul_P1', 'cp work/gulmc.log log/')
+        self.assertEqual(self._missing(), [])
+
+    def test_error_names_the_python_bin_dir_and_path(self):
+        self._write_script('evepy 1 2 > fifo/gul_P1')
+        with mock.patch.object(bash.sys, 'executable', '/envs/oasis/bin/python'), \
+                self.assertRaisesRegex(OasisException, r'calls evepy, not found') as ctx:
+            bash.check_kernel_commands_on_path(self.script, self.bin_dir)
+        self.assertIn('/envs/oasis/bin', str(ctx.exception))
+        self.assertIn(f'PATH searched: {self.bin_dir}', str(ctx.exception))
+
+    def test_generated_scripts(self):
+        """The commands found in real genbash output follow the run's settings."""
+        summaries = [{'id': 1, 'ord_output': {'elt_sample': True}}]
+        settings = {'model_supplier_id': 's', 'model_name_id': 'm', 'number_of_samples': 1,
+                    'gul_output': True, 'gul_summaries': summaries, 'il_output': True, 'il_summaries': summaries}
+        cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, cwd)
+
+        genbash(1, settings, fifo_tmp_dir=False, filename=self.script)
+        self.assertEqual(self._missing(), ['eltpy', 'evepy', 'fmpy', 'gulmc', 'katpy', 'oasis_exec_monitor.sh', 'summarypy'])
+
+        genbash(1, settings, fifo_tmp_dir=False, filename=self.script, gulmc=False, stderr_guard=False)
+        self.assertEqual(self._missing(), ['eltpy', 'evepy', 'fmpy', 'gulpy', 'katpy', 'modelpy', 'summarypy'])
+
+        self._install('eltpy', 'evepy', 'fmpy', 'gulpy', 'katpy', 'modelpy', 'summarypy')
+        self.assertEqual(self._missing(), [])
+
+    def test_runners_check_the_script_before_starting_it(self):
+        """run, run_analysis and run_outputs check the PATH the script will get, and stop before starting it."""
+        kernel_path = os.pathsep.join([self.bin_dir, '/usr/bin'])
+        params = dict(filename=self.script, bash_trace=False, stderr_guard=False, fifo_queue_dir='fifo/',
+                      disable_resource_report=True)
+        with mock.patch.dict(os.environ, {'PATH': '/usr/bin'}), \
+                mock.patch.object(bash.sys, 'executable', os.path.join(self.bin_dir, 'python')), \
+                mock.patch('oasislmf.execution.runner.check_kernel_commands_on_path',
+                           side_effect=OasisException('missing')) as check, \
+                mock.patch('oasislmf.execution.runner.genbash'), \
+                mock.patch('oasislmf.execution.runner.bash_wrapper'), \
+                mock.patch('oasislmf.execution.runner.create_bash_analysis', return_value=1), \
+                mock.patch('oasislmf.execution.runner.create_bash_outputs', return_value=1), \
+                mock.patch('oasislmf.execution.runner.subprocess.Popen') as popen:
+            for start in (lambda: runner.run({'model_supplier_id': 's', 'model_name_id': 'm'}, filename=self.script),
+                          lambda: runner.run_analysis(**dict(params)),
+                          lambda: runner.run_outputs(**dict(params))):
+                with self.assertRaisesRegex(OasisException, 'missing'):
+                    start()
+        self.assertEqual(check.call_args_list, [mock.call(self.script, kernel_path)] * 3)
+        popen.assert_not_called()
