@@ -276,8 +276,10 @@ def get_idx(arr, key):
     if mode == MODE_SORTED_UNIFORM:
         return np.uint32(_interp_search(data, key))
     if mode == MODE_SORTED_NONUNIFORM:
-        pos = lower_bound(data, 0, data.shape[0], key)
-        return np.uint32(pos) if pos < data.shape[0] and data[pos] == key else NOT_FOUND
+        # a sorted index holds at least one key, where a search past them all stops. Its position
+        # is read unchecked: a range check there keeps a refcount of arr on every lookup
+        pos = lower_bound(data, 0, data.shape[0] - 1, key)
+        return np.uint32(pos) if data[pos] == key else NOT_FOUND
     return NOT_FOUND
 
 
