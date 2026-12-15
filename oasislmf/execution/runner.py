@@ -9,7 +9,7 @@ import time
 from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
-from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
+from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, check_kernel_commands_on_path, create_bash_analysis,
                    create_bash_outputs, genbash, has_platform_progress, kernel_env, resolve_custom_gulcalc_cmd)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
@@ -257,6 +257,7 @@ def run(analysis_settings,
         log_level=log_level,
         **kwargs,
     )
+    check_kernel_commands_on_path(filename, env['PATH'])
     if has_platform_progress(kwargs.get('analysis_pk')):
         oasis_ping({'analysis_pk': kwargs['analysis_pk'], **progress_totals})
     monitor = ResourceMonitor(
@@ -349,6 +350,8 @@ def run_analysis(**params):
                       log_sub_dir=params.get("process_number", None),
                       process_number=params.get("process_number", None)):
         gul_processes = create_bash_analysis(**params)
+    env = kernel_env()
+    check_kernel_commands_on_path(params['filename'], env['PATH'])
     if has_platform_progress(params.get('analysis_pk')):
         oasis_ping({'analysis_pk': params['analysis_pk'], 'gul_processes': gul_processes})
 
@@ -358,7 +361,7 @@ def run_analysis(**params):
     monitor_dir = os.path.join(log_root, str(process_number)) if process_number else log_root
     monitor = ResourceMonitor(output_dir=monitor_dir, poll_interval=resource_monitor_interval, generate_report=False,
                               enabled=not disable_resource_report)
-    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=kernel_env())
+    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=env)
     monitor.start(proc.pid)
     stdout, _ = proc.communicate()
     monitor.stop()
@@ -391,6 +394,8 @@ def run_outputs(**params):
     with bash_wrapper(params['filename'], params['bash_trace'], params['stderr_guard'],
                       log_sub_dir='out'):
         outputs_total = create_bash_outputs(**params)
+    env = kernel_env()
+    check_kernel_commands_on_path(params['filename'], env['PATH'])
     if has_platform_progress(params.get('analysis_pk')):
         oasis_ping({'analysis_pk': params['analysis_pk'], 'outputs_total': outputs_total})
 
@@ -398,7 +403,7 @@ def run_outputs(**params):
     log_root = os.path.join(run_dir, 'log')
     monitor = ResourceMonitor(output_dir=os.path.join(log_root, 'out'), poll_interval=resource_monitor_interval,
                               log_root=log_root, enabled=not disable_resource_report)
-    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=kernel_env())
+    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=env)
     monitor.start(proc.pid)
     stdout, _ = proc.communicate()
     monitor.stop()
