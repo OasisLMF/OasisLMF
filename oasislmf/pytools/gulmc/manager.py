@@ -24,7 +24,7 @@ from numba.types import int32 as nb_int32
 from numba.types import int64 as nb_int64
 
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import areaperil_int, oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
+from oasislmf.pytools.common.data import oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
                                                   max_emitted_blocks, stream_info_to_bytes, write_mv_to_stream)
@@ -53,7 +53,7 @@ from oasislmf.pytools.gulmc.common import (DAMAGE_TYPE_ABSOLUTE,
                                            gulmc_compute_info_type, kept_sample_dtype, listed_item_dtype,
                                            listed_sample_dtype, location_info_dtype, location_slot_dtype,
                                            sample_value_dtype)
-from oasislmf.pytools.common.id_index import (get_idx as id_index_get_idx, get_idx_sorted_batch as id_index_get_idx_sorted_batch,
+from oasislmf.pytools.common.id_index import (get_idx as id_index_get_idx, get_idx_from as id_index_get_idx_from,
                                               NOT_FOUND as ID_INDEX_NOT_FOUND, intersect_sorted, lower_bound)
 from oasislmf.pytools.utils import redirect_logging
 from oasislmf.utils.ping import EventProgress
@@ -2599,29 +2599,22 @@ def process_areaperils_in_footprint(event_footprint,
     n_rows = len(event_footprint)
     haz_pdf = np.empty(n_rows, dtype=haz_arr_type)  # max size
 
-    # the event's areaperils, a run of rows each, looked up together: they come mostly ascending
-    run_starts = np.empty(n_rows + 1, dtype=np.int64)
-    run_areaperil_ids = np.empty(n_rows, dtype=areaperil_int)
-    n_runs = 0
-    for row in range(n_rows):
-        if row == 0 or event_footprint[row]['areaperil_id'] != event_footprint[row - 1]['areaperil_id']:
-            run_starts[n_runs] = row
-            run_areaperil_ids[n_runs] = event_footprint[row]['areaperil_id']
-            n_runs += 1
-    run_starts[n_runs] = n_rows
-    run_ap_inds = np.empty(n_runs, dtype=np.uint32)
-    id_index_get_idx_sorted_batch(areaperil_id_ind, run_areaperil_ids[:n_runs], run_ap_inds)
-
-    # the hazard pdf of each areaperil some item has
+    # the hazard pdf of each areaperil some item has, a run of rows each
     haz_arr_i = 0
     arr_ptr_end = 0
     haz_arr_ptr[0] = 0
-    for run in range(n_runs):
-        if run_ap_inds[run] == ID_INDEX_NOT_FOUND:
+    hint = 0
+    run_end = 0
+    while run_end < n_rows:
+        start = run_end
+        areaperil_id = event_footprint[start]['areaperil_id']
+        while run_end < n_rows and event_footprint[run_end]['areaperil_id'] == areaperil_id:
+            run_end += 1
+        ap_ind, hint = id_index_get_idx_from(areaperil_id_ind, areaperil_id, hint)
+        if ap_ind == ID_INDEX_NOT_FOUND:
             continue
-        ap_inds[haz_arr_i] = run_ap_inds[run]
-        start = run_starts[run]
-        for row in range(start, run_starts[run + 1]):
+        ap_inds[haz_arr_i] = ap_ind
+        for row in range(start, run_end):
             haz_pdf[arr_ptr_end]['probability'] = event_footprint[row]['probability']
             haz_pdf[arr_ptr_end]['intensity_bin_id'] = event_footprint[row]['intensity_bin_id']
             if dynamic_footprint is not None:
@@ -3082,10 +3075,8 @@ SampleWorkspace = namedtuple('SampleWorkspace', ['listed_samples', 'sample_value
 
 # prepare_event_samples' per-location state, for the run (see new_location_state): per location
 # (location_info_dtype) and per (location, blended areaperil) slot (location_slot_dtype), each
-# placement item's slot, and the event's locations. Per blended areaperil, the event its placements
-# with hazard were last gathered in (blend_stamp) and their range [start, end) of haz_placements,
-# ascending (blend_haz_range); kept across events and grown to the largest, with the radix sort's
-# scratch they are sorted in (haz_sort_buf, sort_counts)
+# placement item's slot, and the event's locations. Per blend, the event its hazard placements were
+# last sorted in and their range of haz_placements; then the radix sort's scratch
 LocationState = namedtuple('LocationState', ['location_info', 'location_slots', 'placement_item_slots',
                                              'event_locations', 'blend_stamp', 'blend_haz_range', 'haz_placements',
                                              'haz_sort_buf', 'sort_counts'])
@@ -3186,12 +3177,9 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
     ``listed`` is set (0 here, its row of ``listed_items`` once its batch is listed), and only those
     samples are computed. Placement is per location, shared by its items (its coverages and
     perils), so they are found once per location: the placements where one of the blends its items
-    read has hazard, each once. They come from the footprint rather than from every sample: per
-    blend, once per event whatever its locations, the placements that read its areaperils with
-    hazard (``haz_group_areaperils`` through ``blended_areaperil_ja_placements``), sorted; then per
-    location, its own placements (ascending) intersected with them (see intersect_sorted), whose
-    samples are a range of ``placement_location_ja_codes``. A debug run, which writes every sample's
-    random values, takes every placement of the location.
+    read has hazard, each once: per blend, once per event, the placements reading its areaperils
+    with hazard, sorted; per location, its own placements intersected with them, whose samples are
+    a range of ``placement_location_ja_codes``. A debug run takes every placement of the location.
 
     Per location, kept in ``location_info``: its last position, the last code an item reaches, and
     its items. Per position, how a batch is cut there (see plan_batch). Per rng group, the
@@ -3319,7 +3307,7 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
                     continue  # no item of the event reads this blend here
                 blend = location_slots[slot]['blend']
                 if blend_stamp[blend] != event_tag:
-                    # the blend's placements with hazard: each areaperil's are ascending, together sorted
+                    # the blend's placements with hazard, sorted
                     blend_stamp[blend] = event_tag
                     group = location_slots[slot]['group']
                     group_start = mixed_cdf_group_areaperil_ja_offsets[group]
@@ -3333,9 +3321,8 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
                         for pos in range(pos_start, pos_end):
                             haz_placements[n_haz_placements] = blended_areaperil_ja_placements[pos]
                             n_haz_placements += 1
-                    if haz_sort_buf.shape[0] < n_haz_placements - haz_start:
-                        haz_sort_buf = np.empty(2 * (n_haz_placements - haz_start), dtype=np.int64)
-                    # the placements are their own payload: one array, moved as both
+                    haz_sort_buf = _reserved(haz_sort_buf, 0, n_haz_placements - haz_start)  # scratch: nothing kept
+                    # no payload: the placements are passed as their own
                     sort_codes(haz_placements, haz_placements, haz_start, n_haz_placements,
                                blended_areaperil_placement_ja_offsets[blend + 1] - blended_areaperil_placement_ja_offsets[blend],
                                haz_sort_buf, haz_sort_buf, location_state.sort_counts)

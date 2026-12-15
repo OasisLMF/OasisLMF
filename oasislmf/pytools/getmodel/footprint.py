@@ -88,8 +88,7 @@ def select_row_groups(metadata, sorted_areaperil_ids):
         if stats is None or not stats.has_min_max:
             keep.append(i)
             continue
-        j = np.searchsorted(sorted_areaperil_ids, stats.min)
-        if j < len(sorted_areaperil_ids) and sorted_areaperil_ids[j] <= stats.max:
+        if has_number_in_range(sorted_areaperil_ids, stats.min, stats.max):
             keep.append(i)
     return keep
 
@@ -445,8 +444,8 @@ class FootprintBin(Footprint):
             if not self.areaperil_in_range(event_id, self.events_dict):
                 return None
 
-        idx = np.searchsorted(self.footprint_index['event_id'], event_id)
-        if idx >= len(self.footprint_index) or self.footprint_index['event_id'][idx] != event_id:
+        idx = int(index_sorted(event_id, self.footprint_index['event_id']))
+        if idx < 0:
             return None
         event_info = self.footprint_index[idx]
         data = self.footprint[int(event_info['offset']): int(event_info['offset']) + int(event_info['size'])]

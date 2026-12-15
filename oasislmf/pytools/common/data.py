@@ -108,8 +108,7 @@ def unique_sorted(values):
 def index_sorted(values, sorted_keys):
     """Each of ``values``' position in the ascending ``sorted_keys`` (its first, if repeated), -1 where absent.
 
-    The numpy counterpart of ``id_index``: whole arrays at once, by binary search. A scalar gives a
-    0-d array.
+    A scalar gives a 0-d array.
 
     >>> index_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 9]))
     array([ 1, -1, -1,  0])
@@ -127,9 +126,7 @@ def index_sorted(values, sorted_keys):
 def isin_sorted(values, test_values, sorted_unique=False):
     """``np.isin(values, test_values)`` by binary search over the sorted ``test_values`` (see index_sorted).
 
-    For integer arrays; the result has the shape of ``values``. ``sorted_unique=True`` takes
-    ``test_values`` as already ascending (repeats do no harm), skipping their sort: for a caller
-    testing many arrays against the same large set.
+    ``sorted_unique=True`` takes ``test_values`` as already ascending, skipping their sort.
 
     >>> isin_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 5]))
     array([ True, False, False,  True])

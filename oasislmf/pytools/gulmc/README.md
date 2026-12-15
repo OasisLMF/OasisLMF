@@ -29,8 +29,7 @@ gul/
 ├── random.py       # Random number generation (Mersenne Twister, Latin Hypercube, Latin Hypercube on Philox)
 ├── core.py         # get_gul(), compute_mean_loss(), apply_alloc_rule(), split_tiv_*(), Hermite terms, loss_correlation()
 ├── manager.py      # add_run(), cap_sample_runs(), write_item(), adjust_byte_mv_size()
-├── structure.py    # coverage_building_counts()
-└── utils.py        # binary_search()
+└── structure.py    # coverage_building_counts()
 ```
 
 and `common/damage_cdf.py` (damage cdf table and mixing, shared with getmodel).

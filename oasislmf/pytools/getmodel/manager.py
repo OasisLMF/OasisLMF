@@ -37,7 +37,7 @@ from oasislmf.pytools.common.data import (
 )
 from oasislmf.pytools.common.id_index import (
     build as id_index_build,
-    get_idx as id_index_get_idx,
+    get_idx_from as id_index_get_idx_from,
     NOT_FOUND as ID_INDEX_NOT_FOUND,
 )
 from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils
@@ -1025,6 +1025,7 @@ def doCdf(event_id, footprint,
     float_scratch_words = float_scratch.view(oasis_int)
     cursor = 0
     n_touched = 0
+    ap_hint = 0  # the footprint's areaperils come mostly ascending (see id_index.get_idx_from)
 
     record_i = 0
     while record_i < n_records:
@@ -1032,7 +1033,7 @@ def doCdf(event_id, footprint,
         run_start = record_i
         while record_i < n_records and footprint[record_i]['areaperil_id'] == areaperil_id[0]:
             record_i += 1
-        areaperil_idx = id_index_get_idx(areaperil_id_ind, areaperil_id[0])
+        areaperil_idx, ap_hint = id_index_get_idx_from(areaperil_id_ind, areaperil_id[0], ap_hint)
         if areaperil_idx == ID_INDEX_NOT_FOUND:
             continue
 
