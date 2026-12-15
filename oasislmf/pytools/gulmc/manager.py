@@ -1263,33 +1263,38 @@ def draw_correlation_samples(compute_info, item, damage_rval_adj, hazard_rng_ind
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def member_cdf_at(table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights, block, condition, damage_bin):
-    """A member block's damage cdf at one damage bin, under one condition: its members' cdfs by weight."""
+def member_cdf_at(cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights, block, condition, damage_bin):
+    """A member block's damage cdf at one damage bin, under one condition: its members' cdfs by weight.
+
+    ``cdf_table[row, condition, damage_bin]`` is ``vuln_cdf`` (condition: intensity bin id) or ``cond_cdf``
+    (condition: the source coverage's damage bin id), see ``common/damage_cdf.py``.
+    """
     value = 0.
     for member in range(vuln_member_ja_offsets[block], vuln_member_ja_offsets[block + 1]):
-        value += vuln_member_ja_weights[member] * table[vuln_member_ja_rows[member], condition, damage_bin]
+        value += vuln_member_ja_weights[member] * cdf_table[vuln_member_ja_rows[member], condition, damage_bin]
     return value
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def accumulate_condition_hermite(scaling_factor, table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+def accumulate_condition_hermite(scaling_factor, cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
                                  block, condition_ids, condition_probs, n_conditions, weight, damage_bins_interpolation,
                                  norm_inv_parameters, norm_inv_cdf, curve_buf, hermite_part, hermite_he_lo, hermite_he_hi):
     """Add the Hermite terms of E[loss | damage uniform] for one areaperil into ``hermite_part``.
 
     The condition (hazard bin, or source damage bin) is drawn independently of the damage uniform,
     so what the damage copula correlates is the probability-weighted mixture of the per-condition
-    curves, ``weight`` times each.
+    curves, ``weight`` times each. ``cdf_table`` is ``vuln_cdf`` for hazard bins, ``cond_cdf`` for
+    source damage bins (see ``common/damage_cdf.py``).
     """
     for condition_i in range(n_conditions):
         probability = condition_probs[condition_i]
         if probability <= 0.:
             continue
-        for damage_bin_i in range(table.shape[2]):
+        for damage_bin_i in range(cdf_table.shape[2]):
             curve_buf[damage_bin_i] = 0.
-        add_member_cdfs(curve_buf, 1., table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
-                        block, condition_ids[condition_i], table.shape[2])
-        accumulate_hermite_coeffs_into(scaling_factor, curve_buf, damage_bins_interpolation, cdf_length(curve_buf, table.shape[2]),
+        add_member_cdfs(curve_buf, 1., cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+                        block, condition_ids[condition_i], cdf_table.shape[2])
+        accumulate_hermite_coeffs_into(scaling_factor, curve_buf, damage_bins_interpolation, cdf_length(curve_buf, cdf_table.shape[2]),
                                        weight * probability, norm_inv_parameters['x_min'], norm_inv_parameters['inv_factor'],
                                        norm_inv_cdf, hermite_part, hermite_he_lo, hermite_he_hi)
 
@@ -1395,18 +1400,18 @@ def shared_damage_row(key, item_stamp, damage_row_table):
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
+def fill_damage_row(row_cdf_buf, row_lengths, row, cdf_table, cdf_table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
                     vuln_member_ja_weights, block, condition):
     """Write a member block's damage cdf under one condition into row ``row`` of the item's row buffer.
 
-    A single vulnerability's is its table row; an aggregate's, its members' cdfs by weight. Only the
+    A single vulnerability's is its row of ``cdf_table``; an aggregate's, its members' cdfs by weight. Only the
     first ``row_lengths[row]`` entries are valid.
     """
     n_bins = 0
     for member in range(vuln_member_ja_offsets[block], vuln_member_ja_offsets[block + 1]):
-        n_bins = max(n_bins, table_lengths[vuln_member_ja_rows[member], condition])
+        n_bins = max(n_bins, cdf_table_lengths[vuln_member_ja_rows[member], condition])
     for damage_bin_i in range(n_bins):
-        row_cdf_buf[row, damage_bin_i] = member_cdf_at(table, vuln_member_ja_offsets, vuln_member_ja_rows,
+        row_cdf_buf[row, damage_bin_i] = member_cdf_at(cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows,
                                                        vuln_member_ja_weights, block, condition, damage_bin_i)
     row_lengths[row] = n_bins
 
@@ -1451,7 +1456,7 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                        areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
                        haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, damage_row_of, damage_row_table,
                        item_stamp,
-                       table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+                       cdf_table, cdf_table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
                        mixed_eff_damage_cdf, n_mixed, damage_bin_scaling,
                        damage_bins, out, is_dependent, src_bin_out, parent_bins):
     """Write the per-sample gul (or debug random values) for one building of one item into ``out``.
@@ -1495,11 +1500,11 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
         damage_row_table (np.array[int64, 2d]): the item's rows by (member block, condition), see
           ``shared_damage_row``.
         item_stamp (int): this item's stamp.
-        table (np.array[oasis_float, 3d]): the damage cdfs sampled from, ``vuln_cdf`` or, for a
+        cdf_table (np.array[oasis_float, 3d]): the damage cdfs sampled from, ``vuln_cdf`` or, for a
           dependent, ``cond_cdf``.
-        table_lengths (np.array[int32, 2d]): their lengths.
+        cdf_table_lengths (np.array[int32, 2d]): their lengths.
         vuln_member_ja_offsets (np.array[oasis_int]): per member block, its members.
-        vuln_member_ja_rows (np.array[int32]): per member, its row of ``table``.
+        vuln_member_ja_rows (np.array[int32]): per member, its row of ``cdf_table``.
         vuln_member_ja_weights (np.array[float64]): per member, its normalised weight.
         mixed_eff_damage_cdf (np.array[oasis_float]): the item's mixed effective damage cdf, its
           first ``n_mixed`` entries valid. Read under effective_damageability only.
@@ -1562,10 +1567,10 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                 # its damage cdf, built only if no other lookup of the item has the same (block, condition)
                 damage_row_of[lookup, 0] = item_stamp
                 block = areaperil_j_to_member_block[areaperil_j]
-                row = shared_damage_row(block * table.shape[1] + condition, item_stamp, damage_row_table)
+                row = shared_damage_row(block * cdf_table.shape[1] + condition, item_stamp, damage_row_table)
                 if row < 0:
                     row = -(row + 1)
-                    fill_damage_row(row_cdf_buf, row_lengths, row, table, table_lengths, vuln_member_ja_offsets,
+                    fill_damage_row(row_cdf_buf, row_lengths, row, cdf_table, cdf_table_lengths, vuln_member_ja_offsets,
                                     vuln_member_ja_rows, vuln_member_ja_weights, block, condition)
                 damage_row_of[lookup, 1] = row
             row = damage_row_of[lookup, 1]
@@ -1954,8 +1959,8 @@ def _compute_event_losses_core(compute_info,
                 # the damage random values of a single vulnerability are adjusted, an aggregate's not
                 # (its block's adjustment is 1)
                 damage_rval_adj = vuln_adj[mixed_cdf_group_areaperil_ja_member_blocks[group_start]]
-                table = cond_cdf if is_dependent else vuln_cdf
-                table_lengths = cond_cdf_lengths if is_dependent else vuln_cdf_lengths
+                cdf_table = cond_cdf if is_dependent else vuln_cdf
+                cdf_table_lengths = cond_cdf_lengths if is_dependent else vuln_cdf_lengths
                 # none of the item's areaperils is resolved for its samples yet; a dependent resolved
                 # them all above
                 item_stamp += 1
@@ -2108,7 +2113,7 @@ def _compute_event_losses_core(compute_info,
                                        areaperil_j_to_haz_start, areaperil_j_to_Nhaz_bins, areaperil_j_to_member_block,
                                        haz_cdf_buf, haz_bin_id_buf, row_cdf_buf, row_lengths, damage_row_of,
                                        damage_row_table, item_stamp,
-                                       table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
+                                       cdf_table, cdf_table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows,
                                        vuln_member_ja_weights, mixed_eff_damage_cdf, n_mixed, damage_bin_scaling,
                                        damage_bins, sample_losses[out_start:out_start + n_samples], is_dependent,
                                        src_bin_out, parent_bins)

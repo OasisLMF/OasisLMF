@@ -10,8 +10,13 @@ gulpy reads from getmodel is the one gulmc samples under effective damageability
 - ``add_cdf_row`` and ``add_no_loss_mass``: a blended areaperil's cdf, its live areaperils' cdfs
   weighted by probability and the rest of the mass on damage bin index 0 (bin_index 1).
 
+A ``cdf_table`` is one of the two tables ``build_cdf_table`` makes, ``cdf_table[row, condition, damage_bin]``:
+``vuln_cdf``, whose condition is the intensity bin id, or ``cond_cdf`` (coverage dependency), whose
+condition is the source coverage's damage bin id. Its ``cdf_table_lengths[row, condition]`` give each
+row's length as a cdf.
+
 A vulnerability is read through a member block: ``vuln_member_ja_offsets[block]`` to
-``[block + 1]`` index ``vuln_member_ja_rows`` (rows of the table) and ``vuln_member_ja_weights``.
+``[block + 1]`` index ``vuln_member_ja_rows`` (rows of the ``cdf_table``) and ``vuln_member_ja_weights``.
 An ordinary vulnerability is the block holding itself with weight 1, an aggregate one its members
 with their weights.
 """
@@ -112,24 +117,27 @@ def cdf_length(cdf, n_bins):
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def add_member_cdfs(acc, weight, table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights, block, condition,
+def add_member_cdfs(acc, weight, cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights, block, condition,
                     n_bins):
-    """Add ``weight`` times a member block's damage cdf under one condition into the first ``n_bins`` of ``acc``."""
+    """Add ``weight`` times a member block's damage cdf under one condition into the first ``n_bins`` of ``acc``.
+
+    ``cdf_table`` is ``vuln_cdf`` or ``cond_cdf`` (see the module docstring), and ``condition`` its condition id.
+    """
     for member in range(vuln_member_ja_offsets[block], vuln_member_ja_offsets[block + 1]):
         member_weight = weight * vuln_member_ja_weights[member]
         row = vuln_member_ja_rows[member]
         for damage_bin_i in range(n_bins):
-            acc[damage_bin_i] += member_weight * table[row, condition, damage_bin_i]
+            acc[damage_bin_i] += member_weight * cdf_table[row, condition, damage_bin_i]
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')
-def convolve_damage_cdf(acc, table, table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+def convolve_damage_cdf(acc, cdf_table, cdf_table_lengths, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
                         block, condition_ids, condition_probs, n_conditions):
     """Write into ``acc`` a member block's damage cdf weighted by a distribution over its conditions; return its length.
 
     A condition is an intensity bin for a vulnerability (the distribution is the areaperil's hazard)
     or a source damage bin for a conditional one (the source's damage pmf). ``condition_ids`` are
-    the ids, intensity bin or source damage bin, which index ``table`` as they are (see
+    the ids, intensity bin or source damage bin, which index ``cdf_table`` as they are (see
     ``build_cdf_table``). The sum runs only as far as the longest cdf in it: past its length every
     row has reached 1, so the result can end no later. Only that many entries of ``acc`` are written.
     """
@@ -138,13 +146,13 @@ def convolve_damage_cdf(acc, table, table_lengths, vuln_member_ja_offsets, vuln_
         if condition_probs[condition_i] > 0.:
             condition = condition_ids[condition_i]
             for member in range(vuln_member_ja_offsets[block], vuln_member_ja_offsets[block + 1]):
-                n_bins = max(n_bins, table_lengths[vuln_member_ja_rows[member], condition])
+                n_bins = max(n_bins, cdf_table_lengths[vuln_member_ja_rows[member], condition])
     for damage_bin_i in range(n_bins):
         acc[damage_bin_i] = 0.
     for condition_i in range(n_conditions):
         probability = condition_probs[condition_i]
         if probability > 0.:
-            add_member_cdfs(acc, probability, table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
+            add_member_cdfs(acc, probability, cdf_table, vuln_member_ja_offsets, vuln_member_ja_rows, vuln_member_ja_weights,
                             block, condition_ids[condition_i], n_bins)
     return cdf_length(acc, n_bins)
 
