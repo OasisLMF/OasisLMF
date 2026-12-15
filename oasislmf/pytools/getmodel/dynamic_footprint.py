@@ -13,6 +13,8 @@ and 2/3 meet instead of leaving a sliver of probability between them.
 import numba as nb
 import numpy as np
 
+from oasislmf.pytools.common.id_index import lower_bound
+
 LEVEL_SCALE = 10 ** 12
 # levels of different sections this close are the same level: probabilities such as 1/3 are not
 # exact in units of 1 / LEVEL_SCALE, and a section's rows re-ordered by intensity (an interpolation
@@ -141,7 +143,7 @@ def section_areaperils(run_sections, run_offsets, areaperil_id):
 @nb.njit(cache=True)
 def _run_of(run_sections, run_return_periods, section, return_period):
     """The run of rows of (section, return_period), or -1 if the hazard case has none."""
-    r = np.searchsorted(run_sections, section)
+    r = lower_bound(run_sections, 0, run_sections.shape[0], section)
     while r < len(run_sections) and run_sections[r] == section:
         if run_return_periods[r] == return_period:
             return r

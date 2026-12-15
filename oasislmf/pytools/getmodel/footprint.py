@@ -30,8 +30,9 @@ from .common import (
     parquetfootprint_chunked_lookup, footprint_bin_lookup,
     SECTION_MERGE_OPTIONS, SECTION_MERGE_DEFAULT,
 )
+from oasislmf.pytools.common.id_index import lower_bound
 from oasislmf.pytools.common.data import (
-    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed, isin_sorted, unique_sorted
+    footprint_event_dtype, areaperil_int, memmap_or_empty, is_first_entry_zlib_compressed, index_sorted, isin_sorted, unique_sorted
 )
 from oasislmf.pytools.getmodel.dynamic_footprint import (
     LEVEL_SCALE, MERGE_MAX, MERGE_MAX_INDEPENDENT, MERGE_SUM, bracket_rows, collapse, empty_distributions, interpolate_brackets,
@@ -99,7 +100,7 @@ def has_number_in_range(sorted_areaperil_ids, min_areaperil_id, max_areaperil_id
 
     sorted_areaperil_ids must be sorted ascending; unsorted ids give a wrong answer, not an error.
     """
-    j = np.searchsorted(sorted_areaperil_ids, min_areaperil_id)
+    j = lower_bound(sorted_areaperil_ids, 0, sorted_areaperil_ids.shape[0], min_areaperil_id)
     return j < sorted_areaperil_ids.shape[0] and sorted_areaperil_ids[j] <= max_areaperil_id
 
 
@@ -509,8 +510,8 @@ class FootprintBinZ(Footprint):
 
         Returns: (np.array[Event]) the event that was extracted
         """
-        idx = np.searchsorted(self.footprint_index['event_id'], event_id)
-        if idx >= len(self.footprint_index) or self.footprint_index['event_id'][idx] != event_id:
+        idx = int(index_sorted(event_id, self.footprint_index['event_id']))
+        if idx < 0:
             return None
         event_info = self.footprint_index[idx]
         if self.events_dict:
@@ -1144,8 +1145,7 @@ class FootprintParquetDynamic(Footprint):
         if len(run_sections) == 0:
             return None
         event_section = df_event_definition['section_id'].to_numpy(np.int64)
-        at = np.minimum(np.searchsorted(run_sections, event_section), len(run_sections) - 1)
-        df_event_definition = df_event_definition[run_sections[at] == event_section]
+        df_event_definition = df_event_definition[isin_sorted(event_section, run_sections, sorted_unique=True)]
         if df_event_definition.empty:
             return None
         return self._build_from_runs(self.hazard, *self.hazard_runs, df_event_definition, self.confluence_areaperils)
@@ -1242,8 +1242,7 @@ class FootprintParquetDynamic(Footprint):
         # areaperils lying in several sections are merged; intensities stay unfloored until then, as a
         # sum of floors would lose up to a unit per section
         if len(confluences):
-            at = np.minimum(np.searchsorted(confluences, areaperil_id), len(confluences) - 1)
-            merged = confluences[at] == areaperil_id
+            merged = isin_sorted(areaperil_id, confluences, sorted_unique=True)
             if merged.any():
                 order = np.flatnonzero(merged)
                 order = order[np.lexsort((intensity[order], section_id[order], areaperil_id[order]))]

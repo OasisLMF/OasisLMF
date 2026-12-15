@@ -21,7 +21,7 @@ import numba as nb
 import pandas as pd
 import pyarrow as pa
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import (building_count_dtype, isin_sorted, load_as_ndarray, oasis_int, oasis_float, unique_sorted)
+from oasislmf.pytools.common.data import (building_count_dtype, index_sorted, isin_sorted, load_as_ndarray, oasis_int, oasis_float, unique_sorted)
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils, read_blended_areaperil
@@ -183,9 +183,8 @@ def build_coverage_dependency_forest(items, n_coverages):
     if linked.size > 0:
         order = np.argsort(items['item_id'], kind='stable')
         sorted_ids = items['item_id'][order]
-        pos = np.searchsorted(sorted_ids, items['source_item_id'][linked])
-        missing = (pos >= sorted_ids.shape[0]) | (sorted_ids[np.minimum(pos, sorted_ids.shape[0] - 1)]
-                                                  != items['source_item_id'][linked])
+        pos = index_sorted(items['source_item_id'][linked], sorted_ids)
+        missing = pos < 0
         if missing.any():
             raise OasisException(
                 f"coverage dependency: source_item_id(s) "
@@ -425,10 +424,9 @@ def build_vuln_idx_to_cond_idx(items, item_is_aggregate, cond_vuln_ids, n_vulns)
     if cond_vuln_ids.shape[0] == 0:
         return vuln_idx_to_cond_idx
 
-    present = isin_sorted(items['vulnerability_id'], cond_vuln_ids, sorted_unique=True) & ~item_is_aggregate
-    # cond_vuln_ids is ascending, so searchsorted gives the conditional row
-    vuln_idx_to_cond_idx[items['vulnerability_idx'][present]] = \
-        np.searchsorted(cond_vuln_ids, items['vulnerability_id'][present]).astype(np.int64)
+    cond_idx = index_sorted(items['vulnerability_id'], cond_vuln_ids)
+    present = (cond_idx >= 0) & ~item_is_aggregate
+    vuln_idx_to_cond_idx[items['vulnerability_idx'][present]] = cond_idx[present]
     return vuln_idx_to_cond_idx
 
 

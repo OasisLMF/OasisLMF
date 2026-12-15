@@ -3406,7 +3406,9 @@ def window_bytes(plan, coverages, coverage_ids, items_event_data, location_info,
                 n_buildings = abs(items_event_data[item_i]['packed_buildings'])
                 size += (min(n_buildings, window_end) - min(n_buildings, window_start)) * sample_size * LOSS_SAMPLE_BYTES
     # the locations complete in [start, end)
-    for location_i in range(np.searchsorted(plan.last_positions, start), np.searchsorted(plan.last_positions, end)):
+    n_locations = plan.last_positions.shape[0]
+    for location_i in range(lower_bound(plan.last_positions, 0, n_locations, start),
+                            lower_bound(plan.last_positions, 0, n_locations, end)):
         location = plan.locations[location_i]
         n_samples = location_window_samples(plan, location_i, window_start * sample_size, window_end * sample_size,
                                             location_info[location]['code_end'], debug)
@@ -3564,8 +3566,9 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     # sample stands on one placement, so once each); in a debug run every sample of the window up to
     # the last building an item reaches, unplaced (-1) unless one stands.
     n_codes = 0
-    for location_i in range(np.searchsorted(plan.last_positions, batch_start),
-                            np.searchsorted(plan.last_positions, batch_end)):
+    n_locations = plan.last_positions.shape[0]
+    for location_i in range(lower_bound(plan.last_positions, 0, n_locations, batch_start),
+                            lower_bound(plan.last_positions, 0, n_locations, batch_end)):
         location = plan.locations[location_i]
         list_start = n_codes
         n_samples = location_window_samples(plan, location_i, code_lo, code_hi, location_info[location]['code_end'], debug)

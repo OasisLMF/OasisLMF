@@ -105,23 +105,36 @@ def unique_sorted(values):
     return values[is_first]
 
 
+def index_sorted(values, sorted_keys):
+    """Each of ``values``' position in the ascending ``sorted_keys`` (its first, if repeated), -1 where absent.
+
+    The numpy counterpart of ``id_index``: whole arrays at once, by binary search. A scalar gives a
+    0-d array.
+
+    >>> index_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 9]))
+    array([ 1, -1, -1,  0])
+    >>> int(index_sorted(5, np.array([2, 5, 9])))
+    1
+    """
+    values = np.asarray(values)
+    sorted_keys = np.asarray(sorted_keys)
+    if sorted_keys.shape[0] == 0:
+        return np.full(values.shape, -1, dtype=np.int64)
+    pos = np.minimum(np.searchsorted(sorted_keys, values), sorted_keys.shape[0] - 1)
+    return np.where(sorted_keys[pos] == values, pos, -1)
+
+
 def isin_sorted(values, test_values, sorted_unique=False):
-    """``np.isin(values, test_values)`` by binary search over the sorted distinct ``test_values``.
+    """``np.isin(values, test_values)`` by binary search over the sorted ``test_values`` (see index_sorted).
 
     For integer arrays; the result has the shape of ``values``. ``sorted_unique=True`` takes
-    ``test_values`` as already sorted and distinct, skipping their sort: for a caller testing
-    many arrays against the same large set.
+    ``test_values`` as already ascending (repeats do no harm), skipping their sort: for a caller
+    testing many arrays against the same large set.
 
     >>> isin_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 5]))
     array([ True, False, False,  True])
     """
-    values = np.asarray(values)
-    test_values = np.asarray(test_values) if sorted_unique else unique_sorted(test_values)
-    if test_values.shape[0] == 0:
-        return np.zeros(values.shape, dtype=np.bool_)
-    pos = np.searchsorted(test_values, values)
-    np.minimum(pos, test_values.shape[0] - 1, out=pos)
-    return test_values[pos] == values
+    return index_sorted(values, test_values if sorted_unique else unique_sorted(test_values)) >= 0
 
 
 def generate_output_metadata(output):
