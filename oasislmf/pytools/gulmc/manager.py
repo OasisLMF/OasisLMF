@@ -24,7 +24,7 @@ from numba.types import int32 as nb_int32
 from numba.types import int64 as nb_int64
 
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import nb_areaperil_int, oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
+from oasislmf.pytools.common.data import areaperil_int, oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
                                                   max_emitted_blocks, stream_info_to_bytes, write_mv_to_stream)
@@ -38,7 +38,6 @@ from oasislmf.pytools.gul.random import (generate_correlated_hash_vector, genera
                                          generate_hash_hazard, fill_norm_row, get_corr_rval_norm,
                                          get_random_generator, to_norm_space,
                                          _lh_philox_block, _lh_philox_partial_block, PHILOX_U32_MASK, PHILOX_SHIFT32)
-from oasislmf.pytools.gul.utils import binary_search
 from oasislmf.pytools.common.damage_cdf import (add_cdf_row, add_member_cdfs, add_no_loss_mass, cdf_length, convolve_damage_cdf,
                                                 pdf_to_cdf)
 from oasislmf.pytools.gulmc.items import item_is_aggregate_vuln, item_is_computed
@@ -54,7 +53,8 @@ from oasislmf.pytools.gulmc.common import (DAMAGE_TYPE_ABSOLUTE,
                                            gulmc_compute_info_type, kept_sample_dtype, listed_item_dtype,
                                            listed_sample_dtype, location_info_dtype, location_slot_dtype,
                                            sample_value_dtype)
-from oasislmf.pytools.common.id_index import get_idx as id_index_get_idx, NOT_FOUND as ID_INDEX_NOT_FOUND
+from oasislmf.pytools.common.id_index import (get_idx as id_index_get_idx, get_idx_sorted_batch as id_index_get_idx_sorted_batch,
+                                              NOT_FOUND as ID_INDEX_NOT_FOUND, intersect_sorted, lower_bound)
 from oasislmf.pytools.utils import redirect_logging
 from oasislmf.utils.ping import EventProgress
 from oasislmf.utils.exceptions import OasisException
@@ -960,7 +960,7 @@ def compute_max_dependency_depth(coverage_source_id):
 def get_gul_from_vuln_cdf(vuln_rval, vuln_cdf, Ndamage_bins, damage_bins, bin_scaling,
                           src_bin_out, out_i):
     # find the damage cdf bin in which the random value `vuln_rval` falls into
-    vuln_bin_idx = binary_search(vuln_rval, vuln_cdf, Ndamage_bins - 1)
+    vuln_bin_idx = lower_bound(vuln_cdf, 0, Ndamage_bins - 1, vuln_rval)
 
     # The sampled bin is the driving signal for coverage dependency, captured here rather than
     # re-derived from the loss. It goes to the caller's array rather than out with the loss: a
@@ -1560,7 +1560,7 @@ def sample_item_losses(compute_info, sample_size, hazard_rng_index,
                     # find the hazard intensity cdf bin in which the random value falls. The last cdf
                     # value is not searched: a value above it for rounding reasons must still give the
                     # last bin, Nhaz_bins - 1, not one past it.
-                    haz_row += binary_search(haz_z_unif[sample_idx], haz_cdf_buf[haz_start:haz_start + Nhaz_bins], Nhaz_bins - 1)
+                    haz_row = lower_bound(haz_cdf_buf, haz_start, haz_start + Nhaz_bins - 1, haz_z_unif[sample_idx])
                 condition = haz_bin_id_buf[haz_row]
                 lookup = haz_row
             if damage_row_of[lookup, 0] != item_stamp:
@@ -2596,58 +2596,44 @@ def process_areaperils_in_footprint(event_footprint,
         Nhaz_arr_this_event (int): number of areaperils stored. If zero, no items have losses.
         haz_pdf (np.array[haz_arr_type]): hazard intensity pdf (freshly sliced).
     """
-    footprint_i = 0
-    last_areaperil_id = nb_areaperil_int(0)
-    last_areaperil_id_start = nb_int64(0)
+    n_rows = len(event_footprint)
+    haz_pdf = np.empty(n_rows, dtype=haz_arr_type)  # max size
+
+    # the event's areaperils, a run of rows each, looked up together: they come mostly ascending
+    run_starts = np.empty(n_rows + 1, dtype=np.int64)
+    run_areaperil_ids = np.empty(n_rows, dtype=areaperil_int)
+    n_runs = 0
+    for row in range(n_rows):
+        if row == 0 or event_footprint[row]['areaperil_id'] != event_footprint[row - 1]['areaperil_id']:
+            run_starts[n_runs] = row
+            run_areaperil_ids[n_runs] = event_footprint[row]['areaperil_id']
+            n_runs += 1
+    run_starts[n_runs] = n_rows
+    run_ap_inds = np.empty(n_runs, dtype=np.uint32)
+    id_index_get_idx_sorted_batch(areaperil_id_ind, run_areaperil_ids[:n_runs], run_ap_inds)
+
+    # the hazard pdf of each areaperil some item has
     haz_arr_i = 0
-
-    Nevent_footprint_entries = len(event_footprint)
-    haz_pdf = np.empty(Nevent_footprint_entries, dtype=haz_arr_type)  # max size
-
-    arr_ptr_start = 0
     arr_ptr_end = 0
     haz_arr_ptr[0] = 0
+    for run in range(n_runs):
+        if run_ap_inds[run] == ID_INDEX_NOT_FOUND:
+            continue
+        ap_inds[haz_arr_i] = run_ap_inds[run]
+        start = run_starts[run]
+        for row in range(start, run_starts[run + 1]):
+            haz_pdf[arr_ptr_end]['probability'] = event_footprint[row]['probability']
+            haz_pdf[arr_ptr_end]['intensity_bin_id'] = event_footprint[row]['intensity_bin_id']
+            if dynamic_footprint is not None:
+                haz_pdf[arr_ptr_end]['intensity'] = event_footprint[row]['intensity']
+            arr_ptr_end += 1
+        if dynamic_footprint is not None:
+            # only the first row's return period is the event's (see dynamic_footprint.collapse)
+            event_rps[haz_arr_i] = nb_int32(event_footprint[start]['return_period'])
+        haz_arr_i += 1
+        haz_arr_ptr[haz_arr_i] = arr_ptr_end
 
-    while footprint_i <= Nevent_footprint_entries:
-
-        if footprint_i < Nevent_footprint_entries:
-            areaperil_id = event_footprint[footprint_i]['areaperil_id']
-        else:
-            areaperil_id = nb_areaperil_int(0)
-
-        if areaperil_id != last_areaperil_id:
-            # one areaperil_id is completed
-
-            if last_areaperil_id > 0:
-                ap_ind = id_index_get_idx(areaperil_id_ind, last_areaperil_id)
-                if ap_ind != ID_INDEX_NOT_FOUND:
-                    # if items with this areaperil_id exist, store its dense index
-                    ap_inds[haz_arr_i] = ap_ind
-                    haz_arr_i += 1
-
-                    # store the hazard intensity pdf
-                    arr_ptr_end = arr_ptr_start + (footprint_i - last_areaperil_id_start)
-                    for r in range(arr_ptr_end - arr_ptr_start):
-                        haz_pdf[arr_ptr_start + r]['probability'] = event_footprint[last_areaperil_id_start + r]['probability']
-                        haz_pdf[arr_ptr_start + r]['intensity_bin_id'] = event_footprint[last_areaperil_id_start + r]['intensity_bin_id']
-                    if dynamic_footprint is not None:
-                        for r in range(arr_ptr_end - arr_ptr_start):
-                            haz_pdf[arr_ptr_start + r]['intensity'] = event_footprint[last_areaperil_id_start + r]['intensity']
-                        # only the first row's return period is the event's (see dynamic_footprint.collapse)
-                        event_rps[haz_arr_i - 1] = nb_int32(event_footprint[last_areaperil_id_start]['return_period'])
-
-                    haz_arr_ptr[haz_arr_i] = arr_ptr_end
-                    arr_ptr_start = arr_ptr_end
-
-            last_areaperil_id = areaperil_id
-            last_areaperil_id_start = footprint_i
-
-        footprint_i += 1
-
-    Nhaz_arr_this_event = haz_arr_i
-
-    return (Nhaz_arr_this_event,
-            haz_pdf[:arr_ptr_end])
+    return haz_arr_i, haz_pdf[:arr_ptr_end]
 
 
 @nb.njit(cache=True, fastmath=True)
@@ -3184,63 +3170,6 @@ def sort_codes(codes, payload, start, end, max_code, code_buf, payload_buf, coun
 
 
 @nb.njit(cache=True)
-def first_code_at_least(codes, start, end, code):
-    """The first position in ``codes[start:end]`` (ascending) holding ``code`` or more, ``end`` if none.
-
-    A binary search comparing as int64, as the codes are stored in the narrowest unsigned type.
-    """
-    while start < end:
-        middle = (start + end) // 2
-        if np.int64(codes[middle]) < code:
-            start = middle + 1
-        else:
-            end = middle
-    return start
-
-
-@nb.njit(cache=True)
-def gallop(values, start, end, target):
-    """The first position in ``values[start:end]`` (ascending) holding ``target`` or more, ``end`` if none.
-
-    An exponential search from ``start``, then a binary one within the last step: about 2 log2(d) steps
-    for a position d past ``start``, so a near target costs little whatever the length.
-    """
-    step = 1
-    probe = start
-    while probe < end and np.int64(values[probe]) < target:
-        start = probe + 1
-        probe += step
-        step *= 2
-    return first_code_at_least(values, start, min(probe, end), target)
-
-
-@nb.njit(cache=True)
-def intersect_sorted(a, a_start, a_end, b, b_start, b_end, out, n_out):
-    """Append to ``out`` (from ``n_out``) the positions in ``a[a_start:a_end]`` of the values also in ``b[b_start:b_end]``.
-
-    Both ascending and distinct. Returns the new count and ``out``, grown if needed. Each side
-    gallops to the other's value, so it costs about the shorter length times log2 of the length
-    ratio: one long and one short list cost the short one, two lists of one length cost it.
-    """
-    i = a_start
-    j = b_start
-    while i < a_end and j < b_end:
-        a_value = np.int64(a[i])
-        b_value = np.int64(b[j])
-        if a_value == b_value:
-            out = _reserved(out, n_out, n_out + 1)
-            out[n_out] = i
-            n_out += 1
-            i += 1
-            j += 1
-        elif a_value < b_value:
-            i = gallop(a, i + 1, a_end, b_value)
-        else:
-            j = gallop(b, j + 1, b_end, a_value)
-    return n_out, out
-
-
-@nb.njit(cache=True)
 def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data, items, item_mixed_cdf_groups,
                          haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
                          mixed_cdf_group_areaperil_ja_offsets,
@@ -3412,9 +3341,12 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
                                haz_sort_buf, haz_sort_buf, location_state.sort_counts)
                     blend_haz_range[blend, 0] = haz_start
                     blend_haz_range[blend, 1] = n_haz_placements
-                n_placements, placements = intersect_sorted(
-                    placement_location_ja_placements, location_start, location_end,
-                    haz_placements, blend_haz_range[blend, 0], blend_haz_range[blend, 1], placements, n_placements)
+                haz_start = blend_haz_range[blend, 0]
+                haz_end = blend_haz_range[blend, 1]
+                placements = _reserved(placements, n_placements,
+                                       n_placements + min(location_end - location_start, haz_end - haz_start))
+                n_placements = intersect_sorted(placement_location_ja_placements, location_start, location_end,
+                                                haz_placements, haz_start, haz_end, placements, n_placements)
                 n_blends_read += 1
             if n_blends_read > 1:
                 # once each: two blends with hazard on one placement find it twice
@@ -3440,8 +3372,8 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
 def placement_window(plan, k, code_lo, code_hi):
     """The range of ``plan.codes`` of the ``k``-th placement of the plan with a code in [code_lo, code_hi)."""
     d = plan.placements[k]
-    c_start = first_code_at_least(plan.codes, plan.code_offsets[d], plan.code_offsets[d + 1], code_lo)
-    return c_start, first_code_at_least(plan.codes, c_start, plan.code_offsets[d + 1], code_hi)
+    c_start = lower_bound(plan.codes, plan.code_offsets[d], plan.code_offsets[d + 1], code_lo)
+    return c_start, lower_bound(plan.codes, c_start, plan.code_offsets[d + 1], code_hi)
 
 
 @nb.njit(cache=True)
@@ -3678,8 +3610,8 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
         code_end = code_start + abs(items_event_data[listed_items[k]['item_i']]['packed_buildings']) * sample_size
         list_start = location_info[location]['list_start']
         list_end = location_info[location]['list_end']
-        listed_items[k]['sample_start'] = list_start + np.searchsorted(listed_codes[list_start:list_end], code_start)
-        listed_items[k]['sample_end'] = list_start + np.searchsorted(listed_codes[list_start:list_end], code_end)
+        listed_items[k]['sample_start'] = lower_bound(listed_codes, list_start, list_end, code_start)
+        listed_items[k]['sample_end'] = lower_bound(listed_codes, list_start, list_end, code_end)
         listed_items[k]['kept_start'] = n_kept
         n_kept += listed_items[k]['sample_end'] - listed_items[k]['sample_start']
 

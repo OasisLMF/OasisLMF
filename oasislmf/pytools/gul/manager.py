@@ -10,6 +10,7 @@ from numba import njit
 from oasislmf.utils.ping import EventProgress
 
 from oasislmf.pytools.common.data import correlations_dtype, items_dtype, unique_sorted
+from oasislmf.pytools.common.id_index import lower_bound
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, check_packed_item_fits, check_packing_supported,
                                                   encode_sidx, max_emitted_blocks,
                                                   mv_write_item_header, write_mv_to_stream,
@@ -37,7 +38,6 @@ from oasislmf.pytools.gul.random import (_lh_philox_block, PHILOX_U32_MASK, PHIL
                                          generate_correlated_hash_vector,
                                          get_corr_rval, get_random_generator,
                                          inv_factor, norm_factor, x_min)
-from oasislmf.pytools.gul.utils import binary_search
 from oasislmf.pytools.utils import redirect_logging
 
 logger = logging.getLogger(__name__)
@@ -585,7 +585,7 @@ def compute_event_losses(event_id, coverages, coverage_ids, items_data,
                                 # find the bin in which the random value `rval` falls into
                                 # note that rec['bin_mean'] == damage_bins['interpolation'], therefore
                                 # there's a 1:1 mapping between indices of rec and damage_bins
-                                bin_idx = binary_search(rval, prob_to, Nbins)
+                                bin_idx = lower_bound(prob_to, 0, Nbins, rval)
 
                             # compute ground-up losses
                             gul = get_gul(
