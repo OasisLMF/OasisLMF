@@ -778,7 +778,7 @@ def run(run_dir,
 
                 logger.info(f"event {event_ids[0]} STARTED")
                 if list_item_samples:
-                    event_plan = plan_event_locations(
+                    event_plan, location_state = plan_event_locations(
                         compute_info, coverages, compute, items_event_data, items, item_mixed_cdf_groups,
                         haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
                         mixed_cdf_group_areaperil_ja_offsets,
@@ -3096,9 +3096,13 @@ SampleWorkspace = namedtuple('SampleWorkspace', ['listed_samples', 'sample_value
 
 # prepare_event_samples' per-location state, for the run (see new_location_state): per location
 # (location_info_dtype) and per (location, blended areaperil) slot (location_slot_dtype), each
-# placement item's slot, and the event's locations
+# placement item's slot, and the event's locations. Per blended areaperil, the event its placements
+# with hazard were last gathered in (blend_stamp) and their range [start, end) of haz_placements,
+# ascending (blend_haz_range); kept across events and grown to the largest, with the radix sort's
+# scratch they are sorted in (haz_sort_buf, sort_counts)
 LocationState = namedtuple('LocationState', ['location_info', 'location_slots', 'placement_item_slots',
-                                             'event_locations'])
+                                             'event_locations', 'blend_stamp', 'blend_haz_range', 'haz_placements',
+                                             'haz_sort_buf', 'sort_counts'])
 
 # an event's blended locations and where their samples can lose (see plan_event_locations): the
 # locations by last position, each a run of placement_offsets over its placements with hazard (their
@@ -3195,6 +3199,48 @@ def first_code_at_least(codes, start, end, code):
 
 
 @nb.njit(cache=True)
+def gallop(values, start, end, target):
+    """The first position in ``values[start:end]`` (ascending) holding ``target`` or more, ``end`` if none.
+
+    An exponential search from ``start``, then a binary one within the last step: about 2 log2(d) steps
+    for a position d past ``start``, so a near target costs little whatever the length.
+    """
+    step = 1
+    probe = start
+    while probe < end and np.int64(values[probe]) < target:
+        start = probe + 1
+        probe += step
+        step *= 2
+    return first_code_at_least(values, start, min(probe, end), target)
+
+
+@nb.njit(cache=True)
+def intersect_sorted(a, a_start, a_end, b, b_start, b_end, out, n_out):
+    """Append to ``out`` (from ``n_out``) the positions in ``a[a_start:a_end]`` of the values also in ``b[b_start:b_end]``.
+
+    Both ascending and distinct. Returns the new count and ``out``, grown if needed. Each side
+    gallops to the other's value, so it costs about the shorter length times log2 of the length
+    ratio: one long and one short list cost the short one, two lists of one length cost it.
+    """
+    i = a_start
+    j = b_start
+    while i < a_end and j < b_end:
+        a_value = np.int64(a[i])
+        b_value = np.int64(b[j])
+        if a_value == b_value:
+            out = _reserved(out, n_out, n_out + 1)
+            out[n_out] = i
+            n_out += 1
+            i += 1
+            j += 1
+        elif a_value < b_value:
+            i = gallop(a, i + 1, a_end, b_value)
+        else:
+            j = gallop(b, j + 1, b_end, a_value)
+    return n_out, out
+
+
+@nb.njit(cache=True)
 def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data, items, item_mixed_cdf_groups,
                          haz_group_areaperils, mixed_cdf_group_haz_start, mixed_cdf_group_haz_end,
                          mixed_cdf_group_areaperil_ja_offsets,
@@ -3211,21 +3257,29 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
     ``listed`` is set (0 here, its row of ``listed_items`` once its batch is listed), and only those
     samples are computed. Placement is per location, shared by its items (its coverages and
     perils), so they are found once per location: the placements where one of the blends its items
-    read has hazard, each once. They come from the footprint rather than from every sample: the
-    group areaperils with hazard this event (``haz_group_areaperils``), the placements that read
-    them (``blended_areaperil_ja_placements``), then the location's own (its inverted placements),
-    whose samples are a range of ``placement_location_ja_codes``. A debug run, which writes every
-    sample's random values, takes every placement of the location.
+    read has hazard, each once. They come from the footprint rather than from every sample: per
+    blend, once per event whatever its locations, the placements that read its areaperils with
+    hazard (``haz_group_areaperils`` through ``blended_areaperil_ja_placements``), sorted; then per
+    location, its own placements (ascending) intersected with them (see intersect_sorted), whose
+    samples are a range of ``placement_location_ja_codes``. A debug run, which writes every sample's
+    random values, takes every placement of the location.
 
     Per location, kept in ``location_info``: its last position, the last code an item reaches, and
     its items. Per position, how a batch is cut there (see plan_batch). Per rng group, the
     buildings drawn as full blocks: from the whole event, so a group's draws do not depend on how
     it is batched.
+
+    Returns the plan and ``location_state``, whose buffers may have grown.
     """
     location_info = location_state.location_info
     location_slots = location_state.location_slots
     placement_item_slots = location_state.placement_item_slots
     locations = location_state.event_locations
+    blend_stamp = location_state.blend_stamp
+    blend_haz_range = location_state.blend_haz_range
+    haz_placements = location_state.haz_placements
+    haz_sort_buf = location_state.haz_sort_buf
+    n_haz_placements = 0
     debug = compute_info['debug'] == 1
     n_positions = compute_info['coverage_n']
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
@@ -3330,38 +3384,56 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
                 placements[n_placements] = d
                 n_placements += 1
         else:
+            n_blends_read = 0
             for slot in range(location_info[location]['slot_start'], location_info[location]['slot_end']):
                 if location_slots[slot]['stamp'] != event_tag:
                     continue  # no item of the event reads this blend here
-                group = location_slots[slot]['group']
-                group_start = mixed_cdf_group_areaperil_ja_offsets[group]
-                areaperil_start = blended_areaperil_ja_offsets[location_slots[slot]['blend']]
-                for haz_k in range(mixed_cdf_group_haz_start[group], mixed_cdf_group_haz_end[group]):
-                    areaperil_j = haz_group_areaperils[haz_k] - group_start
-                    for pos in range(blended_areaperil_ja_placement_offsets[areaperil_start + areaperil_j],
-                                     blended_areaperil_ja_placement_offsets[areaperil_start + areaperil_j + 1]):
-                        placement = blended_areaperil_ja_placements[pos]
-                        d = location_start + np.searchsorted(placement_location_ja_placements[location_start:location_end],
-                                                             placement)
-                        if d < location_end and placement_location_ja_placements[d] == placement:
-                            placements = _reserved(placements, n_placements, n_placements + 1)
-                            placements[n_placements] = d
-                            n_placements += 1
-            # once each: two blends with hazard on one placement find it twice
-            placements[placement_offsets[location_i]:n_placements].sort()
-            n_distinct = placement_offsets[location_i]
-            for k in range(placement_offsets[location_i], n_placements):
-                if n_distinct == placement_offsets[location_i] or placements[k] != placements[n_distinct - 1]:
-                    placements[n_distinct] = placements[k]
-                    n_distinct += 1
-            n_placements = n_distinct
+                blend = location_slots[slot]['blend']
+                if blend_stamp[blend] != event_tag:
+                    # the blend's placements with hazard: each areaperil's are ascending, together sorted
+                    blend_stamp[blend] = event_tag
+                    group = location_slots[slot]['group']
+                    group_start = mixed_cdf_group_areaperil_ja_offsets[group]
+                    areaperil_start = blended_areaperil_ja_offsets[blend]
+                    haz_start = n_haz_placements
+                    for haz_k in range(mixed_cdf_group_haz_start[group], mixed_cdf_group_haz_end[group]):
+                        areaperil_j = haz_group_areaperils[haz_k] - group_start
+                        pos_start = blended_areaperil_ja_placement_offsets[areaperil_start + areaperil_j]
+                        pos_end = blended_areaperil_ja_placement_offsets[areaperil_start + areaperil_j + 1]
+                        haz_placements = _reserved(haz_placements, n_haz_placements, n_haz_placements + pos_end - pos_start)
+                        for pos in range(pos_start, pos_end):
+                            haz_placements[n_haz_placements] = blended_areaperil_ja_placements[pos]
+                            n_haz_placements += 1
+                    if haz_sort_buf.shape[0] < n_haz_placements - haz_start:
+                        haz_sort_buf = np.empty(2 * (n_haz_placements - haz_start), dtype=np.int64)
+                    # the placements are their own payload: one array, moved as both
+                    sort_codes(haz_placements, haz_placements, haz_start, n_haz_placements,
+                               blended_areaperil_placement_ja_offsets[blend + 1] - blended_areaperil_placement_ja_offsets[blend],
+                               haz_sort_buf, haz_sort_buf, location_state.sort_counts)
+                    blend_haz_range[blend, 0] = haz_start
+                    blend_haz_range[blend, 1] = n_haz_placements
+                n_placements, placements = intersect_sorted(
+                    placement_location_ja_placements, location_start, location_end,
+                    haz_placements, blend_haz_range[blend, 0], blend_haz_range[blend, 1], placements, n_placements)
+                n_blends_read += 1
+            if n_blends_read > 1:
+                # once each: two blends with hazard on one placement find it twice
+                placements[placement_offsets[location_i]:n_placements].sort()
+                n_distinct = placement_offsets[location_i]
+                for k in range(placement_offsets[location_i], n_placements):
+                    if n_distinct == placement_offsets[location_i] or placements[k] != placements[n_distinct - 1]:
+                        placements[n_distinct] = placements[k]
+                        n_distinct += 1
+                n_placements = n_distinct
         placement_offsets[location_i + 1] = n_placements
 
-    return EventPlan(locations=locations, last_positions=last_positions, placement_offsets=placement_offsets,
+    plan = EventPlan(locations=locations, last_positions=last_positions, placement_offsets=placement_offsets,
                      placements=placements[:n_placements], placement_ids=placement_location_ja_placements,
                      code_offsets=placement_location_ja_code_offsets, codes=placement_location_ja_codes,
                      position_reach=position_reach, position_buildings=position_buildings,
                      position_whole=position_whole, vuln_full=vuln_full, haz_full=haz_full)
+    return plan, LocationState(location_info, location_slots, placement_item_slots, location_state.event_locations,
+                               blend_stamp, blend_haz_range, haz_placements, haz_sort_buf, location_state.sort_counts)
 
 
 @nb.njit(cache=True)
@@ -3664,8 +3736,7 @@ def new_location_state(items, blended_areaperil_placement_ja_offsets, placement_
     slot_keys, placement_item_slots = np.unique(placement_item_locations.astype(np.int64) * n_blends + item_blends,
                                                 return_inverse=True)
     slot_offsets = np.zeros(n_locations + 1, dtype=np.int64)
-    np.add.at(slot_offsets, slot_keys // n_blends + 1, 1)
-    np.cumsum(slot_offsets, out=slot_offsets)
+    np.cumsum(np.bincount(slot_keys // n_blends, minlength=n_locations), out=slot_offsets[1:])
 
     location_info = np.zeros(n_locations, dtype=location_info_dtype)
     location_info['slot_start'] = slot_offsets[:-1]
@@ -3677,7 +3748,12 @@ def new_location_state(items, blended_areaperil_placement_ja_offsets, placement_
     location_slots['stamp'] = -1
     return LocationState(location_info=location_info, location_slots=location_slots,
                          placement_item_slots=placement_item_slots.reshape(-1).astype(np.int64),
-                         event_locations=np.zeros(n_locations, dtype=np.int64))
+                         event_locations=np.zeros(n_locations, dtype=np.int64),
+                         blend_stamp=np.full(n_blends, -1, dtype=np.int64),
+                         blend_haz_range=np.zeros((n_blends, 2), dtype=np.int64),
+                         haz_placements=np.empty(1024, dtype=np.int64),
+                         haz_sort_buf=np.empty(1024, dtype=np.int64),
+                         sort_counts=np.empty(1 << RADIX_MAX_BITS, dtype=np.int64))
 
 
 @nb.njit(cache=True)
