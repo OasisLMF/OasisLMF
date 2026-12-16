@@ -631,10 +631,18 @@ def write_sorted_lookup(table, out_dir, key_column, value_columns=None, file_typ
     return out_dir
 
 
-def plain_numpy(series):
-    """A null-free numeric or boolean column as a plain numpy array (nullable pandas dtypes included)."""
+def plain_numpy(series, na_value=None):
+    """A numeric or boolean column as a plain numpy array (nullable pandas dtypes included).
+
+    The column must be null-free unless ``na_value`` is given, in which case nulls in a nullable
+    pandas dtype are replaced by it.
+    """
     numpy_dtype = getattr(series.dtype, 'numpy_dtype', None)
-    return series.to_numpy(dtype=numpy_dtype) if numpy_dtype is not None else series.to_numpy()
+    if numpy_dtype is None:
+        return series.to_numpy()
+    if na_value is None:
+        return series.to_numpy(dtype=numpy_dtype)
+    return series.to_numpy(dtype=numpy_dtype, na_value=na_value)
 
 
 def load_sorted_lookup(directory, value_columns=None):
@@ -680,8 +688,7 @@ def integer_keys(series, key_dtype):
     info = np.iinfo(key_dtype)
     if pd.api.types.is_integer_dtype(series.dtype):
         valid = series.notna().to_numpy()
-        numpy_dtype = getattr(series.dtype, 'numpy_dtype', None)
-        raw = series.to_numpy(dtype=numpy_dtype, na_value=0) if numpy_dtype is not None else series.to_numpy()
+        raw = plain_numpy(series, na_value=0)
         if not np.issubdtype(raw.dtype, np.signedinteger):  # uint64 may exceed int64
             valid = valid & (raw <= info.max)
         else:
