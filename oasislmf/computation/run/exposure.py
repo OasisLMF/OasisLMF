@@ -413,7 +413,7 @@ class RunFmTest(ComputationStep):
          'help': 'use memory map instead of RAM to store loss array (may decrease performance but reduce RAM usage drastically)'},
         {'name': 'fmpy_sort_output', 'default': True, 'type': str2bool, 'const': True, 'nargs': '?', 'help': 'order fmpy output by item_id'},
         {'name': 'update_expected', 'default': False},
-        {'name': 'expected_output_dir', 'default': "expected"},
+        {'name': 'expected_output_dir', 'admin_only': True, 'default': "expected"},
         # Pinned to 'items', not RunExposure's 'none' default: the expected results of every unit
         # with NumberOfBuildings > 1 were generated with the buildings split, and a test case means
         # the mode it was written under. 'samples' packs them into the sample dimension instead,

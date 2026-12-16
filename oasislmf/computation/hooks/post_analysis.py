@@ -20,7 +20,7 @@ class PostAnalysis(ComputationStep):
     step_params = [
         {'name': 'post_analysis_module', 'required': True, 'is_path': True, 'pre_exist': True,
          'help': 'Post-Analysis module path'},
-        {'name': 'post_analysis_class_name', 'default': 'PostAnalysis',
+        {'name': 'post_analysis_class_name', 'admin_only': True, 'default': 'PostAnalysis',
          'help': 'Name of the class to use for the post_analysis'},
         {'name': 'model_run_dir', 'flag': '-r', 'is_path': True, 'pre_exist': False,
          'help': 'Model run directory path'},

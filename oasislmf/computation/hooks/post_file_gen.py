@@ -22,7 +22,7 @@ class PostFileGen(ComputationStep):
 
     step_params = [{'name': 'post_file_gen_module', 'required': True, 'is_path': True, 'pre_exist': True,
                     'help': 'post file generation lookup module path'},
-                   {'name': 'post_file_gen_class_name', 'default': 'PostFileGen',
+                   {'name': 'post_file_gen_class_name', 'admin_only': True, 'default': 'PostFileGen',
                     'help': 'Name of the class to use for the pre loss calculation'},
                    {'name': 'post_file_gen_setting_json', 'is_path': True, 'pre_exist': True,
                     'help': 'post file generation config JSON file path'},

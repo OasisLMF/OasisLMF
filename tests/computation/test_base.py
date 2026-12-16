@@ -214,3 +214,166 @@ def test_computation_settings_json_schema():
     assert properties['some_choice'] == {'type': 'string', 'enum': ['a', 'b']}
     assert properties['some_count'] == {'type': 'integer'}
     assert properties['some_ratio'] == {'type': 'number'}
+
+
+def _load_json(fp):
+    with open(fp) as f:
+        return json.load(f)
+
+
+class DummyRoleStep(DummyComputationStep):
+    step_params = [
+        {'name': 'num_processes', 'type': int, 'default': 2},
+        {'name': 'mode', 'default': 'fast'},
+        {'name': 'analysis_settings_json', 'is_path': True},
+    ]
+    settings_params = [{'name': 'analysis_settings_json', 'loader': _load_json, 'user_role': 'user'}]
+
+
+@pytest.fixture
+def analysis_settings(tmp_path):
+    fp = tmp_path / 'analysis_settings.json'
+    fp.write_text(json.dumps({'computation_settings': {'num_processes': 8, 'mode': 'slow'}}))
+    return str(fp)
+
+
+def test_computation_settings_role__default__settings_override_everything(analysis_settings, monkeypatch):
+    """Without computation_settings_role, computation_settings still override explicit arguments
+    (admin, as before #1819)."""
+    monkeypatch.delenv('OASIS_ENV_OVERRIDE', raising=False)
+    args = DummyRoleStep.get_arguments(analysis_settings_json=analysis_settings, num_processes=4)
+    assert args['num_processes'] == 8
+    assert args['mode'] == 'slow'
+    assert args['computation_settings_role'] is None
+
+
+def test_computation_settings_role__admin__same_as_default(analysis_settings):
+    args = DummyRoleStep.get_arguments(analysis_settings_json=analysis_settings, num_processes=4,
+                                       computation_settings_role='admin')
+    assert (args['num_processes'], args['mode']) == (8, 'slow')
+
+
+def test_computation_settings_role__user__cannot_override_explicit_value(analysis_settings, caplog):
+    with caplog.at_level(logging.WARNING, logger='oasislmf'):
+        args = DummyRoleStep.get_arguments(analysis_settings_json=analysis_settings, num_processes=4,
+                                           computation_settings_role='user')
+    assert args['num_processes'] == 4
+    assert "'num_processes': 8 ignored" in caplog.text
+    assert 'mode' not in caplog.text
+
+
+def test_computation_settings_role__user__can_change_defaults(analysis_settings):
+    """Defaults, and arguments passed as None (unset), can still be changed by a 'user'."""
+    args = DummyRoleStep.get_arguments(analysis_settings_json=analysis_settings, mode=None,
+                                       computation_settings_role='user')
+    assert (args['num_processes'], args['mode']) == (8, 'slow')
+
+
+def test_computation_settings_role__user__env_override_is_explicit(analysis_settings, monkeypatch):
+    monkeypatch.setenv('OASIS_ENV_OVERRIDE', 'true')
+    monkeypatch.setenv('OASIS_NUM_PROCESSES', '3')
+    args = DummyRoleStep.get_arguments(analysis_settings_json=analysis_settings, computation_settings_role='user')
+    assert (args['num_processes'], args['mode']) == (3, 'slow')
+
+
+def test_computation_settings_role__user__cannot_set_caller_only_params(tmp_path):
+    """'config' and the role itself are chosen by the caller, never by computation_settings."""
+    fp = tmp_path / 'analysis_settings.json'
+    fp.write_text(json.dumps({'computation_settings': {'config': 'other.json', 'computation_settings_role': 'admin',
+                                                       'num_processes': 8}}))
+    args = DummyRoleStep.get_arguments(analysis_settings_json=str(fp), num_processes=4, computation_settings_role='user')
+    assert args['config'] is None
+    assert args['computation_settings_role'] == 'user'
+    assert args['num_processes'] == 4
+
+
+def test_computation_settings_role__in_cli_but_not_in_schema():
+    params = {p['name']: p for p in DummyRoleStep.get_params()}
+    assert params['computation_settings_role']['choices'] == ['admin', 'user']
+    assert params['computation_settings_role']['default'] is None
+    assert 'help' in params['computation_settings_role']
+    assert 'computation_settings_role' not in DummyRoleStep.get_computation_settings_json_schema()['properties']
+
+
+class DummyCodeStep(DummyRoleStep):
+    step_params = DummyRoleStep.step_params + [
+        {'name': 'post_analysis_module', 'is_path': True, 'pre_exist': False},
+        {'name': 'post_analysis_class_name', 'admin_only': True, 'default': 'PostAnalysis'},
+    ]
+
+
+@pytest.fixture
+def code_settings(tmp_path):
+    fp = tmp_path / 'analysis_settings.json'
+    fp.write_text(json.dumps({'computation_settings': {
+        'post_analysis_module': '/tmp/evil.py', 'post_analysis_class_name': 'Evil', 'mode': 'slow'}}))
+    return str(fp)
+
+
+def test_computation_settings_role__user__cannot_set_admin_only_params(code_settings, caplog):
+    """Paths and code-choosing params stay as the caller left them under 'user', even when unset (None)
+    or at their default; other defaults can still be changed."""
+    with caplog.at_level(logging.WARNING, logger='oasislmf'):
+        args = DummyCodeStep.get_arguments(analysis_settings_json=code_settings, post_analysis_module=None,
+                                           computation_settings_role='user')
+    assert args['post_analysis_module'] is None
+    assert args['post_analysis_class_name'] == 'PostAnalysis'
+    assert args['mode'] == 'slow'
+    assert "'post_analysis_module': '/tmp/evil.py' ignored" in caplog.text
+
+
+def test_computation_settings_role__admin__can_set_admin_only_params(code_settings):
+    args = DummyCodeStep.get_arguments(analysis_settings_json=code_settings, computation_settings_role='admin')
+    assert (args['post_analysis_module'], args['post_analysis_class_name']) == ('/tmp/evil.py', 'Evil')
+
+
+def test_computation_settings_role__admin_only_params_stay_in_schema():
+    """Admins can still set them from computation_settings, so they remain in the schema."""
+    properties = DummyCodeStep.get_computation_settings_json_schema()['properties']
+    assert {'post_analysis_module', 'post_analysis_class_name'} <= set(properties)
+
+
+@pytest.mark.parametrize('name', [
+    'post_analysis_module', 'post_analysis_class_name', 'pre_loss_module', 'exposure_pre_analysis_module',
+    'post_file_gen_module', 'lookup_module_path', 'model_custom_gulcalc', 'model_run_dir', 'model_data_dir',
+    'oasis_files_dir', 'user_data_dir', 'script_fp', 'oasis_files_prefixes',
+])
+def test_oasis_manager_code_and_path_params_are_admin_only(name):
+    """Every declaration counts, as get_params keeps the first one found for a name."""
+    import importlib
+    import pkgutil
+    import oasislmf.computation
+    from oasislmf.computation.base import is_admin_only
+    for module in pkgutil.walk_packages(oasislmf.computation.__path__, 'oasislmf.computation.'):
+        importlib.import_module(module.name)
+
+    def all_steps(cls):
+        for sub in cls.__subclasses__():
+            yield sub
+            yield from all_steps(sub)
+
+    declarations = [p for step in all_steps(ComputationStep) if step.__module__.startswith('oasislmf.')
+                    for p in step.step_params if p['name'] == name]
+    assert declarations
+    assert all(is_admin_only(p) for p in declarations)
+
+
+@pytest.mark.parametrize('role, expect_applied', [('user', False), ('admin', True)])
+def test_oasis_manager_run_model_code_and_paths_follow_role(tmp_path, role, expect_applied):
+    """The case from the #2345 review: under 'user', computation_settings cannot pick the code that runs or
+    where it writes, but can still change ordinary defaults; 'admin' still can."""
+    from oasislmf.manager import OasisManager
+    fp = tmp_path / 'analysis_settings.json'
+    fp.write_text(json.dumps({
+        'model_supplier_id': 'supplier', 'model_name_id': 'model', 'model_settings': {}, 'number_of_samples': 1,
+        'gul_output': True, 'gul_summaries': [{'id': 1, 'ord_output': {'elt_sample': True}}],
+        'computation_settings': {'post_analysis_module': '/tmp/evil.py', 'model_run_dir': '/etc/oops',
+                                 'model_custom_gulcalc': 'evil', 'num_processes': 3}}))
+    args = OasisManager()._params_run_model(analysis_settings_json=str(fp), post_analysis_module=None,
+                                            computation_settings_role=role)
+    applied = {k: args.get(k) for k in ('post_analysis_module', 'model_run_dir', 'model_custom_gulcalc')}
+    if expect_applied:
+        assert applied == {'post_analysis_module': '/tmp/evil.py', 'model_run_dir': '/etc/oops', 'model_custom_gulcalc': 'evil'}
+    else:
+        assert applied == {'post_analysis_module': None, 'model_run_dir': None, 'model_custom_gulcalc': None}
+    assert args['num_processes'] == 3

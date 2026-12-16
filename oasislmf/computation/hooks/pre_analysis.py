@@ -119,7 +119,7 @@ class ExposurePreAnalysis(ComputationStep):
 
     step_params = [{'name': 'exposure_pre_analysis_module', 'required': True, 'is_path': True, 'pre_exist': True,
                     'help': 'Exposure Pre-Analysis lookup module path'},
-                   {'name': 'exposure_pre_analysis_class_name', 'default': 'ExposurePreAnalysis',
+                   {'name': 'exposure_pre_analysis_class_name', 'admin_only': True, 'default': 'ExposurePreAnalysis',
                     'help': 'Name of the class to use for the exposure_pre_analysis'},
                    {'name': 'exposure_pre_analysis_setting_json', 'is_path': True, 'pre_exist': True,
                     'help': 'Exposure Pre-Analysis config JSON file path'},
