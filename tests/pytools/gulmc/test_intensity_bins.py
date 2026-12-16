@@ -72,7 +72,7 @@ def test_an_intensity_without_a_bin_loses_nothing(tmp_path, monkeypatch, sample_
     vulnerability: every event reaches A only at such an intensity, and B at one with a bin."""
     run_dir = without_a_bin_for_a(make_dynamic(write_model(tmp_path / 'model', [(1, 1, A, 1, 1), (2, 2, B, 2, 1)]), 0))
     monkeypatch.chdir(run_dir)
-    losses = gul_losses(run_dir, sample_size, dynamic_footprint=True).droplevel('event_id')
+    losses = gul_losses(run_dir, sample_size).droplevel('event_id')
 
     assert loses_nothing(losses, 1)
     assert loses(losses, 2, sample_size)
@@ -92,4 +92,4 @@ def test_no_damage_needs_damage_bin_1_to_be_zero(tmp_path, monkeypatch, model):
     monkeypatch.chdir(run_dir)
 
     with pytest.raises(OasisException, match='damage bin 1 of the damage_bin_dict'):
-        gul_losses(run_dir, dynamic_footprint=model != 'blended')
+        gul_losses(run_dir)

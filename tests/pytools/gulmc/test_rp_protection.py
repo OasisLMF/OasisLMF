@@ -49,8 +49,7 @@ def gul_losses(run_dir, monkeypatch, sample_size):
     monkeypatch.chdir(run_dir)
     out = run_dir / 'gul.bin'
     run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
-              sample_size=sample_size, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2,
-              dynamic_footprint=True)
+              sample_size=sample_size, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2)
     return read_gul_stream(out)[2].set_index(['item_id', 'sidx'])['loss']
 
 

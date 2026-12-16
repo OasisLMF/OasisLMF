@@ -412,7 +412,7 @@ def test_protection_holds_or_fails_at_each_position(tmp_path, monkeypatch):
         monkeypatch.chdir(run_dir)
         out = run_dir / 'gul.bin'
         run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
-                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2, dynamic_footprint=True)
+                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2)
         return read_gul_stream(out)[2].set_index(['event_id', 'item_id', 'sidx'])['loss']
 
     losses = run('blended', items, blend)
@@ -438,7 +438,7 @@ def test_buildings_of_one_blend_are_each_judged_by_their_own_protection(tmp_path
         monkeypatch.chdir(run_dir)
         out = run_dir / 'gul.bin'
         run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
-                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2, dynamic_footprint=True)
+                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2)
         return read_gul_stream(out)[2].set_index(['event_id', 'item_id', 'sidx'])['loss']
 
     mixed = run('mixed', [50, 0])
@@ -467,7 +467,7 @@ def test_blended_cdfs_evicting_each_other_from_the_cache_lose_the_same(tmp_path,
         monkeypatch.chdir(run_dir)
         out = run_dir / 'gul.bin'
         run_gulmc(run_dir=run_dir, ignore_file_type=set(), file_in=run_dir / 'input' / 'events.bin', file_out=out,
-                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2, dynamic_footprint=True,
+                  sample_size=SAMPLES, loss_threshold=0., alloc_rule=0, debug=0, random_generator=2,
                   effective_damageability=effective_damageability, **kwargs)
         return read_gul_stream(out)[2].set_index(['event_id', 'item_id', 'sidx'])['loss']
 
