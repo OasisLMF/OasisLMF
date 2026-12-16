@@ -12,10 +12,9 @@ import os
 import shutil
 
 import numpy as np
-import numpy.lib.recfunctions as rfn
-import numba as nb
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import (building_count_dtype, load_as_ndarray, oasis_int, oasis_float)
+from oasislmf.pytools.common.data import (append_fields, building_count_dtype, left_join_unique, load_as_ndarray, oasis_int,
+                                          oasis_float)
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverages, read_correlations
@@ -498,9 +497,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
             "It is possible that the correlations are not set up properly in the model settings file."
         )
 
-    items = rfn.join_by(
+    items = left_join_unique(
         'item_id', items_tb, correlations_tb,
-        jointype='leftouter', usemask=False,
         defaults={'peril_correlation_group': 0,
                   'damage_correlation_value': 0.,
                   'hazard_group_id': 0,
@@ -509,12 +507,9 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     )
     if valid_areaperil_id is not None:
         items = items[np.isin(items['areaperil_id'], valid_areaperil_id)]
-    items = rfn.merge_arrays((items,
-                              np.empty(items.shape,
-                                       dtype=nb.from_dtype(np.dtype([("vulnerability_idx", oasis_int),
-                                                                     ("areaperil_agg_vuln_idx", oasis_int),
-                                                                     ("packed_buildings", building_count_dtype)])))),
-                             flatten=True)
+    items = append_fields(items, [("vulnerability_idx", oasis_int),
+                                  ("areaperil_agg_vuln_idx", oasis_int),
+                                  ("packed_buildings", building_count_dtype)])
     # building-packing, signed: magnitude is the number of buildings multiplexed into each item's
     # sample dimension, a negative sign marks the ones that must reach the financial module as
     # separate blocks. Carried signed all the way to the compute and unpacked into locals there.
@@ -536,18 +531,16 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     if dynamic_footprint:
         logger.debug('get dynamic footprint adjustments')
         adjustments_tb = get_dynamic_footprint_adjustments(input_path)
-        items = rfn.join_by(
+        items = left_join_unique(
             'item_id', items, adjustments_tb,
-            jointype='leftouter', usemask=False,
             defaults={'intensity_adjustment': 0, 'return_period': 0}
         )
 
     if dynamic_footprint:
         logger.debug('get peril_id')
         item_peril = get_peril_id(input_path)
-        items = rfn.join_by(
+        items = left_join_unique(
             'item_id', items, item_peril,
-            jointype='leftouter', usemask=False,
             defaults={'peril_id': 0}
         )
 
@@ -556,11 +549,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     unique_haz_group_ids_arr, haz_group_seq_ids = np.unique(items['hazard_group_id'], return_inverse=True)
     n_unique_groups = len(unique_group_ids_arr)
     n_unique_haz_groups = len(unique_haz_group_ids_arr)
-    items = rfn.merge_arrays((items,
-                              np.empty(items.shape,
-                                       dtype=nb.from_dtype(np.dtype([("group_seq_id", np.int32),
-                                                                     ("hazard_group_seq_id", np.int32)])))),
-                             flatten=True)
+    items = append_fields(items, [("group_seq_id", np.int32), ("hazard_group_seq_id", np.int32)])
     items['group_seq_id'] = group_seq_ids
     items['hazard_group_seq_id'] = haz_group_seq_ids
 
