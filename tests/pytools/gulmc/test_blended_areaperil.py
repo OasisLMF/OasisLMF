@@ -505,7 +505,7 @@ def test_placements_need_the_sample_size_when_the_structure_is_built(tmp_path):
         create_gulmc_structure(run_dir, set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
 
 
-@pytest.mark.parametrize('built_for', [SAMPLES, SAMPLES + 7], ids=['same sample size', 'other sample size'])
+@pytest.mark.parametrize('built_for', [SAMPLES, SAMPLES + 7, 0], ids=['same sample size', 'other sample size', 'no sample'])
 def test_a_prebuilt_structure_gives_the_losses_of_a_fresh_build(tmp_path, built_for):
     """Placements read from a saved structure are those a run draws itself, and a run with another
     sample size than the structure was built for draws its own rather than read past them."""
@@ -524,6 +524,20 @@ def test_structures_built_by_the_cli_give_the_losses_of_a_fresh_build(tmp_path):
     subprocess.run(['gulmc', '--create-structures', f'-S{SAMPLES}', '--run-dir', str(prebuilt)], check=True)
     fresh = write_model(tmp_path / 'fresh', THREE_LOCATIONS, blend)
     pd.testing.assert_series_equal(gul_losses(prebuilt), gul_losses(fresh))
+
+
+def test_the_cli_needs_the_sample_size_to_build_structures(tmp_path):
+    run_dir = write_model(tmp_path / 'blended', THREE_LOCATIONS, blend_rows([(3, A), (1, B)]))
+    result = subprocess.run(['gulmc', '--create-structures', '--run-dir', str(run_dir)], capture_output=True, text=True)
+    assert result.returncode != 0 and 'sample size is needed' in result.stderr
+
+
+@pytest.mark.parametrize('effective_damageability', [False, True], ids=['eff=False', 'eff=True'])
+def test_a_run_without_samples_gives_the_mean_of_a_sampled_run(tmp_path, effective_damageability):
+    """With no sample to place, no placement is drawn: the mean is still the positions' mixture."""
+    run_dir = write_model(tmp_path / 'blended', THREE_LOCATIONS, blend_rows([(3, A), (1, B)]))
+    sampled_means = means(gul_losses(run_dir, effective_damageability=effective_damageability))
+    pd.testing.assert_series_equal(means(gul_losses(run_dir, 0, effective_damageability)), sampled_means)
 
 
 def test_structures_built_with_wide_group_areaperil_positions_give_the_same_losses(tmp_path):

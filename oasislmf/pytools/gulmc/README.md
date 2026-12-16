@@ -481,7 +481,7 @@ Key flags:
 - `--vuln-cache-size`: cap in MB on the mixed cdf cache (default 200)
 - `--effective-damageability`: use effective damageability mode
 - `--ignore-correlation`: ignore damage correlation; `--ignore-haz-correlation`: ignore hazard correlation
-- `--dynamic-footprint VALUE`: dynamic footprint; takes a value, and any non-empty value turns it on
+- `--dynamic-footprint [true|false]`: dynamic footprint, on if passed alone
 - `--create-structures`: build `input/gulmc_structure` and exit (`oasislmf model run` does this
-  before the losses). A run finding `input/gulmc_structure/metadata.npy` loads it instead of the
+  before the losses); a blended model needs `-S`, as placements are drawn here. A run finding `input/gulmc_structure/metadata.npy` loads it instead of the
   input files, so rebuild it after changing them

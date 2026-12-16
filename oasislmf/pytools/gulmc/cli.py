@@ -7,6 +7,7 @@ logging.captureWarnings(True)
 from oasislmf import __version__ as oasis_version
 from oasislmf.pytools.getmodel.common import SECTION_MERGE_DEFAULT, SECTION_MERGE_OPTIONS
 from oasislmf.pytools.gulmc import logger, manager
+from oasislmf.utils.inputs import str2bool
 
 parser = argparse.ArgumentParser(
     usage='use "%(prog)s --help" for more information',
@@ -24,7 +25,8 @@ parser.add_argument('-o', '--file-out', help='filename of output stream (ground 
                     action='store', type=str, dest='file_out')
 parser.add_argument('-L', help='Loss treshold. Default: 1e-6', default=1e-6,
                     action='store', type=float, dest='loss_threshold')
-parser.add_argument('-S', help='Sample size. Default: 0', default=0, action='store', type=int, dest='sample_size')
+parser.add_argument('-S', help='Sample size. Default: 0 (required with --create-structures for blended areaperils)',
+                    action='store', type=int, dest='sample_size')
 parser.add_argument('-V', '--version', action='version', version='{}'.format(oasis_version))
 parser.add_argument('--effective-damageability',
                     help='if passed true, the effective damageability is used to draw loss samples instead of full MC. Default: False',
@@ -56,10 +58,8 @@ parser.add_argument('--random-generator',
 parser.add_argument('--run-dir', help='path to the run directory. Default: "."', default='.')
 parser.add_argument('--model-df-engine', help='The engine to use when loading model dataframes',
                     default='oasis_data_manager.df_reader.reader.OasisPandasReader')
-parser.add_argument('--dynamic-footprint',
-                    help='Apply dynamic footprint logic with intensity adjustments. Takes a value: any non-empty value, '
-                         'even False, turns it on, so omit the option to turn it off',
-                    default=False)
+parser.add_argument('--dynamic-footprint', type=str2bool, nargs='?', const=True, default=False,
+                    help='Apply dynamic footprint logic with intensity adjustments (alone, or with true / false)')
 parser.add_argument('--section-merge', default=SECTION_MERGE_DEFAULT, choices=SECTION_MERGE_OPTIONS,
                     help='How a dynamic footprint merges the intensities of an areaperil lying in several '
                          f'sections of one event. Default: {SECTION_MERGE_DEFAULT}')
@@ -98,7 +98,7 @@ def main():
             sample_size=kwargs.get('sample_size'),
         )
     else:
-        manager.run(**kwargs)
+        manager.run(**(kwargs | {'sample_size': kwargs['sample_size'] or 0}))
 
 
 if __name__ == '__main__':

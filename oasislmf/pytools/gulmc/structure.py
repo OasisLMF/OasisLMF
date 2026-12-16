@@ -484,9 +484,12 @@ def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, 
     if np.diff(blended_areaperil_placement_ja_offsets).max(initial=1) <= 1:
         placements = empty_placements()
         placement_sample_size = NO_PLACEMENT_SAMPLE_SIZE
+    elif sample_size is None:
+        raise OasisException("blended areaperils: the sample size is needed to draw placements when the gulmc structure is built")
+    elif sample_size == 0:  # no sample to place: the mean loss is the placements' weighted mixture
+        placements = empty_placements()
+        placement_sample_size = 0
     else:
-        if sample_size is None:
-            raise OasisException("blended areaperils: the sample size is needed to draw placements when the gulmc structure is built")
         item_location_keys, item_building_ids = item_location_placement_keys(input_path, items)
         placements = build_item_placements(
             items, item_location_keys, item_building_ids,
