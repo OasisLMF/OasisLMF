@@ -1,7 +1,8 @@
 # Workflow to validate oasislmf installation and basic functionality on macOS.
 #
 # This runs on every PR and push to main to catch macOS-specific regressions.
-# It is intentionally lightweight — install + smoke test only — to keep CI costs low.
+# It is intentionally lightweight to keep CI costs low: install + smoke test, plus the
+# pytools stream tests, whose darwin-only code paths Linux CI never runs (#2174, #2353).
 
 name: macOS Smoke Test
 
@@ -19,6 +20,27 @@ jobs:
     secrets: inherit
     with:
       platforms: 'macos-15/arm64'
+
+  # Selector, FIFO and EOF handling in the pytools stream readers. The per-test timeout turns
+  # a hang into a failure instead of waiting for the runner's job limit.
+  macos-arm64-stream-tests:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install oasislmf and test tools
+        run: |
+          pip install --upgrade pip
+          pip install -e . pytest pytest-timeout
+
+      - name: Run pytools stream tests
+        run: pytest --timeout=300 tests/pytools/common tests/pytools/eltpy tests/pytools/rlcombine
 
   macos-arm64-install:
     runs-on: macos-15
