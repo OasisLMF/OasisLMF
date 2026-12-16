@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from oasislmf.pytools.common.data import areaperil_int, items_dtype
 from oasislmf.preparation.gul_inputs import get_gul_input_items, prepare_sections_df, write_gul_input_files
 from oasislmf.utils.exceptions import OasisException
 
@@ -154,3 +155,17 @@ def test_coverages_bin_follows_coverage_id_when_first_peril_lacks_a_coverage(tmp
 
     write_gul_input_files(gul_inputs, str(tmp_path), None, str(tmp_path))
     assert np.fromfile(tmp_path / 'coverages.bin', dtype='f4').tolist() == [1000., 100.]
+
+
+def test_complex_model_keys_write_items_with_placeholder_ids(tmp_path):
+    """Complex model keys carry model_data instead of areaperil and vulnerability ids. The
+    placeholder areaperil_id must fit areaperil_int, or the range check on items.bin rejects it (#2197)."""
+    keys = pd.DataFrame({'loc_id': [1, 2], 'peril_id': 'WTC', 'coverage_type_id': 1,
+                         'model_data': ['{"a": 1}', '{"a": 2}'], 'status': 'success'})
+    gul_inputs = get_gul_input_items(make_exposure(), keys)
+
+    write_gul_input_files(gul_inputs, str(tmp_path), None, str(tmp_path))
+
+    items = np.fromfile(tmp_path / 'items.bin', dtype=items_dtype)
+    assert items['areaperil_id'].tolist() == [np.iinfo(areaperil_int).max] * 2
+    assert items['vulnerability_id'].tolist() == [-1, -1]
