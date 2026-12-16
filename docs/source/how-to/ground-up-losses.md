@@ -131,10 +131,10 @@ evepy 1 1 | gulmc -S 100 -a 0 --random-generator 2 -o gulmc.bin
 Key `gulmc` flags: `-S` sample size, `-a` back-allocation rule, `-L` loss
 threshold, `--random-generator`, `--effective-damageability`,
 `--ignore-correlation` / `--ignore-haz-correlation`, `--vuln-cache-size`,
-`--peril-filter`, `-d` debug output (needs `-a 0`), `--dynamic-footprint True`.
+`--peril-filter`, `-d` debug output (needs `-a 0`).
 Run `gulmc --help` for the complete list.
 
 `oasislmf model run` prepares gulmc's model data once, in `input/gulmc_structure`
-(`gulmc --create-structures`), and every gulmc process shares it. gulmc reads that directory
+(`gulmc --create-structures`, with `-S` for a model with blended areaperils), and every gulmc process shares it. gulmc reads that directory
 instead of the input files, so delete it if you edit a run directory's inputs by hand.
 ```
