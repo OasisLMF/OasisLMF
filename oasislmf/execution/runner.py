@@ -1,7 +1,6 @@
 import glob
 import logging
 import os
-import shutil
 import subprocess
 import json
 import re
@@ -11,7 +10,7 @@ from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
 from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
-                   create_bash_outputs, genbash, has_platform_progress)
+                   create_bash_outputs, genbash, has_platform_progress, kernel_env, resolve_custom_gulcalc_cmd)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
 
@@ -205,19 +204,8 @@ def run(analysis_settings,
     #
     # If `given_gulcalc_cmd` is set then always run as a complex model
     # and raise an exception when not found in PATH
-    if custom_gulcalc_cmd:
-        if not shutil.which(custom_gulcalc_cmd):
-            raise OasisException(
-                'Run error: Custom Gulcalc command "{}" explicitly set but not found in path.'.format(custom_gulcalc_cmd)
-            )
-    # when not set then fallback to previous behaviour:
-    # Check if a custom binary `<supplier>_<model>_gulcalc` exists in PATH
-    else:
-        inferred_gulcalc_cmd = "{}_{}_gulcalc".format(
-            analysis_settings.get('model_supplier_id'),
-            analysis_settings.get('model_name_id'))
-        if shutil.which(inferred_gulcalc_cmd):
-            custom_gulcalc_cmd = inferred_gulcalc_cmd
+    env = kernel_env()
+    custom_gulcalc_cmd = resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings, path=env['PATH'])
 
     check_custom_gulcalc_can_read_inputs(
         'input', custom_gulcalc_cmd or (custom_get_getmodel_cmd and 'custom_get_getmodel_cmd'),
@@ -276,7 +264,7 @@ def run(analysis_settings,
         poll_interval=resource_monitor_interval,
         enabled=not disable_resource_report,
     )
-    proc = subprocess.Popen(['bash', filename], stdout=subprocess.PIPE)
+    proc = subprocess.Popen(['bash', filename], stdout=subprocess.PIPE, env=env)
     monitor.start(proc.pid)
     stdout, _ = proc.communicate()
     monitor.stop()
@@ -310,7 +298,7 @@ def rerun():
     except FileNotFoundError:
         return
 
-    env = os.environ.copy()
+    env = kernel_env()
     env['NUMBA_DISABLE_JIT'] = "1"
     eve_cmd = f"printf 'event_id\n {event_error}\n' | csvtobin eve"
     kernel_pipeline = ''
@@ -370,7 +358,7 @@ def run_analysis(**params):
     monitor_dir = os.path.join(log_root, str(process_number)) if process_number else log_root
     monitor = ResourceMonitor(output_dir=monitor_dir, poll_interval=resource_monitor_interval, generate_report=False,
                               enabled=not disable_resource_report)
-    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE)
+    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=kernel_env())
     monitor.start(proc.pid)
     stdout, _ = proc.communicate()
     monitor.stop()
@@ -410,7 +398,7 @@ def run_outputs(**params):
     log_root = os.path.join(run_dir, 'log')
     monitor = ResourceMonitor(output_dir=os.path.join(log_root, 'out'), poll_interval=resource_monitor_interval,
                               log_root=log_root, enabled=not disable_resource_report)
-    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE)
+    proc = subprocess.Popen(['bash', params['filename']], stdout=subprocess.PIPE, env=kernel_env())
     monitor.start(proc.pid)
     stdout, _ = proc.communicate()
     monitor.stop()

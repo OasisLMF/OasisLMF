@@ -58,6 +58,7 @@ import random
 import re
 import shutil
 import string
+import sys
 import tempfile
 from collections import Counter
 from functools import partial
@@ -1848,7 +1849,23 @@ def get_main_cmd_gul_stream(
     return main_cmd
 
 
-def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings):
+def kernel_env(environ=None):
+    """Environment for the kernel scripts: os.environ with the running Python's bin directory on PATH.
+
+    The kernel tools (evepy, gulmc, fmpy, oasis_exec_monitor.sh, ...) are installed next to the python running
+    oasislmf. Calling a venv's oasislmf by its full path without activating the venv left them off PATH, so every
+    command in run_kernel.sh failed and the run hung (#2285). The directory is only added if PATH doesn't
+    already contain it, so an activated environment runs exactly as before.
+    """
+    env = dict(os.environ if environ is None else environ)
+    bin_dir = os.path.dirname(sys.executable)
+    path_dirs = env.get('PATH', '').split(os.pathsep) if env.get('PATH') else []
+    if bin_dir and bin_dir not in path_dirs:
+        env['PATH'] = os.pathsep.join([bin_dir] + path_dirs)
+    return env
+
+
+def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings, path=None):
     """The custom GUL binary this run will use, or None for the built-in pipeline.
 
     Factored out so a caller can ask *whether* a run is a complex model without building the
@@ -1859,6 +1876,8 @@ def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings):
     Args:
         custom_gulcalc_cmd (str or None): explicit custom GUL binary name, or None to infer.
         analysis_settings (dict): used to infer the name from model_supplier_id / model_name_id.
+        path (str or None): the PATH to search; defaults to the one the kernel scripts run with
+            (see ``kernel_env``), so a binary next to the running python is found.
 
     Returns:
         str or None: the binary name, or None when the built-in pipeline will run.
@@ -1866,10 +1885,12 @@ def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings):
     Raises:
         OasisException: if ``custom_gulcalc_cmd`` is explicitly set but not found on PATH.
     """
+    if path is None:
+        path = kernel_env()['PATH']
     # If `given_gulcalc_cmd` is set then always run as a complex model
     # and raise an exception when not found in PATH
     if custom_gulcalc_cmd:
-        if not shutil.which(custom_gulcalc_cmd):
+        if not shutil.which(custom_gulcalc_cmd, path=path):
             raise OasisException(
                 'Run error: Custom Gulcalc command "{}" explicitly set but not found in path.'.format(custom_gulcalc_cmd)
             )
@@ -1880,7 +1901,7 @@ def resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings):
     inferred_gulcalc_cmd = "{}_{}_gulcalc".format(
         analysis_settings.get('model_supplier_id'),
         analysis_settings.get('model_name_id'))
-    return inferred_gulcalc_cmd if shutil.which(inferred_gulcalc_cmd) else None
+    return inferred_gulcalc_cmd if shutil.which(inferred_gulcalc_cmd, path=path) else None
 
 
 # where a complex model's maintainer finds what building packing asks of their gulcalc
