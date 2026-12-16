@@ -172,8 +172,15 @@ class TestGetExposureDataConfigSettings(ComputationChecker):
     def test_config_contains_all_expected_keys(self):
         expected = {'location', 'account', 'ri_info', 'ri_scope',
                     'oed_schema_info', 'currency_conversion', 'check_oed',
-                    'use_field', 'reporting_currency', 'backend_dtype'}
+                    'use_field', 'location_numbers', 'portfolio_numbers', 'account_numbers',
+                    'base_df_engine', 'exposure_df_engine', 'reporting_currency', 'backend_dtype'}
         self.assertEqual(set(self._config().keys()), expected)
+
+    def test_exposure_filters_are_passed_through(self):
+        config = self._config(location=['L1'], portfolio=['P1'], account=['A1'])
+        self.assertEqual(config['location_numbers'], ['L1'])
+        self.assertEqual(config['portfolio_numbers'], ['P1'])
+        self.assertEqual(config['account_numbers'], ['A1'])
 
 
 class TestOverrideParamPreExist(ComputationChecker):
@@ -338,6 +345,28 @@ class _RunExposureIntegrationBase(ComputationChecker):
             oed_accounts_csv=ACCOUNTS,
         )
         _assert_output_matches(out, EXPECTED_ACC_LOC)
+
+    def test_location_filter_keeps_only_that_location(self):
+        """Ground-up loss is per location, so the filtered run must match that location's rows of the full run."""
+        out = self._output_file()
+        self._run(
+            out,
+            oed_location_csv=LOCATION,
+            oed_accounts_csv=ACCOUNTS,
+            location=['10002082047'],
+        )
+        actual = pd.read_csv(out)
+        expected = pd.read_csv(EXPECTED_ACC_LOC)
+        expected = expected[expected['LocNumber'] == 10002082047]
+        self.assertEqual(actual['LocNumber'].unique().tolist(), [10002082047])
+        cols = ['PortNumber', 'AccNumber', 'LocNumber', 'PolNumber', 'coverage_type_id', 'loss_gul']
+        pd.testing.assert_frame_equal(
+            expected[cols].reset_index(drop=True),
+            actual[cols].reset_index(drop=True),
+            check_exact=False,
+            rtol=1e-4,
+            check_dtype=False,
+        )
 
     def test_extra_summary_col_already_in_the_level_matches_the_plain_run(self):
         """An extra_summary_cols entry the level already has is dropped rather than repeated.

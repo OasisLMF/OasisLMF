@@ -134,6 +134,11 @@ class RunExposure(ComputationStep):
             'currency_conversion': self.currency_conversion_json,
             'check_oed': self.check_oed,
             'use_field': True,
+            'location_numbers': self.location,
+            'portfolio_numbers': self.portfolio,
+            'account_numbers': self.account,
+            'base_df_engine': self.base_df_engine,
+            'exposure_df_engine': self.exposure_df_engine,
             'reporting_currency': self.reporting_currency,
             'backend_dtype': self.oed_backend_dtype,
         }
