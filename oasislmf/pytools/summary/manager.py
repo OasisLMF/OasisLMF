@@ -438,11 +438,14 @@ def mv_write_event(byte_mv, event_id, len_sample, last_loss_summary_index, last_
         if not output_zeros and losses[TIV_IDX] == 0 and losses[MEAN_IDX] == 0:
             continue
 
-        summary_stream_index[summary_index_cursor]['summary_id'] = summary_id
-        # we use offset to temporally store the cursor, we set the correct value later on
-        summary_stream_index[summary_index_cursor]['offset'] = cursor
-
         if last_sidx == 0:
+            # a new summary (or one whose header did not fit in the last buffer): offset temporarily
+            # stores where it starts in byte_mv, the file offset is set once it is complete.
+            # When resuming a summary part-written to the previous buffer, offset already holds minus
+            # the bytes written there (see below), so it must not be reset.
+            summary_stream_index[summary_index_cursor]['summary_id'] = summary_id
+            summary_stream_index[summary_index_cursor]['offset'] = cursor
+
             if cursor < PIPE_CAPACITY - SUMMARY_HEADER_SIZE:
                 cursor = mv_write_summary_header(byte_mv, cursor, event_id, summary_id, losses[TIV_IDX])
                 cursor = mv_write_sidx_loss(byte_mv, cursor, MAX_LOSS_IDX, losses[MAX_LOSS_IDX])
@@ -459,6 +462,9 @@ def mv_write_event(byte_mv, event_id, len_sample, last_loss_summary_index, last_
             if cursor < PIPE_CAPACITY - SIDX_LOSS_WRITE_SIZE:  # times 2 to accommodate 0,0 if last item
                 cursor = mv_write_sidx_loss(byte_mv, cursor, sidx, losses[sidx])
             else:
+                # the buffer is flushed and this summary resumes at cursor 0 of the next one: carry the
+                # bytes already written as a negative start so its full length is counted when complete
+                summary_stream_index[summary_index_cursor]['offset'] -= cursor
                 return cursor, loss_summary_index, sidx, summary_index_cursor
 
         cursor = mv_write_sidx_loss(byte_mv, cursor, 0, 0)
