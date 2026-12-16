@@ -34,6 +34,9 @@ SECTION_MERGE_OPTIONS = ('max', 'max_independent', 'sum')
 # the largest intensity, the rule confluences were introduced with (#1708)
 SECTION_MERGE_DEFAULT = 'max'
 
+DEFAULT_DF_ENGINE = 'oasis_data_manager.df_reader.reader.OasisPandasReader'
+"""The engine model dataframes are loaded with when the run sets none."""
+
 
 FootprintHeader = np.dtype([('num_intensity_bins', np.int32),
                             ('has_intensity_uncertainty',
