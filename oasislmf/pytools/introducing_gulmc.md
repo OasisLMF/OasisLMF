@@ -33,7 +33,6 @@ options:
                         if passed true, hazard correlation groups (if defined) are ignored for the generation of correlated samples. Default: False
   --ignore-file-type [IGNORE_FILE_TYPE ...]
                         the type of file to be loaded. Default: set()
-  --data-server         =Use tcp/sockets for IPC data sharing.
   --logging-level LOGGING_LEVEL
                         logging level (debug:10, info:20, warning:30, error:40, critical:50). Default: 30
   --vuln-cache-size MAX_CACHED_VULN_CDF_SIZE_MB
@@ -51,7 +50,6 @@ While all of `gulpy` command line arguments are present in `gulmc` with the same
  --effective-damageability
  --ignore-correlation
  --ignore-haz-correlation
- --data-server
  --vuln-cache-size
  --peril-filter
 ```

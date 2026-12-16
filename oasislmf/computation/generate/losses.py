@@ -766,7 +766,8 @@ class GenerateLosses(GenerateLossesDir):
         {'name': 'fmpy_sort_output', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?', 'help': 'order fmpy output by item_id'},
         {'name': 'summarypy_low_memory', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
          'help': 'pass -m to summarypy so it writes a .idx side-file (consumed by the legacy ktools leccalc/aalcalc binaries via the parallel .idx tee chain). Python aggregators (lecpy, aalpy, eltpy, pltpy) glob *.bin work files and do not need this flag.'},
-        {'name': 'model_py_server', 'default': False, 'type': str2bool, 'help': 'running the data server for modelpy'},
+        {'name': 'model_py_server', 'default': False, 'type': str2bool,
+         'help': 'DEPRECATED and ignored: the footprint data server (servedata) was removed'},
         {'name': 'join_summary_info', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
             'help': 'join summary id information to outputcalc csvs'},
         {'name': 'model_custom_gulcalc_log_start', 'default': None, 'help': 'Log message produced when custom gulcalc binary process starts'},
@@ -785,6 +786,8 @@ class GenerateLosses(GenerateLossesDir):
         # prep losses run dir / Setup
         GenerateLossesDir._check_ktool_rules(self)
         GenerateLossesDir._check_packed_inputs_can_be_run(self, self.settings)
+        if self.model_py_server:
+            self.logger.warning("model_py_server is deprecated and ignored: the footprint data server (servedata) was removed")
         model_run_fp = GenerateLossesDir._get_output_dir(self)
         GenerateLossesDir.run(self)
         script_fp = os.path.join(os.path.abspath(model_run_fp), 'run_kernel.sh')
@@ -837,7 +840,6 @@ class GenerateLosses(GenerateLossesDir):
                         fmpy_sort_output=self.fmpy_sort_output,
                         summarypy_low_memory=self.summarypy_low_memory,
                         event_shuffle=self.kernel_event_shuffle,
-                        model_py_server=self.model_py_server,
                         peril_filter=self._get_peril_filter(self.settings),
                         join_summary_info=self.join_summary_info,
                         model_df_engine=self.model_df_engine or self.base_df_engine,

@@ -248,8 +248,7 @@ with the ``OASIS_DYNAMIC_FOOTPRINT_SECTION_MERGE`` environment variable (under
 ``OASIS_ENV_OVERRIDE``), or in a ``computation_settings`` block. A model sets its own default in
 the ``computation_settings`` of its model settings, as a parameter (``dropdown_parameters`` entry
 named ``dynamic_footprint_section_merge``); an analysis can override it in the
-``computation_settings`` of its analysis settings. ``gulmc`` and the footprint server
-(``servedata``) take it as ``--section-merge``.
+``computation_settings`` of its analysis settings. ``gulmc`` takes it as ``--section-merge``.
 
 Example
 -------

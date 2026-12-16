@@ -101,7 +101,7 @@ check_fifos \
     fifo/rl_S1_plt_ord_P6 \
     fifo/rl_S1_selt_ord_P6
 
-( evepy 6 8 | gulmc --random-generator=2  --model-df-engine='oasis_data_manager.df_reader.reader.OasisPandasReader' --vuln-cache-size 200 -S100 -L100 -a0  | fmpy -a2 | fmpy -a2 -p input/RI_1 -o fifo/rl_IP1_P6 -n - | fmpy -a2 -p input/RI_2 -o fifo/rl_IP2_P6 -n - | fmpy -a2 -p input/RI_3 -o fifo/rl_IP3_P6 ) & pid10=$!
+( evepy 6 8 | gulmc --random-generator=2 --model-df-engine='oasis_data_manager.df_reader.reader.OasisPandasReader' --vuln-cache-size 200 -S100 -L100 -a0  | fmpy -a2 | fmpy -a2 -p input/RI_1 -o fifo/rl_IP1_P6 -n - | fmpy -a2 -p input/RI_2 -o fifo/rl_IP2_P6 -n - | fmpy -a2 -p input/RI_3 -o fifo/rl_IP3_P6 ) & pid10=$!
 
 exec_wait $pid1 $pid2 $pid3 $pid4 $pid5 $pid6 $pid7 $pid8 $pid9 $pid10
 

@@ -66,7 +66,6 @@ in `items`, convolving them into an effective damage CDF per areaperil/vulnerabi
 - `-i, --file-in` / `-o, --file-out` — input event stream / output CDF stream.
 - `-r, --run-dir` — run directory (default `.`).
 - `--peril-filter` — restrict to specific perils.
-- `--data-server` — share model data over TCP sockets (for multi-process runs).
 
 **Usage**
 
