@@ -541,6 +541,19 @@ def dynamic_footprint_path(run_dir):
     return os.path.join(_structure_path(run_dir), DYNAMIC_FOOTPRINT_DIR)
 
 
+def footprint_is_dynamic(model_storage, ignore_file_type, requested=False):
+    """Whether the model's footprint is dynamic: the format the footprint reader finds in the model data.
+
+    ``requested`` is the deprecated ``dynamic_footprint`` option, which decides nothing: it is only
+    warned about when set on a model whose footprint is not dynamic.
+    """
+    dynamic = Footprint.get_footprint_class(model_storage, set(ignore_file_type)) is FootprintParquetDynamic
+    if requested and not dynamic:
+        logger.warning("dynamic_footprint is set but the model's footprint is not dynamic: the option is deprecated "
+                       "and ignored, the footprint format decides")
+    return dynamic
+
+
 def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint, model_df_engine,
                      sample_size=None, structure_path=None):
     """Build all read-only gulmc data structures from input files.
@@ -554,7 +567,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         run_dir (str): path to the run directory.
         ignore_file_type (set[str]): file extensions to ignore when loading.
         peril_filter (list): list of perils to include (empty = all).
-        dynamic_footprint (bool): whether to apply dynamic footprint logic.
+        dynamic_footprint (bool): deprecated and ignored, the model data decides (see footprint_is_dynamic).
         model_df_engine (str): engine for loading model dataframes.
         sample_size (int, optional): number of samples. Only needed, and then required, when the
             model has a blended areaperil of more than one placement: placements are drawn here,
@@ -576,6 +589,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     )
     input_path = os.path.join(run_dir, 'input')
     ignore_file_type = set(ignore_file_type)
+    dynamic_footprint = footprint_is_dynamic(model_storage, ignore_file_type, dynamic_footprint)
 
     # --- keys / peril filter ---------------------------------------------------
     if os.path.exists(os.path.join(input_path, 'keys.csv')) or os.path.exists(os.path.join(input_path, 'keys.bin')):
@@ -879,7 +893,7 @@ def create_gulmc_structure(run_dir, ignore_file_type, peril_filter,
         run_dir (str): path to the run directory.
         ignore_file_type (set[str]): file extensions to ignore when loading.
         peril_filter (list): list of perils to include (empty = all).
-        dynamic_footprint (bool): whether to apply dynamic footprint logic.
+        dynamic_footprint (bool): deprecated and ignored, the model data decides (see footprint_is_dynamic).
         model_df_engine (str): engine for loading model dataframes.
         sample_size (int, optional): number of samples, required when the model has blended
             areaperils (see ``build_structures``). Defaults to None.
@@ -951,7 +965,7 @@ def save_dynamic_footprint(run_dir, ignore_file_type, model_df_engine, areaperil
     run_dir = os.path.abspath(run_dir)
     model_storage = get_storage_from_config_path(os.path.join(run_dir, 'model_storage.json'),
                                                  os.path.join(run_dir, 'static'))
-    if Footprint.get_footprint_class(model_storage, set(ignore_file_type)) is not FootprintParquetDynamic:
+    if not footprint_is_dynamic(model_storage, ignore_file_type):
         return
     shared_dir = dynamic_footprint_path(run_dir)
     # the footprint reads input/sections.csv, keys.csv and events.bin from the working directory

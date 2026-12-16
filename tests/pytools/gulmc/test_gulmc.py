@@ -16,7 +16,6 @@ import pytest
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.getmodel.common import FootprintHeader
 from oasislmf.pytools.getmodel.footprint import SHARED_MANIFEST, Footprint
-from oasislmf.pytools.gulmc.cli import parser as gulmc_parser
 from oasislmf.pytools.gulmc.items import get_dynamic_footprint_adjustments
 from oasislmf.pytools.gulmc.manager import mixed_cdf_cache_slots, run as run_gulmc
 from oasislmf.pytools.gulmc.structure import create_gulmc_structure, dynamic_footprint_path
@@ -715,9 +714,3 @@ def test_dynamic_footprint_structures_load_no_sections_unless_saved(tmp_path, fo
 
     create_gulmc_structure(str(tmp_path / 'run'), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
     assert footprint_reads
-
-
-@pytest.mark.parametrize('args, expected', [([], False), (['--dynamic-footprint'], True),
-                                            (['--dynamic-footprint', 'True'], True), (['--dynamic-footprint', 'False'], False)])
-def test_dynamic_footprint_option_reads_its_value(args, expected):
-    assert gulmc_parser.parse_args(args).dynamic_footprint is expected

@@ -379,6 +379,22 @@ def with_conditional_dependency(run_dir, dependent_item_id):
     return run_dir
 
 
+@pytest.mark.parametrize('dynamic', [True, False], ids=['dynamic footprint', 'static footprint'])
+def test_the_model_data_decides_whether_the_footprint_is_dynamic(tmp_path, monkeypatch, dynamic):
+    """The deprecated dynamic_footprint option changes nothing: a dynamic model run without it is not left
+    without its intensities (it lost nothing), and a static model run with it is not refused."""
+    def losses(name, option):
+        run_dir = write_model(tmp_path / name, [(1, 1, A, 1, 1), (2, 2, A, 1, 1)])
+        if dynamic:
+            make_dynamic(run_dir, protection=0)
+        monkeypatch.chdir(run_dir)
+        return gul_losses(run_dir, dynamic_footprint=option)
+
+    without_option = losses('without', False)
+    assert (sampled(without_option) > 0).any()
+    pd.testing.assert_series_equal(losses('with', True), without_option)
+
+
 def test_protection_holds_or_fails_at_each_position(tmp_path, monkeypatch):
     """With a dynamic footprint, standard of protection is judged at the position the building stands
     on, for a dependent coverage as for its source: protected at A, the building loses nothing there,

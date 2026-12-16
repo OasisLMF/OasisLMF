@@ -197,8 +197,8 @@ def run(run_dir,
         max_cached_vuln_cdf_size_MB (int, optional): size in MB of the in-memory cache that stores and reuses the
           effective damage cdfs of the mixed cdf groups. Defaults to 200.
         model_df_engine (str, optional): The engine to use when loading model dataframes. Defaults to OasisPandasReader.
-        dynamic_footprint (bool, optional): if True, load the dynamic footprint data and adjust hazard intensities at
-          runtime. Defaults to False.
+        dynamic_footprint (bool, optional): deprecated and ignored: a model whose footprint is dynamic runs it
+          (see structure.footprint_is_dynamic). Defaults to False.
         section_merge (str, optional): how a dynamic footprint merges an areaperil's intensities across the sections of
           one event (see Footprint.load). Defaults to None, the footprint's default.
         **kwargs: additional keyword arguments. socket_server (str) enables the progress pings (a `gul_ready` ping once
@@ -241,7 +241,7 @@ def run(run_dir,
 
         # --- load or build read-only structures --------------------------------
         from oasislmf.pytools.gulmc.structure import (
-            gulmc_structure_exists, load_gulmc_structure, build_structures, dynamic_footprint_path,
+            gulmc_structure_exists, load_gulmc_structure, build_structures, dynamic_footprint_path, footprint_is_dynamic,
             build_placements,
         )
         # the dynamic footprint's hazard is memory-mapped when create_gulmc_structure saved it
@@ -535,8 +535,7 @@ def run(run_dir,
         event_footprint_obj = FootprintLayerClient if data_server else footprint_obj
 
         # intensity_bin_peril_ids and intensity_bins are pre-loaded from structures
-        if not dynamic_footprint:
-            dynamic_footprint = None
+        dynamic_footprint = True if footprint_is_dynamic(model_storage, ignore_file_type) else None
 
         compute_info = np.zeros(1, dtype=gulmc_compute_info_type)[0]
 

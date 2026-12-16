@@ -2,8 +2,8 @@ Dynamic footprint
 =================
 
 A dynamic footprint is built per event at run time, from two tables, instead of being read from a
-pre-computed footprint file. It is a ``gulmc`` feature (``dynamic_footprint`` option); ``modelpy``
-cannot run a dynamic footprint and refuses a model that has one.
+pre-computed footprint file. ``gulmc`` runs one whenever the model data holds it (the
+``dynamic_footprint`` option is deprecated and ignored); ``modelpy`` refuses a model that has one.
 
 Why two tables
 --------------

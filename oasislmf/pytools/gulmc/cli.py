@@ -59,7 +59,7 @@ parser.add_argument('--run-dir', help='path to the run directory. Default: "."',
 parser.add_argument('--model-df-engine', help='The engine to use when loading model dataframes',
                     default='oasis_data_manager.df_reader.reader.OasisPandasReader')
 parser.add_argument('--dynamic-footprint', type=str2bool, nargs='?', const=True, default=False,
-                    help='Apply dynamic footprint logic with intensity adjustments (alone, or with true / false)')
+                    help='Deprecated and ignored: a model whose footprint is dynamic runs it')
 parser.add_argument('--section-merge', default=SECTION_MERGE_DEFAULT, choices=SECTION_MERGE_OPTIONS,
                     help='How a dynamic footprint merges the intensities of an areaperil lying in several '
                          f'sections of one event. Default: {SECTION_MERGE_DEFAULT}')
