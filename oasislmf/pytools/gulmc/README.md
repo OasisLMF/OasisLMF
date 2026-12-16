@@ -426,7 +426,7 @@ per item for each (member block, intensity bin) its samples reach, into the item
 
 ### Dynamic Footprints
 
-When enabled, intensity values in the hazard footprint are shifted per item by subtracting its
+With a dynamic footprint (found in the model data), intensity values are shifted per item by subtracting its
 `intensity_adjustment` (clamped at 0). The adjusted intensity is remapped to intensity_bin_ids
 via `intensity_bin_dict`. Items with different adjustments on the same (areaperil, vulnerability)
 are in different mixed cdf groups.
