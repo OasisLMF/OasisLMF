@@ -10,7 +10,6 @@ Jagged Array Naming Convention
     <key_name>_ja_<inner_key>_ja_offsets  — L2 row boundaries
     <key_name>_ja_<inner_key>_ja_<values> — L2 payload data
 """
-import atexit
 import logging
 import os
 import sys
@@ -27,7 +26,6 @@ from oasislmf.pytools.common.data import nb_areaperil_int, oasis_float, nb_oasis
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
                                                   max_emitted_blocks, stream_info_to_bytes, write_mv_to_stream)
-from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.gul.common import MAX_LOSS_IDX, CHANCE_OF_LOSS_IDX, TIV_IDX, STD_DEV_IDX, MEAN_IDX, NUM_IDX
 from oasislmf.pytools.gul.core import (compute_mean_loss, get_gul, accumulate_hermite_coeffs_into, loss_correlation, HERMITE_TERMS)
@@ -135,7 +133,6 @@ def run(run_dir,
         peril_filter=[],
         file_in=None,
         file_out=None,
-        data_server=None,
         ignore_correlation=False,
         ignore_haz_correlation=False,
         effective_damageability=False,
@@ -158,7 +155,6 @@ def run(run_dir,
         peril_filter (list[int], optional): list of perils to include in the computation (if None, all perils will be included). Defaults to [].
         file_in (str, optional): filename of input stream. Defaults to None.
         file_out (str, optional): filename of output stream. Defaults to None.
-        data_server (bool, optional): if True, run the data server. Defaults to None.
         ignore_correlation (bool, optional): if True, do not compute correlated random samples. Defaults to False.
         ignore_haz_correlation (bool, optional): if True, do not compute correlated hazard intensity samples. Defaults to False.
         effective_damageability (bool, optional): if True, it uses effective damageability to draw damage samples instead of
@@ -189,14 +185,6 @@ def run(run_dir,
 
     if debug > 0 and alloc_rule != 0:
         raise ValueError(f"Expect alloc_rule to be 0 if debug is 1 or 2, got {alloc_rule}")
-
-    if data_server:
-        logger.debug("data server active")
-        FootprintLayerClient.register()
-        logger.debug("registered with data server")
-        atexit.register(FootprintLayerClient.unregister)
-    else:
-        logger.debug("data server not active")
 
     with ExitStack() as stack:
         if file_in is None:
@@ -334,16 +322,11 @@ def run(run_dir,
             os.path.join(run_dir, 'static'),
         )
         logger.debug('import footprint')
-        if data_server:
-            num_intensity_bins: int = FootprintLayerClient.get_number_of_intensity_bins()
-            logger.info(f"got {num_intensity_bins} intensity bins from server")
-            footprint_obj = None
-        else:
-            footprint_obj = stack.enter_context(Footprint.load(model_storage, ignore_file_type,
-                                                df_engine=model_df_engine, areaperil_ids=item_map_ja_areaperil_ids,
-                                                section_merge=section_merge,
-                                                shared_dir=footprint_shared_dir))
-            num_intensity_bins: int = footprint_obj.num_intensity_bins
+        footprint_obj = stack.enter_context(Footprint.load(model_storage, ignore_file_type,
+                                            df_engine=model_df_engine, areaperil_ids=item_map_ja_areaperil_ids,
+                                            section_merge=section_merge,
+                                            shared_dir=footprint_shared_dir))
+        num_intensity_bins: int = footprint_obj.num_intensity_bins
 
         # set up streams
         if file_out is None or file_out == '-':
@@ -469,7 +452,6 @@ def run(run_dir,
             f"generating a cache of shape ({Nvulns_cached}, {Ndamage_bins_max}) and size {Nvulns_cached * Ndamage_bins_max * oasis_float.itemsize / 1024 / 1024:8.3f}MB")
 
         # maximum bytes to be written in the output stream for 1 item
-        event_footprint_obj = FootprintLayerClient if data_server else footprint_obj
 
         # intensity_bin_peril_ids and intensity_bins are pre-loaded from structures
         if not dynamic_footprint:
@@ -527,7 +509,7 @@ def run(run_dir,
 
             # get the next event_id from the input stream
             compute_info['event_id'] = event_ids[0]
-            event_footprint = event_footprint_obj.get_event(event_ids[0])
+            event_footprint = footprint_obj.get_event(event_ids[0])
 
             if event_footprint is None:
                 logger.info(f"event {event_ids[0]} SKIPPED - no footprint")
@@ -2195,7 +2177,6 @@ if __name__ == '__main__':
         'ignore_correlation': False,
         'ignore_haz_correlation': False,
         'ignore_file_type': set(),
-        'data_server': False,
         'max_cached_vuln_cdf_size_MB': 200,
         'peril_filter': None,
         'random_generator': 2,

@@ -300,23 +300,19 @@ def process_range(max_process_id, process_number=None):
         return range(1, max_process_id + 1)
 
 
-def get_modelcmd(server=False, peril_filter=[]) -> str:
+def get_modelcmd(peril_filter=[]) -> str:
     """Gets the construct model command line argument for the bash script.
 
     Args:
-        server: (bool) if set then enable 'TCP' ipc server/client mode
         peril_filter: (list) list of perils to include (all included if empty)
     """
     py_cmd = 'modelpy'
-    if server:
-        py_cmd = f'{py_cmd} --data-server'
-
     if peril_filter:
         py_cmd = f"{py_cmd} --peril-filter {' '.join(peril_filter)}"
     return py_cmd
 
 
-def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc_vuln_cache_size, modelpy_server, peril_filter,
+def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc_vuln_cache_size, peril_filter,
                model_df_engine='oasis_data_manager.df_reader.reader.OasisPandasReader', dynamic_footprint=False,
                section_merge=SECTION_MERGE_DEFAULT):
     """Get the ground-up loss calculation command.
@@ -328,7 +324,6 @@ def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc
         gulmc_effective_damageability (bool): if True, use the effective damageability to draw loss
             samples instead of the full Monte Carlo method
         gulmc_vuln_cache_size (int): size in MB of the cache for the vulnerability calculations
-        modelpy_server (bool): if True, run gulmc against the 'TCP' ipc data server
         peril_filter (list): list of perils to include (all included if empty)
         model_df_engine (str): the dataframe reading engine to use when loading model files
         dynamic_footprint (bool): if True, enable dynamic footprint processing
@@ -339,7 +334,7 @@ def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc
         str: the ground-up loss calculation command
     """
     if gulmc:
-        cmd = f"gulmc --random-generator={gul_random_generator} {'--data-server' * modelpy_server} --model-df-engine=\'{model_df_engine}\'"
+        cmd = f"gulmc --random-generator={gul_random_generator} --model-df-engine=\'{model_df_engine}\'"
 
         if peril_filter:
             cmd += f" --peril-filter {' '.join(peril_filter)}"
@@ -1619,7 +1614,6 @@ def get_getmodel_cmd(
         max_process_id,
         correlated_output,
         eve_shuffle_flag,
-        modelpy_server=False,
         peril_filter=[],
         gulmc=False,
         gul_random_generator=2,
@@ -1642,7 +1636,6 @@ def get_getmodel_cmd(
         correlated_output (str): Redirection appended to the command when correlated output is
             requested, empty otherwise
         eve_shuffle_flag (str): The event shuffling rule
-        modelpy_server (bool): if True, run against the 'TCP' ipc data server
         peril_filter (list): list of perils to include (all included if empty)
         gulmc (bool): if True, use the combined gulmc command, else 'modelpy | gulpy'
         gul_random_generator (int): random number generator to use in gulmc or gulpy
@@ -1667,14 +1660,14 @@ def get_getmodel_cmd(
     if gulmc is True:
         gulcmd = get_gulcmd(
             gulmc, gul_random_generator, gulmc_effective_damageability,
-            gulmc_vuln_cache_size, modelpy_server, peril_filter, model_df_engine=model_df_engine,
+            gulmc_vuln_cache_size, peril_filter, model_df_engine=model_df_engine,
             dynamic_footprint=dynamic_footprint, section_merge=section_merge
         )
         cmd += f'{gulcmd} -S{number_of_samples} -L{gul_threshold}'
 
     else:
-        modelcmd = get_modelcmd(modelpy_server, peril_filter)
-        gulcmd = get_gulcmd(gulmc, gul_random_generator, False, 0, False, 0, model_df_engine=model_df_engine)
+        modelcmd = get_modelcmd(peril_filter)
+        gulcmd = get_gulcmd(gulmc, gul_random_generator, False, 0, 0, model_df_engine=model_df_engine)
         cmd += f'{modelcmd} | {gulcmd} -S{number_of_samples} -L{gul_threshold}'
 
     cmd = '{} -a{}'.format(cmd, gul_alloc_rule)
@@ -2122,7 +2115,6 @@ def bash_params(
     process_number=None,
     remove_working_files=True,
     model_run_dir='',
-    model_py_server=False,
     join_summary_info=False,
     peril_filter=[],
     exposure_df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
@@ -2173,7 +2165,6 @@ def bash_params(
         process_number (int or None): Single chunk number (distributed mode).
         remove_working_files (bool): Clean up work dirs after completion.
         model_run_dir (str): Root directory for the model run.
-        model_py_server (bool): Launch a ``servedata`` server.
         join_summary_info (bool): Append summary metadata to outputs.
         peril_filter (list): Peril filter list.
         exposure_df_engine (str): DataFrame engine for exposure data.
@@ -2262,7 +2253,6 @@ def bash_params(
     bash_params['number_of_samples'] = analysis_settings.get('number_of_samples', 0)
     bash_params["static_path"] = os.path.join(model_run_dir, "static/")
 
-    bash_params["model_py_server"] = model_py_server
     bash_params['join_summary_info'] = join_summary_info
     bash_params["peril_filter"] = peril_filter
 
@@ -2511,7 +2501,6 @@ def create_bash_analysis(
     gul_random_generator,
     gulmc_effective_damageability,
     gulmc_vuln_cache_size,
-    model_py_server,
     peril_filter,
     model_df_engine='oasis_data_manager.df_reader.reader.OasisPandasReader',
     dynamic_footprint=False,
@@ -2578,17 +2567,6 @@ def create_bash_analysis(
         print_command(
             filename, 'mkdir -p {}'.format(work_full_correlation_kat_dir)
         )
-
-    if model_py_server:
-        print_command(filename, '# --- run data server ---')
-        servedata_cmd = f"servedata {kwargs['static_path']} {max_process_id}"
-        if section_merge and section_merge != SECTION_MERGE_DEFAULT:
-            servedata_cmd += f" --section-merge {section_merge}"
-        print_command(command_file=filename, cmd=f"{servedata_cmd} &")
-        # print_command(command_file=filename, cmd="while ! nc -vz localhost 8080 < /dev/null > /dev/null 2>&1; do")
-        # print_command(command_file=filename, cmd="  printf '.'")
-        # print_command(command_file=filename, cmd="  sleep 2")
-        # print_command(command_file=filename, cmd="done")
 
     print_command(filename, '')
 
@@ -2853,7 +2831,6 @@ def create_bash_analysis(
             'gul_random_generator': gul_random_generator,
             'gulmc_effective_damageability': gulmc_effective_damageability,
             'gulmc_vuln_cache_size': gulmc_vuln_cache_size,
-            'modelpy_server': model_py_server,
             'peril_filter': peril_filter,
             "model_df_engine": model_df_engine,
             'dynamic_footprint': dynamic_footprint,
@@ -3342,7 +3319,6 @@ def genbash(
     gul_random_generator=2,
     gulmc_effective_damageability=False,
     gulmc_vuln_cache_size=200,
-    model_py_server=False,
     peril_filter=[],
     join_summary_info=False,
     base_df_engine='oasis_data_manager.df_reader.reader.OasisPandasReader',
@@ -3388,7 +3364,6 @@ def genbash(
         gulmc_effective_damageability (bool): use the effective damageability to draw loss samples
             instead of the full Monte Carlo method.
         gulmc_vuln_cache_size (int): size in MB of the cache for the vulnerability calculations.
-        model_py_server (bool): run the data server for modelpy.
         peril_filter (list): list of perils to include (all included if empty).
         join_summary_info (bool): join summary id information to outputcalc csvs.
         base_df_engine (str): The engine to use when loading dataframes.
@@ -3434,7 +3409,6 @@ def genbash(
         gul_random_generator=gul_random_generator,
         gulmc_effective_damageability=gulmc_effective_damageability,
         gulmc_vuln_cache_size=gulmc_vuln_cache_size,
-        model_py_server=model_py_server,
         peril_filter=peril_filter,
         join_summary_info=join_summary_info,
         model_df_engine=model_df_engine,

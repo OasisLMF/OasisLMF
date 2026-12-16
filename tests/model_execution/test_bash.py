@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from unittest import TestCase
+from unittest.mock import patch
 
 import pytest
 
@@ -650,21 +651,21 @@ def _kernel_lines(script, kernel):
             if re.search(rf'\b{kernel}\b', line) and not line.lstrip().startswith('#') and 'proc_list=' not in line]
 
 
-def test_section_merge_reaches_gulmc_and_the_footprint_server(tmp_path):
-    script = _script(tmp_path, section_merge='sum', gulmc=True, model_py_server=True)
-    launches = _kernel_lines(script, 'gulmc') + _kernel_lines(script, 'servedata')
-    assert len(launches) == 3
+def test_section_merge_reaches_gulmc(tmp_path):
+    script = _script(tmp_path, section_merge='sum', gulmc=True)
+    launches = _kernel_lines(script, 'gulmc')
+    assert len(launches) == 2
     assert all('--section-merge sum' in line for line in launches)
 
 
 def test_default_section_merge_is_left_to_the_kernels(tmp_path):
     """The kernels default to the same rule, so the default writes no flag and scripts are unchanged."""
-    default_script = _script(tmp_path, gulmc=True, model_py_server=True, fifo_tmp_dir=False)
+    default_script = _script(tmp_path, gulmc=True, fifo_tmp_dir=False)
     assert '--section-merge' not in default_script
-    assert _script(tmp_path, section_merge=SECTION_MERGE_DEFAULT, gulmc=True, model_py_server=True,
+    assert _script(tmp_path, section_merge=SECTION_MERGE_DEFAULT, gulmc=True,
                    fifo_tmp_dir=False) == default_script
     # None, from a direct caller of the bash functions, is the default too, not "--section-merge None"
-    assert _script(tmp_path, section_merge=None, gulmc=True, model_py_server=True,
+    assert _script(tmp_path, section_merge=None, gulmc=True,
                    fifo_tmp_dir=False) == default_script
 
 
@@ -674,3 +675,13 @@ def test_gulmc_accepts_the_section_merge_flag():
     assert parser.parse_args([]).section_merge == SECTION_MERGE_DEFAULT
     with pytest.raises(SystemExit):
         parser.parse_args(['--section-merge', 'maximum'])
+
+
+@pytest.mark.parametrize("cli_module", ['oasislmf.pytools.gulmc.cli', 'oasislmf.pytools.modelpy'])
+def test_deprecated_data_server_flag_is_accepted_and_ignored(cli_module, monkeypatch):
+    """The footprint data server was removed: scripts still passing --data-server run as without it."""
+    cli = importlib.import_module(cli_module)
+    monkeypatch.setattr('sys.argv', [cli_module, '--data-server'])
+    with patch.object(cli.manager, 'run') as run:
+        cli.main()
+    assert 'data_server' not in run.call_args.kwargs

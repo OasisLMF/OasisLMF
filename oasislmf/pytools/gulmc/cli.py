@@ -37,7 +37,7 @@ parser.add_argument('--ignore-haz-correlation',
                     action='store_true', dest='ignore_haz_correlation', default=False)
 parser.add_argument('--ignore-file-type', nargs='*',
                     help='the type of file to be loaded. Default: set()', default=set())
-parser.add_argument('--data-server', help='=Use tcp/sockets for IPC data sharing.',
+parser.add_argument('--data-server', help='Deprecated and ignored: the footprint data server (servedata) was removed',
                     action='store_true', dest='data_server')
 parser.add_argument('--logging-level',
                     help='logging level (debug:10, info:20, warning:30, error:40, critical:50). Default: 30',
@@ -83,6 +83,8 @@ def main():
     logger.addHandler(ch)
     logging_level = kwargs.get('logging_level')
     logger.setLevel(logging_level)
+    if kwargs.pop('data_server'):
+        logger.warning("--data-server is deprecated and ignored: the footprint data server (servedata) was removed")
 
     if kwargs.pop('create_structures'):
         from oasislmf.pytools.gulmc.structure import create_gulmc_structure

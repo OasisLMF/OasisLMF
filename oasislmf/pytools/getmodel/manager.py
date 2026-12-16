@@ -2,7 +2,6 @@
 
 TODO: use selector and select for output
 """
-import atexit
 import json
 import logging
 import os
@@ -39,7 +38,6 @@ from oasislmf.pytools.common.id_index import (
     get_idx as id_index_get_idx,
     NOT_FOUND as ID_INDEX_NOT_FOUND,
 )
-from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.common import (
     Index_type, zvulnerability_filename, zvulnerability_index_filename,
     VulnerabilityIndex_dtype, VulnerabilityRow_dtype, vuln_offset, decompress_vuln_block, incomplete_zvuln_pair_msg,
@@ -991,7 +989,6 @@ def run(
     file_in,
     file_out,
     ignore_file_type,
-    data_server,
     peril_filter,
     df_engine="oasis_data_manager.df_reader.reader.OasisPandasReader",
     analysis_pk=None,
@@ -1004,7 +1001,6 @@ def run(
         file_in (Optional[str]): the path to the input directory
         file_out (Optional[str]): the path to the output directory
         ignore_file_type (set(str)): file extension to ignore when loading
-        data_server (bool): if set to True runs the data server
         peril_filter (list[int]): list of perils to include in the computation (if None, all perils will be included).
         df_engine (str): The engine to use when loading dataframes
         analysis_pk (int): the analysis primary key reported alongside the completion ping
@@ -1018,14 +1014,6 @@ def run(
     )
     input_path = os.path.join(run_dir, 'input')
     ignore_file_type = set(ignore_file_type)
-
-    if data_server:
-        logger.debug("data server active")
-        FootprintLayerClient.register()
-        logger.debug("registered with data server")
-        atexit.register(FootprintLayerClient.unregister)
-    else:
-        logger.debug("data server not active")
 
     with ExitStack() as stack:
         if file_in is None:
@@ -1067,10 +1055,6 @@ def run(
             Footprint.load(model_storage, ignore_file_type, df_engine=df_engine,
                            areaperil_ids=list(unique_areaperil_ids)))
 
-        if data_server:
-            num_intensity_bins: int = FootprintLayerClient.get_number_of_intensity_bins()
-            logger.info(f"got {num_intensity_bins} intensity bins from server")
-
         # even_id, areaperil_id, vulnerability_id, num_result, [oasis_float] * num_result
         max_result_relative_size = 1 + + areaperil_int_relative_size + 1 + 1 + num_damage_bins * results_relative_size
         mv = memoryview(bytearray(buff_size))
@@ -1089,10 +1073,7 @@ def run(
             # get the next event_id from the input stream
             event_id = event_ids[0]
 
-            if data_server:
-                event_footprint = FootprintLayerClient.get_event(event_id)
-            else:
-                event_footprint = footprint_obj.get_event(event_id)
+            event_footprint = footprint_obj.get_event(event_id)
 
             if event_footprint is not None:
                 # compute effective damageability probability distribution

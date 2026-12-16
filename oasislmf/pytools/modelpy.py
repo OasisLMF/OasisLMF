@@ -11,7 +11,7 @@ parser.add_argument('-i', '--file-in', help='names of the input file_path')
 parser.add_argument('-o', '--file-out', help='names of the output file_path')
 parser.add_argument('-r', '--run-dir', help='path to the run directory', default='.')
 parser.add_argument('--ignore-file-type', nargs='*', help='the type of file to be loaded', default=set())
-parser.add_argument('--data-server', help='=Use tcp/sockets for IPC data sharing', action='store_true')
+parser.add_argument('--data-server', help='Deprecated and ignored: the footprint data server (servedata) was removed', action='store_true')
 parser.add_argument('--peril-filter', help='Id of the peril to keep, if empty take all perils', nargs='+')
 parser.add_argument('-v', '--logging-level', help='logging level (debug:10, info:20, warning:30, error:40, critical:50)',
                     default=30, type=int)
@@ -39,6 +39,8 @@ def main() -> None:
     logger.addHandler(ch)
     logging_level = kwargs.pop('logging_level')
     logger.setLevel(logging_level)
+    if kwargs.pop('data_server'):
+        logger.warning("--data-server is deprecated and ignored: the footprint data server (servedata) was removed")
 
     if kwargs.pop('create_structures'):
         from oasislmf.pytools.getmodel.structure import create_getmodel_structure
