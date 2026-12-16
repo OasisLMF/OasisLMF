@@ -10,6 +10,8 @@ from hypothesis.strategies import sampled_from
 from mock import Mock, patch
 
 from oasislmf.utils.log import (
+    TIMING_LOGGER_NAME,
+    TimingLevelFilter,
     oasis_log,
     read_log_config,
     set_rotating_logger,
@@ -129,6 +131,72 @@ class OasisLog(TestCase):
             logging.getLogger().setLevel(saved[1])
 
         self.assertEqual([], formatted)
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+class TimingLogs(TestCase):
+    """The COMPLETED timing lines are kept whatever level the package is logging at (OasisPlatform#1537)."""
+
+    def setUp(self):
+        self.handler = _ListHandler()
+        self.oasislmf = logging.getLogger('oasislmf')
+        saved = self.oasislmf.level, logging.getLogger().level
+        self.oasislmf.addHandler(self.handler)
+        self.oasislmf.setLevel(logging.WARNING)
+        logging.getLogger().setLevel(logging.ERROR)
+
+        def restore():
+            self.oasislmf.removeHandler(self.handler)
+            self.oasislmf.setLevel(saved[0])
+            logging.getLogger().setLevel(saved[1])
+        self.addCleanup(restore)
+
+    def messages(self):
+        return [(r.name, r.levelname, r.getMessage()) for r in self.handler.records]
+
+    def test_slow_call_timing_is_logged_with_package_at_warning(self):
+        with patch('oasislmf.utils.log.time', Mock(time=Mock(side_effect=[100.0, 101.5]))):
+            oasis_log(create_callable())()
+        self.assertEqual(len(self.messages()), 1)
+        name, level, message = self.messages()[0]
+        self.assertEqual((name, level), (TIMING_LOGGER_NAME, 'INFO'))
+        self.assertRegex(message, r'^COMPLETED: .*\._callable in 1\.5s$')
+
+    def test_fast_call_timing_stays_at_debug(self):
+        with patch('oasislmf.utils.log.time', Mock(time=Mock(side_effect=[100.0, 100.001]))):
+            oasis_log(create_callable())()
+        self.assertEqual(self.messages(), [])
+
+    def test_timing_logger_can_be_silenced(self):
+        timing = logging.getLogger(TIMING_LOGGER_NAME)
+        timing.setLevel(logging.WARNING)
+        self.addCleanup(timing.setLevel, logging.INFO)
+        with patch('oasislmf.utils.log.time', Mock(time=Mock(side_effect=[100.0, 101.5]))):
+            oasis_log(create_callable())()
+        self.assertEqual(self.messages(), [])
+
+    def test_timing_level_filter_keeps_timings_and_records_at_its_level(self):
+        for level in (logging.WARNING, 'WARNING'):
+            with self.subTest(level=level):
+                handler = _ListHandler()
+                handler.addFilter(TimingLevelFilter(level))
+                self.oasislmf.addHandler(handler)
+                self.oasislmf.setLevel(logging.DEBUG)
+                try:
+                    self.oasislmf.info('ordinary info')
+                    self.oasislmf.warning('a warning')
+                    logging.getLogger(TIMING_LOGGER_NAME).info('COMPLETED: step in 2.0s')
+                finally:
+                    self.oasislmf.removeHandler(handler)
+                self.assertEqual([r.getMessage() for r in handler.records], ['a warning', 'COMPLETED: step in 2.0s'])
 
 
 class ReadLogConfig(TestCase):
