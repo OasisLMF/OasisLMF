@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from oasis_data_manager.filestore.backends.local import LocalStorage
 from oasislmf.pytools.common.blended_areaperil import (build_placement_guide, read_csv, select_placement,
                                                        select_placement_guided, validate)
 from oasislmf.pytools.common.data import correlations_dtype
@@ -31,9 +32,12 @@ from oasislmf.pytools.gulmc.common import GROUP_AREAPERIL_INDEX_TYPE_ENV
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
 from oasislmf.pytools.gulmc.structure import STRUCTURE_DIR, create_gulmc_structure
 from oasislmf.utils.exceptions import OasisException
+from oasislmf.validation.model_check.report import CheckReport
+from oasislmf.validation.model_check.runner import run_model_check
 from tests.pytools.utils import copy_test_model, read_gul_stream, set_coverage_buildings, write_correlations
 
 A, B = 154, 101
+OUTSIDE = 999_999  # an areaperil the footprint has no hazard on
 BLENDED, BLENDED_2 = 9001, 9002
 VULNERABILITY = 8
 SAMPLES = 100
@@ -513,6 +517,22 @@ def test_binary_and_csv_tables_give_the_same_losses(tmp_path):
 
 # --------------------------------------------------------------------------------------------------
 # gulmc structure: placements are drawn once, when the structure is built
+@pytest.mark.parametrize('dynamic', [False, True], ids=['static footprint', 'dynamic footprint'])
+@pytest.mark.parametrize('member, hit', [(B, True), (OUTSIDE, False)], ids=['positions hit', 'positions never hit'])
+def test_model_check_finds_blended_items_hit_through_their_positions(tmp_path, monkeypatch, dynamic, member, hit):
+    """An item on a blended areaperil is hit when one of its positions' areaperils is, as the run reads them.
+    A dynamic footprint is read for the portfolio's areaperils, so one never hit has no event rows left at all."""
+    run_dir = write_model(tmp_path / 'blended', THREE_LOCATIONS, blend_rows([(1, OUTSIDE), (1, member)]))
+    if dynamic:
+        make_dynamic(run_dir, protection=0)
+    monkeypatch.chdir(run_dir)
+    report = CheckReport()
+    run_model_check(report, str(run_dir), LocalStorage(root_dir=str(run_dir / 'static')), {}, {}, {}, dynamic_footprint=dynamic)
+    expected = [] if hit else [('footprint.events_present', 'WARNING')] if dynamic else [('items.hit_by_events', 'ERROR')]
+    assert [(f.check, f.level) for f in report.findings if f.check in ('items.hit_by_events', 'footprint.events_present')] == expected
+    assert not [f for f in report.findings if f.check in ('footprint.load', 'blended_areaperil.valid')]
+
+
 # --------------------------------------------------------------------------------------------------
 
 def test_placements_need_the_sample_size_when_the_structure_is_built(tmp_path):

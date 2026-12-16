@@ -105,7 +105,7 @@ def check_keys(report, keys, keys_errors, model_settings):
             report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils', unknown, level=WARNING)
 
 
-def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=()):
+def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=(), blend=None):
     """Check items and coverages against the model data.
 
     Reports:
@@ -113,7 +113,8 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
         ``items.areaperil_zero``: items with areaperil 0, which give zero loss (error).
         ``coverages.tiv``: coverages with TIV <= 0 (warning).
         ``items.vulnerability_exists``: item vulnerability ids in no vulnerability, aggregate or conditional file (error).
-        ``items.hit_by_events``: items whose areaperil no checked event hits; error if none are hit, warning otherwise.
+        ``items.hit_by_events``: items whose areaperil no checked event hits (a blended one: none of its positions'
+            areaperils); error if none are hit, warning otherwise.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -123,6 +124,7 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
         agg_map (dict): aggregate id -> sub-vulnerability ids.
         footprint (FootprintSummary | None): result of ``scan_footprint``.
         cond_ids (array-like): conditional vulnerability ids.
+        blend (BlendTable | None): the items' rows of the blended areaperil table (see read_blended_areaperil).
     """
     if items is None or not len(items):
         return
@@ -141,7 +143,11 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
                        np.setdiff1d(item_vulns, known, assume_unique=True).tolist())
 
     if footprint is not None and footprint.hit_areaperils is not None and footprint.events_checked:
-        not_hit = ~isin_sorted(items['areaperil_id'], footprint.hit_areaperils)
+        hit = footprint.hit_areaperils
+        if blend is not None:
+            table = blend.table
+            hit = unique_sorted(np.concatenate([hit, table['blended_areaperil_id'][isin_sorted(table['areaperil_id'], hit)]]))
+        not_hit = ~isin_sorted(items['areaperil_id'], hit)
         if not_hit.all():
             if footprint.sampled:
                 report.warning('items.hit_by_events', f'no item areaperil is hit by any of the {footprint.events_checked} sampled events '

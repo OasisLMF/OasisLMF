@@ -6,7 +6,9 @@ import os
 
 import numpy as np
 
+from ...pytools.common.blended_areaperil import read_blended_areaperil
 from ...pytools.common.data import unique_sorted
+from ...utils.exceptions import OasisException
 from ...pytools.getmodel.manager import get_conditional_vuln_ids
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability
 from .inputs import check_amplifications, check_items, check_keys, check_lookup_dicts, load_portfolio
@@ -45,8 +47,16 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
     items = portfolio['items']
 
     event_ids = check_event_files(report, run_files)
-    footprint = scan_footprint(report, model_storage, run_dir, event_ids,
-                               portfolio_areaperils=None if items is None else unique_sorted(items['areaperil_id']),
+    portfolio_areaperils, blend = None, None
+    if items is not None:
+        portfolio_areaperils = unique_sorted(items['areaperil_id'])
+        try:
+            blend = read_blended_areaperil(model_storage, blended_areaperil_ids=portfolio_areaperils)
+        except OasisException as e:
+            report.error('blended_areaperil.valid', str(e))
+        if blend is not None:  # a blended item reads the hazard of its positions' areaperils
+            portfolio_areaperils = unique_sorted(np.concatenate([portfolio_areaperils, blend.table['areaperil_id']]))
+    footprint = scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=portfolio_areaperils,
                                dynamic=dynamic_footprint, max_events=max_events)
 
     vuln = load_vulnerability(report, model_storage, None if full_model else _vulnerability_ids_to_load(items, model_storage))
@@ -64,7 +74,7 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
     cond_ids = get_conditional_vuln_ids(model_storage)
     amp_ids = read_lossfactor_amplification_ids(static_dir)
     if check_portfolio:
-        check_items(report, items, portfolio['coverages'], vuln, agg_map, footprint, cond_ids)
+        check_items(report, items, portfolio['coverages'], vuln, agg_map, footprint, cond_ids, blend)
         check_amplifications(report, input_dir, amp_ids, bool(merged_settings.get('pla')))
     check_lookup_dicts(report, lookup_config_json, None if vuln is None else vuln.available_ids, agg_map, amp_ids, cond_ids,
                        model_settings=merged_settings)

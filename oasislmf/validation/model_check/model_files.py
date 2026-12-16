@@ -21,7 +21,7 @@ from ...pytools.aal.manager import event_id_dtype
 from ...pytools.common.data import areaperil_int, isin_sorted, unique_sorted, vulnerability_bin_header_type, vulnerability_dtype
 from ...pytools.common.input_files import read_occurrence_bin, read_periods, read_returnperiods
 from ...pytools.getmodel.common import EventIndexBin_dtype, footprint_index_filename
-from ...pytools.getmodel.footprint import Footprint
+from ...pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
 from ...pytools.getmodel.manager import VulnerabilityIndex_dtype, VulnerabilityRow_dtype, get_damage_bins
 from ...pytools.getmodel.vulnerability import parquetvulnerability_meta_filename, vulnerability_dataset
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability, read_vulnerability_weights
@@ -366,9 +366,11 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
     hits = []
     cwd = os.getcwd()
     try:
-        # the dynamic footprint reads input/sections.csv and input/keys.csv relative to the run directory
+        # the dynamic footprint reads input/sections.csv relative to the run directory, and input/keys.csv when
+        # not given the areaperils: a blended portfolio's keys hold blended ids, which no footprint has
         os.chdir(run_dir)
-        with Footprint.load(model_storage) as footprint:
+        dynamic_areaperils = portfolio_areaperils if Footprint.get_footprint_class(model_storage) is FootprintParquetDynamic else None
+        with Footprint.load(model_storage, areaperil_ids=dynamic_areaperils) as footprint:
             nib = summary.num_intensity_bins = int(footprint.num_intensity_bins)
             for event_id in event_ids:
                 event = footprint.get_event(event_id)
