@@ -128,6 +128,32 @@ class TestRunModel(ComputationChecker):
         expected_err_msg = "The parameter 'gulmc' has an invalid value 'invalid-string' for boolean."
         self.assertIn(expected_err_msg, str(context.exception))
 
+    def _run_model_exposure(self, **filters):
+        """Run `model run` on a two-location, two-portfolio file and return the exposure GenerateFiles receives."""
+        header, row = MIN_LOC.strip().splitlines()
+        loc_2 = row.replace('10002082046', '10002082047', 1).replace('1,A11111', '2,A11111', 1)
+        self.write_str(self.tmp_files.get('oed_location_csv'), '\n'.join([header, row, loc_2]) + '\n')
+
+        files_mock = MagicMock()
+        losses_mock = MagicMock()
+        losses_mock._get_output_dir.return_value = self.tmp_dirs.get('model_run_dir').name
+        with patch.object(oasislmf.computation.run.model, 'GenerateFiles', files_mock), \
+                patch.object(oasislmf.computation.run.model, 'GenerateLosses', losses_mock):
+            self.manager.run_model(**self.min_args, **filters)
+        return files_mock.call_args.kwargs['exposure_data']
+
+    def test_model_run__no_filter_keeps_every_location(self):
+        exposure_data = self._run_model_exposure()
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082046', '10002082047'])
+
+    def test_model_run__location_filter_is_applied(self):
+        exposure_data = self._run_model_exposure(location=['10002082047'])
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082047'])
+
+    def test_model_run__portfolio_filter_is_applied(self):
+        exposure_data = self._run_model_exposure(portfolio=['2'])
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082047'])
+
     def test_model_run__with_pre_analysis(self):
         pre_mock = MagicMock()
         files_mock = MagicMock()
