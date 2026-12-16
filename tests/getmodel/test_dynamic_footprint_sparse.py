@@ -77,8 +77,8 @@ def write_parquet(df, path, partitioned):
 
 def build_model(tmp_path, event_definition=None, hazard_case=None,
                 partition_event_definition=True, partition_hazard_case=True,
-                sections=None, areaperil_ids=None, meta=None):
-    """Lay out a dynamic footprint model on disk, ``meta`` adding keys to its footprint meta file.
+                sections=None, areaperil_ids=None):
+    """Lay out a dynamic footprint model on disk.
 
     Returns: (LocalStorage, Path) the model (static) storage and the run directory.
     """
@@ -91,7 +91,7 @@ def build_model(tmp_path, event_definition=None, hazard_case=None,
     input_dir.mkdir(parents=True, exist_ok=True)
 
     with open(static_dir / parquetfootprint_meta_filename, 'w') as meta_file:
-        json.dump({'num_intensity_bins': 10, 'has_intensity_uncertainty': 0, **(meta or {})}, meta_file)
+        json.dump({'num_intensity_bins': 10, 'has_intensity_uncertainty': 0}, meta_file)
 
     write_parquet(event_definition, static_dir / event_defintion_filename, partition_event_definition)
     write_parquet(hazard_case, static_dir / hazard_case_filename, partition_hazard_case)
