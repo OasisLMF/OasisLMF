@@ -516,7 +516,9 @@ def test_binary_and_csv_tables_give_the_same_losses(tmp_path):
 
 
 # --------------------------------------------------------------------------------------------------
-# gulmc structure: placements are drawn once, when the structure is built
+# model check: blended items are checked through their positions' areaperils
+# --------------------------------------------------------------------------------------------------
+
 @pytest.mark.parametrize('dynamic', [False, True], ids=['static footprint', 'dynamic footprint'])
 @pytest.mark.parametrize('member, hit', [(B, True), (OUTSIDE, False)], ids=['positions hit', 'positions never hit'])
 def test_model_check_finds_blended_items_hit_through_their_positions(tmp_path, monkeypatch, dynamic, member, hit):
@@ -533,6 +535,8 @@ def test_model_check_finds_blended_items_hit_through_their_positions(tmp_path, m
     assert not [f for f in report.findings if f.check in ('footprint.load', 'blended_areaperil.valid')]
 
 
+# --------------------------------------------------------------------------------------------------
+# gulmc structure: placements are drawn once, when the structure is built
 # --------------------------------------------------------------------------------------------------
 
 def test_placements_need_the_sample_size_when_the_structure_is_built(tmp_path):
