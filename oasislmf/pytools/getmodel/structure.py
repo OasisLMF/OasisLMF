@@ -16,11 +16,11 @@ from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.getmodel.common import Keys
 from oasislmf.pytools.common.blended_areaperil import read_blended_areaperil
 from oasislmf.pytools.common.data import unique_sorted
-from oasislmf.pytools.common.damage_cdf import build_cdf_table
+from oasislmf.pytools.common.damage_cdf import build_cdf_table, check_zero_loss_bin
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.getmodel.manager import (
-    get_items, get_vulns, get_mean_damage_bins, convert_vuln_id_to_index, get_conditional_vuln_ids,
+    get_items, get_vulns, get_damage_bins, convert_vuln_id_to_index, get_conditional_vuln_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,7 +152,11 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
 
     # --- mean damage bins ------------------------------------------------------
     logger.debug('import mean damage bins')
-    mean_damage_bins = get_mean_damage_bins(model_storage, ignore_file_type)
+    damage_bins = get_damage_bins(model_storage, ignore_file_type)
+    mean_damage_bins = damage_bins['interpolation']
+    # a blended item's share no live areaperil carries is streamed as no damage, on damage bin 1
+    if blend is not None and blend.table.shape[0] > 0:
+        check_zero_loss_bin(damage_bins)
 
     # --- pack everything into a dict -------------------------------------------
     return {

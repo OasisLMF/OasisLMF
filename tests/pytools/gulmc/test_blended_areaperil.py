@@ -24,6 +24,7 @@ from oasislmf.pytools.common.blended_areaperil import (build_placement_guide, re
 from oasislmf.pytools.common.data import correlations_dtype
 from oasislmf.pytools.common.event_stream import MEAN_IDX, STD_DEV_IDX
 from oasislmf.pytools.getmodel.common import FootprintHeader
+from oasislmf.pytools.getmodel.structure import build_structures as build_getmodel_structures
 from oasislmf.pytools.converters.bintocsv.manager import bintocsv
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.gulmc import items as gulmc_items
@@ -775,6 +776,33 @@ def test_gulpy_samples_what_gulmc_samples_under_effective_damageability(tmp_path
     gulpy = gulpy_losses(run_dir)
     assert (sampled(gulmc) > 0).any()
     pd.testing.assert_series_equal(gulpy.sort_index(), gulmc.sort_index())
+
+
+def with_loss_in_damage_bin_1(run_dir):
+    """Make damage bin 1 [0, 0.05], a bin that loses money, in place of the zero-loss bin."""
+    static = run_dir / 'static'
+    damage_bins = pd.read_csv(static / 'damage_bin_dict.csv')
+    damage_bins.loc[0, ['bin_to', 'interpolation']] = [0.05, 0.025]
+    damage_bins.loc[1, ['bin_from', 'interpolation']] = [0.05, 0.075]
+    damage_bins.to_csv(static / 'damage_bin_dict.csv', index=False)
+    (static / 'damage_bin_dict.bin').unlink(missing_ok=True)
+    return run_dir
+
+
+@pytest.mark.parametrize('engine', ['gulmc', 'getmodel'])
+def test_a_blended_model_needs_damage_bin_1_to_be_the_zero_loss_bin(tmp_path, engine):
+    """Either engine puts a blended item's share outside every live position on damage bin 1, so a
+    blended model whose damage bin 1 loses money is refused; one without blending is not."""
+    def build(name, blend):
+        run_dir = with_loss_in_damage_bin_1(write_model(tmp_path / name, THREE_LOCATIONS, blend))
+        if engine == 'gulmc':
+            gul_losses(run_dir, effective_damageability=True)
+        else:
+            build_getmodel_structures(str(run_dir), set(), None)
+
+    with pytest.raises(OasisException, match="damage bin 1 of the damage_bin_dict"):
+        build('blended', blend_rows([(0.5, A), (0.5, OUTSIDE)]))
+    build('direct', None)
 
 
 def test_gulpy_is_unchanged_for_a_model_without_blending(tmp_path):

@@ -24,6 +24,7 @@ import numba as nb
 import numpy as np
 
 from oasislmf.pytools.common.data import oasis_float
+from oasislmf.utils.exceptions import OasisException
 
 # a cumulative probability at or above this has reached 1, to float32 precision
 CDF_ONE = 0.999999940
@@ -166,6 +167,19 @@ def add_cdf_row(acc, weight, cdf_rows, row, row_bins, n_bins):
     """
     for damage_bin_i in range(n_bins):
         acc[damage_bin_i] += weight * cdf_rows[row, min(damage_bin_i, row_bins - 1)]
+
+
+def check_zero_loss_bin(damage_bins):
+    """Refuse a damage bin dictionary whose damage bin 1 is not the zero-loss bin [0, 0].
+
+    For a model that can give no damage: a blended areaperil's share no live areaperil carries, or a
+    dynamic footprint's intensity bin 0. Both engines put that mass on damage bin 1
+    (``add_no_loss_mass``), which would otherwise lose money where it should lose nothing.
+    """
+    if not (damage_bins[0]['bin_from'] == 0. and damage_bins[0]['bin_to'] == 0.):
+        raise OasisException(
+            "this model can give no damage, which must then be damage bin 1 of the damage_bin_dict, a zero-damage "
+            f"bin [0, 0], but it is [{damage_bins[0]['bin_from']}, {damage_bins[0]['bin_to']}].")
 
 
 @nb.njit(cache=True, fastmath=True, inline='always')

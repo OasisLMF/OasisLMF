@@ -25,7 +25,7 @@ from oasislmf.pytools.common.data import (building_count_dtype, index_sorted, is
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils, read_blended_areaperil
-from oasislmf.pytools.common.damage_cdf import build_cdf_table
+from oasislmf.pytools.common.damage_cdf import build_cdf_table, check_zero_loss_bin
 from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverages, read_correlations
 from oasislmf.pytools.gul.structure import coverage_building_counts
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
@@ -826,11 +826,8 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
         intensity_bins = np.empty((0, 0), dtype=np.int32)
     # no damage is a point mass on damage bin 1: an intensity the intensity_bin_dict leaves without a
     # bin (intensity bin 0) has it, and so has a blended areaperil's share the event does not reach
-    if ((intensity_bins == 0).any() or (blend is not None and blend.table.shape[0] > 0)) and not (
-            damage_bins[0]['bin_from'] == 0. and damage_bins[0]['bin_to'] == 0.):
-        raise OasisException(
-            "this model can give no damage, which must then be damage bin 1 of the damage_bin_dict, a zero-damage "
-            f"bin [0, 0], but it is [{damage_bins[0]['bin_from']}, {damage_bins[0]['bin_to']}].")
+    if (intensity_bins == 0).any() or (blend is not None and blend.table.shape[0] > 0):
+        check_zero_loss_bin(damage_bins)
 
     # --- pack everything into a dict -------------------------------------------
     # Only include arrays used at runtime (event loop). Build-time intermediaries
