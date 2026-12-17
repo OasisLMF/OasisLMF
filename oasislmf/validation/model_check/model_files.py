@@ -323,7 +323,7 @@ def _check_footprint_index(report, model_storage):
                    np.unique(idx['event_id'][1:][idx['event_id'][1:] == idx['event_id'][:-1]]).tolist())
 
 
-def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None):
+def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, max_events=None):
     """Read the footprint for each selected event and check its rows, as the run would read them.
 
     Reports:
@@ -333,7 +333,8 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         ``footprint.load``: the footprint could not be opened or read (error).
         ``footprint.areaperil_contiguous``: an areaperil's rows are split within an event (error).
         ``footprint.areaperil_zero``: events contain areaperil 0, which the kernels skip (warning).
-        ``footprint.intensity_range``: ``intensity_bin_id`` outside the footprint's bins; skipped for dynamic footprints (error).
+        ``footprint.intensity_range``: ``intensity_bin_id`` outside the footprint's bins; skipped for a dynamic footprint, which puts an
+            intensity below its first bin in bin 0 (error).
         ``footprint.probability_sum``: probabilities per ``(event, areaperil)`` do not sum to 1 (error).
         ``footprint.duplicates``: repeated ``(areaperil_id, intensity_bin_id)`` rows within an event (error).
         ``footprint.events_present``: selected events with no footprint (warning).
@@ -344,7 +345,6 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         run_dir (str): run directory; the dynamic footprint reads ``input/`` files relative to it.
         event_ids (np.ndarray | None): events in the selected event set.
         portfolio_areaperils (np.ndarray, optional): areaperils used by the items, to record which are hit.
-        dynamic (bool): whether the footprint is dynamic.
         max_events (int, optional): check at most this many events.
 
     Returns:
@@ -364,12 +364,15 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
 
     noncontiguous, ap_zero, bad_intensity, bad_sum, dups = (_Collector() for _ in range(5))
     hits = []
+    dynamic = False
     cwd = os.getcwd()
     try:
         # the dynamic footprint reads input/sections.csv relative to the run directory, and input/keys.csv when
         # not given the areaperils: a blended portfolio's keys hold blended ids, which no footprint has
         os.chdir(run_dir)
-        dynamic_areaperils = portfolio_areaperils if Footprint.get_footprint_class(model_storage) is FootprintParquetDynamic else None
+        # dynamic or not is the model data's, as for the run: no option decides it
+        dynamic = Footprint.get_footprint_class(model_storage) is FootprintParquetDynamic
+        dynamic_areaperils = portfolio_areaperils if dynamic else None
         with Footprint.load(model_storage, areaperil_ids=dynamic_areaperils) as footprint:
             nib = summary.num_intensity_bins = int(footprint.num_intensity_bins)
             for event_id in event_ids:

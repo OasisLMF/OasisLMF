@@ -28,7 +28,7 @@ def _vulnerability_ids_to_load(items, model_storage):
 
 
 def run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, merged_settings,
-                    lookup_config_json=None, dynamic_footprint=False, max_events=None, full_model=False, check_portfolio=True):
+                    lookup_config_json=None, max_events=None, full_model=False, check_portfolio=True):
     """Check that the model data, settings and generated inputs in ``run_dir`` form a runnable analysis.
 
     ``run_dir`` must be laid out like a loss run: oasis files in ``input/`` and the model data linked in ``static/``.
@@ -57,7 +57,7 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
         if blend is not None:  # a blended item reads the hazard of its positions' areaperils
             portfolio_areaperils = unique_sorted(np.concatenate([portfolio_areaperils, blend.table['areaperil_id']]))
     footprint = scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=portfolio_areaperils,
-                               dynamic=dynamic_footprint, max_events=max_events)
+                               max_events=max_events)
 
     vuln = load_vulnerability(report, model_storage, None if full_model else _vulnerability_ids_to_load(items, model_storage))
     agg_map = {}

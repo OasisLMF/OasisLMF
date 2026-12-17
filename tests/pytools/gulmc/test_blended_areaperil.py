@@ -560,16 +560,19 @@ def test_binary_and_csv_tables_give_the_same_losses(tmp_path):
 @pytest.mark.parametrize('member, hit', [(B, True), (OUTSIDE, False)], ids=['positions hit', 'positions never hit'])
 def test_model_check_finds_blended_items_hit_through_their_positions(tmp_path, monkeypatch, dynamic, member, hit):
     """An item on a blended areaperil is hit when one of its positions' areaperils is, as the run reads them.
-    A dynamic footprint is read for the portfolio's areaperils, so one never hit has no event rows left at all."""
+    A dynamic footprint is read for the portfolio's areaperils, so one never hit has no event rows left at all.
+
+    The check finds a dynamic footprint in the model data, with no option: taken for a static one, its
+    intensities below the first bin (bin 0) would be reported out of range."""
     run_dir = write_model(tmp_path / 'blended', THREE_LOCATIONS, blend_rows([(1, OUTSIDE), (1, member)]))
     if dynamic:
         make_dynamic(run_dir, protection=0)
     monkeypatch.chdir(run_dir)
     report = CheckReport()
-    run_model_check(report, str(run_dir), LocalStorage(root_dir=str(run_dir / 'static')), {}, {}, {}, dynamic_footprint=dynamic)
+    run_model_check(report, str(run_dir), LocalStorage(root_dir=str(run_dir / 'static')), {}, {}, {})
     expected = [] if hit else [('footprint.events_present', 'WARNING')] if dynamic else [('items.hit_by_events', 'ERROR')]
     assert [(f.check, f.level) for f in report.findings if f.check in ('items.hit_by_events', 'footprint.events_present')] == expected
-    assert not [f for f in report.findings if f.check in ('footprint.load', 'blended_areaperil.valid')]
+    assert not [f for f in report.findings if f.check in ('footprint.load', 'footprint.intensity_range', 'blended_areaperil.valid')]
 
 
 # --------------------------------------------------------------------------------------------------
