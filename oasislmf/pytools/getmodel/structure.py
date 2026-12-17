@@ -14,7 +14,6 @@ import numpy as np
 import pandas as pd
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.getmodel.common import Keys
-from oasislmf.pytools.common.blended_areaperil import read_blended_areaperil
 from oasislmf.pytools.common.data import unique_sorted
 from oasislmf.pytools.common.damage_cdf import build_cdf_table, check_zero_loss_bin
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
@@ -98,12 +97,10 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
 
     # --- items -----------------------------------------------------------------
     logger.debug('import items')
-    # a blended item gets the mixture of its areaperils' cdfs, so their pairs are computed too
-    blend = read_blended_areaperil(model_storage, ignore_file_type)
     vuln_map, vuln_map_keys, areaperil_id_ind, areaperil_to_vulns_idx_array, \
         areaperil_to_vulns, unique_areaperil_ids, blended_cdfs = get_items(
             input_path, ignore_file_type,
-            valid_area_peril_id if peril_filter else None, blend)
+            valid_area_peril_id if peril_filter else None, model_storage)
 
     # --- footprint (temporary open to get num_intensity_bins) ------------------
     logger.debug('import footprint (header only)')
@@ -155,7 +152,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
     damage_bins = get_damage_bins(model_storage, ignore_file_type)
     mean_damage_bins = damage_bins['interpolation']
     # a blended item's share no live areaperil carries is streamed as no damage, on damage bin 1
-    if blend is not None and blend.table.shape[0] > 0:
+    if blended_cdfs['blended_cdf_areaperil_ids'].shape[0] > 0:
         check_zero_loss_bin(damage_bins)
 
     # --- pack everything into a dict -------------------------------------------

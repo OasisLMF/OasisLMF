@@ -40,7 +40,7 @@ from oasislmf.pytools.common.id_index import (
     get_idx_from as id_index_get_idx_from,
     NOT_FOUND as ID_INDEX_NOT_FOUND,
 )
-from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils
+from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils, read_blended_areaperil
 from oasislmf.pytools.common.damage_cdf import add_cdf_row, add_no_loss_mass, convolve_damage_cdf, pdf_to_cdf
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.common import (
@@ -176,14 +176,15 @@ def load_items(items):
     return vuln_table, vuln_map_keys, unique_areaperil_ids, areaperil_to_vulns_idx_array, areaperil_to_vulns
 
 
-def get_items(input_path, ignore_file_type=set(), valid_area_peril_id=None, blend=None):
+def get_items(input_path, ignore_file_type=set(), valid_area_peril_id=None, model_storage=None):
     """Loads the items from the items file.
 
     Args:
         input_path (str): the path pointing to the file
         ignore_file_type (set(str)): file extension to ignore when loading
         valid_area_peril_id (np.ndarray): array of area_peril_id to include (if None, all are included)
-        blend (BlendTable, optional): the model's blend table, or None when it has none.
+        model_storage (BaseStorage, optional): the model data, to read the rows of the blended areaperil
+            table these items read. None reads no blend table.
 
     Returns:
         Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]: vuln_map
@@ -204,6 +205,9 @@ def get_items(input_path, ignore_file_type=set(), valid_area_peril_id=None, blen
     if valid_area_peril_id is not None:
         items = items[isin_sorted(items['areaperil_id'], valid_area_peril_id)]
 
+    # a blended item gets the mixture of its areaperils' cdfs, so their pairs are computed too
+    blend = None if model_storage is None else read_blended_areaperil(
+        model_storage, ignore_file_type, blended_areaperil_ids=items['areaperil_id'])
     items, direct_items, blended_items, blended = expand_blended_items(items, blend)
     items = np.sort(items, order=['areaperil_id', 'vulnerability_id'])
 

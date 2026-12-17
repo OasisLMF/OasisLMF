@@ -806,6 +806,23 @@ def test_a_blended_model_needs_damage_bin_1_to_be_the_zero_loss_bin(tmp_path, en
     build('direct', None)
 
 
+@pytest.mark.parametrize('engine', ['gulmc', 'getmodel'])
+def test_an_inconsistent_blend_stops_a_run_only_if_its_items_read_it(tmp_path, engine):
+    """Both engines check the rows of the blends their items read, not the rest of the table."""
+    def build(name, items):
+        run_dir = write_model(tmp_path / name, items, [
+            blend_rows([(3, A), (1, B)]),
+            blend_rows([(0, A), (0, B)], blended_id=BLENDED_2, scheme=2)])  # a count total of 0
+        if engine == 'gulmc':
+            gul_losses(run_dir)
+        else:
+            build_getmodel_structures(str(run_dir), set(), None)
+
+    build('unread', THREE_LOCATIONS)
+    with pytest.raises(OasisException, match='total weight of 0'):
+        build('read', THREE_LOCATIONS + [(4, 4, BLENDED_2, 4, 1)])
+
+
 def test_gulpy_is_unchanged_for_a_model_without_blending(tmp_path):
     """A blend table no item reads changes nothing for gulpy."""
     without = write_model(tmp_path / 'without', placed_on(THREE_LOCATIONS, A))
