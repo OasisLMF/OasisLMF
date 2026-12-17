@@ -54,9 +54,33 @@ def read_items(input_path, ignore_file_type=set()):
     return items
 
 
+def check_one_placement_scheme_per_location(items, item_location_keys, blended_areaperil_placement_ja_offsets,
+                                            blended_areaperil_placement_schemes):
+    """Refuse a location whose blended areaperils name different placement schemes.
+
+    Its blended areaperils (one per peril or coverage type) must list the same positions, or its
+    items could not share one placement (see ``build_item_placements``). Checked whether or not
+    placements are drawn: a structure built without samples is reused by runs that draw them.
+    """
+    blended_idx = items['blended_areaperil_idx']
+    n_placements = blended_areaperil_placement_ja_offsets[blended_idx + 1] - blended_areaperil_placement_ja_offsets[blended_idx]
+    placed = n_placements > 1
+    schemes = blended_areaperil_placement_schemes[blended_idx[placed]]
+    location_keys, item_location = np.unique(item_location_keys[placed], return_inverse=True)
+    location_scheme = np.empty(location_keys.shape[0], dtype=schemes.dtype)
+    location_scheme[item_location] = schemes
+    mismatch = location_scheme[item_location] != schemes
+    if mismatch.any():
+        bad = np.unique(item_location[mismatch])
+        raise OasisException(
+            f"blended areaperils: {len(bad)} location(s) read blended areaperils of different placement schemes "
+            f"(placement keys {location_keys[bad][:5].tolist()}); every blended areaperil of a location must "
+            f"name the same placement scheme")
+
+
 def build_item_placements(items, item_location_keys, item_building_ids,
                           blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-                          blended_areaperil_placement_schemes, sample_size, codes_path=None):
+                          sample_size, codes_path=None):
     """Draw every building's placement for every sample, once per run, shared by its location's items.
 
     Placement is where a building stands, which does not change from one event to the next,
@@ -73,8 +97,8 @@ def build_item_placements(items, item_location_keys, item_building_ids,
     every (location, building, sample)'s placement: drawing is cheap next to an array as large as
     the codes themselves.
 
-    That needs one set of positions per location: every blended item of a location must name the
-    same placement scheme, which is checked here.
+    That needs one set of positions per location, which ``check_one_placement_scheme_per_location``
+    checks first.
 
     Only items whose blended areaperil has more than one placement are listed; every other item
     reads areaperil_j 0 throughout and costs nothing here.
@@ -86,9 +110,6 @@ def build_item_placements(items, item_location_keys, item_building_ids,
             was disaggregated into one item per building).
         blended_areaperil_placement_ja_offsets (np.ndarray[oasis_int]): placements per blended areaperil.
         blended_areaperil_placement_ja_cum_weights (np.ndarray[float64]): running placement weight.
-        blended_areaperil_placement_schemes (np.ndarray[int64] | None): placement scheme of each
-            blended areaperil. None skips the one-scheme-per-location check, for a structure that
-            passed it when it was built.
         sample_size (int): number of samples S.
         codes_path (str | None): a ``.npy`` file to write ``placement_location_ja_codes`` into as it is
             built, which is then returned memory-mapped, rather than holding it in memory: the
@@ -122,20 +143,6 @@ def build_item_placements(items, item_location_keys, item_building_ids,
     n_buildings = np.abs(items['packed_buildings'][placement_item_idxs]).astype(np.int64)
     location_keys, item_location = np.unique(item_location_keys[placement_item_idxs], return_inverse=True)
     n_locations = location_keys.shape[0]
-
-    # one scheme per location: its blended areaperils (one per peril or coverage type) must list the
-    # same positions, or its items could not share one placement
-    if blended_areaperil_placement_schemes is not None:
-        schemes = blended_areaperil_placement_schemes[item_blended_idx]
-        location_scheme = np.empty(n_locations, dtype=schemes.dtype)
-        location_scheme[item_location] = schemes
-        mismatch = location_scheme[item_location] != schemes
-        if mismatch.any():
-            bad = np.unique(item_location[mismatch])
-            raise OasisException(
-                f"blended areaperils: {len(bad)} location(s) read blended areaperils of different placement schemes "
-                f"(placement keys {location_keys[bad][:5].tolist()}); every blended areaperil of a location must "
-                f"name the same placement scheme")
 
     # a location's run covers its building numbers 1..n, the most any of its items reaches
     location_n_buildings = np.zeros(n_locations, dtype=np.int64)

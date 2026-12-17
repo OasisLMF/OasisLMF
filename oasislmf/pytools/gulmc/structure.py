@@ -46,7 +46,7 @@ from oasislmf.pytools.gulmc.common import (
 )
 from oasislmf.pytools.gulmc.items import (
     read_items, build_item_mixed_cdf_groups, build_mixed_cdf_group_areaperils, build_item_placements, empty_placements,
-    build_areaperil_placements, generate_item_map,
+    check_one_placement_scheme_per_location, build_areaperil_placements, generate_item_map,
     build_vuln_member_blocks, get_dynamic_footprint_adjustments, get_peril_id, item_is_aggregate_vuln, item_is_computed,
 )
 from oasislmf.utils.path import setcwd
@@ -473,6 +473,8 @@ def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, 
     """Draw the placements, when the model has a blended areaperil of more than one placement.
 
     ``codes_path`` is passed to ``build_item_placements``, to write the largest array straight into its file.
+    ``blended_areaperil_placement_schemes`` None skips the one-scheme-per-location check, for a structure
+    that passed it when it was built.
 
     Returns:
         dict: the placement arrays of ``build_item_placements`` by name, with
@@ -486,16 +488,20 @@ def build_placements(input_path, items, blended_areaperil_placement_ja_offsets, 
         placement_sample_size = NO_PLACEMENT_SAMPLE_SIZE
     elif sample_size is None:
         raise OasisException("blended areaperils: the sample size is needed to draw placements when the gulmc structure is built")
-    elif sample_size == 0:  # no sample to place: the mean loss is the placements' weighted mixture
-        placements = empty_placements()
-        placement_sample_size = 0
     else:
         item_location_keys, item_building_ids = item_location_placement_keys(input_path, items)
-        placements = build_item_placements(
-            items, item_location_keys, item_building_ids,
-            blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
-            blended_areaperil_placement_schemes, sample_size, codes_path=codes_path)
-        placement_sample_size = int(sample_size)
+        if blended_areaperil_placement_schemes is not None:
+            check_one_placement_scheme_per_location(items, item_location_keys, blended_areaperil_placement_ja_offsets,
+                                                    blended_areaperil_placement_schemes)
+        if sample_size == 0:  # no sample to place: the mean loss is the placements' weighted mixture
+            placements = empty_placements()
+            placement_sample_size = 0
+        else:
+            placements = build_item_placements(
+                items, item_location_keys, item_building_ids,
+                blended_areaperil_placement_ja_offsets, blended_areaperil_placement_ja_cum_weights,
+                sample_size, codes_path=codes_path)
+            placement_sample_size = int(sample_size)
     placements['placement_item_ind'] = id_index_build(placements.pop('placement_item_idxs'))
     placements['placement_sample_size'] = placement_sample_size
     return placements

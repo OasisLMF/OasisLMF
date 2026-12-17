@@ -667,14 +667,20 @@ def test_placement_ids_are_identifiers_not_positions(tmp_path):
     pd.testing.assert_series_equal(gul_losses(numbered), gul_losses(any_ids))
 
 
+@pytest.mark.parametrize('prebuilt_for', [None, 0], ids=['built by the run', 'prebuilt without samples'])
 @pytest.mark.parametrize('second_weights', [(1, 1), (3, 1)], ids=['other weights', 'same weights'])
-def test_a_location_must_place_all_its_items_by_one_scheme(tmp_path, second_weights):
-    """Two perils of one location in different schemes are refused, even when the weights happen to match."""
+def test_a_location_must_place_all_its_items_by_one_scheme(tmp_path, second_weights, prebuilt_for):
+    """Two perils of one location in different schemes are refused, even when the weights happen to match,
+    and even by a structure that draws no placement for a later run to draw its own."""
     items = [(1, 1, BLENDED, 1, 1), (2, 2, BLENDED_2, 1, 1)]
     blend = [blend_rows([(3, A), (1, B)]),
              blend_rows(list(zip(second_weights, (A, B))), blended_id=BLENDED_2, scheme=2, placement_ids=[10, 11])]
+    run_dir = write_model(tmp_path / 'blended', items, blend)
     with pytest.raises(OasisException, match='same placement scheme'):
-        gul_losses(write_model(tmp_path / 'blended', items, blend))
+        if prebuilt_for is not None:
+            create_gulmc_structure(run_dir, set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader',
+                                   sample_size=prebuilt_for)
+        gul_losses(run_dir)
 
 
 LISTED_A_LITTLE_AT_A_TIME = {
