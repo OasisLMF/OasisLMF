@@ -558,7 +558,8 @@ placement_id = ("placement_id", 'i4', "%d")
 # f8, not oasis_float: probabilities are accumulated and compared against a uniform, and an f4
 # running sum drifts enough to move a position boundary. Fixed rather than following OASIS_FLOAT
 # because it is part of an on-disk record.
-placement_weight_float = ("weight", 'f8', "%.15g")
+# %r: exact, and keeps whole weights as 1.0 so the csv still reads as float weights
+placement_weight_float = ("weight", 'f8', "%r")
 placement_weight_count = ("weight", 'i4', "%d")
 
 blended_areaperil_equal_output = [blended_areaperil_id, placement_scheme_id, placement_id, areaperil_id]
@@ -701,7 +702,8 @@ def write_ndarray_to_fmt_csv(output_file, data, headers, row_fmt, use_cython=Tru
 
     # Create one large formatted string
     final_fmt = "\n".join([row_fmt] * data_cpy.shape[0])
-    str_data = final_fmt % tuple(np.ravel(data_cpy))
+    # Python floats, as in the Cython path: a numpy scalar's %r is 'np.float64(1.0)'
+    str_data = final_fmt % tuple(np.ravel(data_cpy).tolist())
 
     output_file.write(str_data)
     output_file.write("\n")

@@ -49,8 +49,9 @@ The record types are the weight types: ``WEIGHT_EQUAL`` (0), ``WEIGHT_COUNT`` (1
 model files.
 
 In the CSV form the weight type is read from the file: no ``weight`` column is equal weights, an
-integer column is counts and a decimal column is probabilities. Unknown columns are rejected,
-because a misspelt ``weight`` header would otherwise read as equal weights without complaint.
+integer column is counts and a decimal column is probabilities (bintocsv writes ``1.0``, not ``1``);
+a header-only table reads as empty float. Unknown columns are rejected, because a misspelt
+``weight`` header would otherwise read as equal weights without complaint.
 """
 import logging
 import os
@@ -204,7 +205,8 @@ def read_csv(file_in, label='blended areaperil csv', blended_areaperil_ids=None)
     """
     id_cols = {name: blended_areaperil_equal_dtype[name] for name in blended_areaperil_equal_headers}
     try:
-        df = pd.read_csv(file_in, dtype=id_cols)
+        # the default parser can be an ulp off
+        df = pd.read_csv(file_in, dtype=id_cols, float_precision='round_trip')
     except pd.errors.EmptyDataError:
         raise OasisException(f"{label} is empty; it needs at least a header row")
     except ValueError as e:  # an id column that does not parse as its integer type
@@ -223,6 +225,9 @@ def read_csv(file_in, label='blended areaperil csv', blended_areaperil_ids=None)
 
     if 'weight' not in df.columns:
         weight_type = WEIGHT_EQUAL
+    elif len(df) == 0:
+        # no rows to tell the type by (the column reads as text), and none to place
+        weight_type = WEIGHT_FLOAT
     else:
         kind = df['weight'].dtype.kind
         if kind in 'iu':

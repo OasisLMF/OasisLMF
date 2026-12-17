@@ -19,8 +19,9 @@ import pandas as pd
 import pytest
 
 from oasis_data_manager.filestore.backends.local import LocalStorage
-from oasislmf.pytools.common.blended_areaperil import (build_placement_guide, read_csv, select_placement,
-                                                       select_placement_guided, validate)
+from oasislmf.pytools.common.blended_areaperil import (WEIGHT_COUNT, WEIGHT_EQUAL, WEIGHT_FLOAT, blend_table_dtype,
+                                                       build_placement_guide, read_bin, read_csv, select_placement,
+                                                       select_placement_guided, validate, write_bin)
 from oasislmf.pytools.common.data import correlations_dtype
 from oasislmf.pytools.common.event_stream import MEAN_IDX, STD_DEV_IDX
 from oasislmf.pytools.getmodel.common import FootprintHeader
@@ -855,6 +856,46 @@ def test_placement_ids_need_not_be_numbered_from_0():
     """Placement ids from a model-wide numbering, with gaps, are accepted and sorted per blended id."""
     table = check_table(HEADER + '9,1,7002,1,1\n9,1,15,1,2\n8,1,15,1,3\n8,1,7002,1,4\n').table
     assert table['placement_id'].tolist() == [15, 7002, 15, 7002]
+
+
+def binary_table(path, weight_type, weights):
+    """Write a binary table of one blended id, a placement per weight, sorted as csvtobin writes it."""
+    table = np.zeros(len(weights), dtype=blend_table_dtype)
+    table['blended_areaperil_id'] = 9
+    table['placement_scheme_id'] = 1
+    table['placement_id'] = np.arange(len(weights))
+    table['weight'] = weights
+    table['areaperil_id'] = np.arange(1, len(weights) + 1)
+    with open(path, 'wb') as f:
+        write_bin(f, table, weight_type)
+
+
+@pytest.mark.parametrize('weight_type, weights', [
+    (WEIGHT_FLOAT, [1.0, 0.0]),
+    (WEIGHT_FLOAT, [0.0, 0.0]),
+    (WEIGHT_FLOAT, [0.1, 1 / 3, 0.7000000000000001 - 0.1 - 1 / 3]),
+    (WEIGHT_FLOAT, [1e-5, 0.5]),
+    (WEIGHT_COUNT, [3, 1]),
+    (WEIGHT_EQUAL, [1, 1]),
+], ids=['float whole weights', 'float always unplaced', 'float needing 17 digits', 'float small weight', 'count', 'equal'])
+def test_a_binary_table_survives_a_round_trip_through_csv(tmp_path, weight_type, weights):
+    """bintocsv then csvtobin gives back the same binary: the weight type, which the csv does not
+    state, and every float64 weight exactly."""
+    binary_table(tmp_path / 'in.bin', weight_type, weights)
+    bintocsv(tmp_path / 'in.bin', tmp_path / 'table.csv', 'blended_areaperil')
+    csvtobin(tmp_path / 'table.csv', tmp_path / 'out.bin', 'blended_areaperil')
+    assert (tmp_path / 'out.bin').read_bytes() == (tmp_path / 'in.bin').read_bytes()
+
+
+@pytest.mark.parametrize('weight_type', [WEIGHT_FLOAT, WEIGHT_COUNT], ids=['float', 'count'])
+def test_an_empty_table_survives_a_round_trip_through_csv(tmp_path, weight_type):
+    """A csv with a weight column and no rows reads as an empty table: its weight type cannot be told,
+    and changes nothing."""
+    binary_table(tmp_path / 'in.bin', weight_type, [])
+    bintocsv(tmp_path / 'in.bin', tmp_path / 'table.csv', 'blended_areaperil')
+    csvtobin(tmp_path / 'table.csv', tmp_path / 'out.bin', 'blended_areaperil')
+    with open(tmp_path / 'out.bin', 'rb') as f:
+        assert len(read_bin(f).table) == 0
 
 
 @pytest.mark.parametrize('weights', [None, [3, 1], [0.6, 0.25]], ids=['equal', 'count', 'float'])
