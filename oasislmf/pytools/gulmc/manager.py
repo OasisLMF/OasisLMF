@@ -1707,7 +1707,7 @@ def _compute_event_losses_core(compute_info,
     kept_codes = kept_samples['code']
     kept_bins = kept_samples['bin']
     # a debug run computes every listed sample, live or not, as it writes every sample's random values
-    keep_all = compute_info['debug'] == 1
+    keep_all = compute_info['debug'] != 0
 
     # we process at least one full coverage at a time, so when we write to stream, we write the whole buffer
     compute_info['cursor'] = 0
@@ -1925,6 +1925,11 @@ def _compute_event_losses_core(compute_info,
                     source_damage_bin_stack[depth, item_j, :] = 0
                     source_eff_damage_cdf_stack[depth, item_j, 0] = 1.
                     source_eff_damage_cdf_len_stack[depth, item_j] = 1
+                # a sparse item keeps no sample: its dependents read [kept_start, kept_end), which
+                # the sample loop below would set, from a workspace reused across batches and events
+                listed = item_event_data['listed']
+                if listed >= 0:
+                    listed_items[listed]['kept_end'] = listed_items[listed]['kept_start']
                 continue
 
             # the analytic values are those of the item's effective damage cdf. For a blended item
@@ -3196,7 +3201,7 @@ def plan_event_locations(compute_info, coverages, coverage_ids, items_event_data
     haz_placements = location_state.haz_placements
     haz_sort_buf = location_state.haz_sort_buf
     n_haz_placements = 0
-    debug = compute_info['debug'] == 1
+    debug = compute_info['debug'] != 0
     n_positions = compute_info['coverage_n']
     vuln_full = np.zeros(max(n_vuln_rng, 1), dtype=np.int64)
     haz_full = np.zeros(max(n_haz_rng, 1), dtype=np.int64)
@@ -3437,7 +3442,7 @@ def plan_batch(compute_info, plan, coverages, coverage_ids, compute_depth, items
 
     Sets ``batch_start``, ``coverage_end``, ``batch_buildings`` and the window.
     """
-    debug = compute_info['debug'] == 1
+    debug = compute_info['debug'] != 0
     n_positions = compute_info['coverage_n']
     batch_start = compute_info['coverage_i']
     position = batch_start
@@ -3504,7 +3509,7 @@ def prepare_event_samples(compute_info, coverages, coverage_ids, compute_depth, 
     listed_items = workspace.listed_items
     sort_code_buf = workspace.sort_code_buf
     sort_placement_buf = workspace.sort_placement_buf
-    debug = compute_info['debug'] == 1
+    debug = compute_info['debug'] != 0
     do_coverage_dependency = compute_info['do_coverage_dependency'] == 1
 
     if compute_info['window_end'] < compute_info['batch_buildings']:

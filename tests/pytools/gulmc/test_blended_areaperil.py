@@ -449,6 +449,43 @@ def test_buildings_of_one_blend_are_each_judged_by_their_own_protection(tmp_path
     pd.testing.assert_series_equal(mixed.xs(2, level='item_id'), unprotected.xs(2, level='item_id'))
 
 
+def test_a_dependent_of_a_source_protected_everywhere_loses_nothing(tmp_path, monkeypatch):
+    """A source protected at every position the event reaches is skipped whole, and its unprotected
+    dependent, driven by the source's damage, loses nothing.
+
+    B is never reached. The first event reaches A at a return period of 20, above the source's
+    protection, so the source keeps samples on A, where the dependent's live samples are, before the
+    events that reach A at 10, in which it keeps none.
+    """
+    items = [(1, 1, BLENDED, 1, 1), (2, 2, BLENDED, 1, 1)]
+    run_dir = write_model(tmp_path / 'blended', items, blend_rows([(1, A), (1, B)]), dependent_to_source={2: 1})
+    make_dynamic(with_conditional_dependency(run_dir, 2), protection=0)
+    pd.DataFrame({'item_id': [1, 2], 'intensity_adjustment': 0, 'return_period': [15, 0]}).to_csv(
+        run_dir / 'input' / 'item_adjustments.csv', index=False)
+    event_definition = pd.read_parquet(run_dir / 'static' / 'event_definition.parquet')
+    event_definition = event_definition[event_definition['section_id'] == 1]
+    first_event = event_definition['event_id'].min()
+    event_definition.loc[event_definition['event_id'] != first_event, 'rp_to'] = 10
+    event_definition.to_parquet(run_dir / 'static' / 'event_definition.parquet', index=False)
+    monkeypatch.chdir(run_dir)
+
+    losses = sampled(gul_losses(run_dir))
+    later = losses[losses.index.get_level_values('event_id') != first_event]
+    assert (losses.xs((first_event, 1), level=['event_id', 'item_id']) > 0).any()
+    assert len(later.xs(2, level='item_id')) > 0
+    assert (later == 0).all()
+
+
+@pytest.mark.parametrize('debug', [1, 2], ids=['hazard random values', 'damage random values'])
+def test_a_debug_run_writes_the_random_values_of_every_sample(tmp_path, debug):
+    """A debug run writes every sample's random values, which do not depend on where the building
+    stands: a sample placed where there is no hazard has them too."""
+    blended = gul_losses(write_model(tmp_path / 'blended', THREE_LOCATIONS, blend_rows([(None, A), (None, OUTSIDE)])),
+                         debug=debug)
+    direct = gul_losses(write_model(tmp_path / 'at_a', placed_on(THREE_LOCATIONS, A)), debug=debug)
+    pd.testing.assert_series_equal(sampled(blended), sampled(direct))
+
+
 @pytest.mark.parametrize('effective_damageability', [False, True], ids=['eff=False', 'eff=True'])
 def test_blended_cdfs_evicting_each_other_from_the_cache_lose_the_same(tmp_path, monkeypatch, effective_damageability):
     """Buildings that alternate between two blended cdfs lose the same with a cdf cache too small to
