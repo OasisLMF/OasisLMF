@@ -550,10 +550,33 @@ def test_footprint_rejects_intensity_bin_id_below_one(intensity_bin_id, no_valid
     with TemporaryDirectory() as tmp:
         Path(tmp, "bad.csv").write_text(
             f"event_id,areaperil_id,intensity_bin_id,probability\n1,1,{intensity_bin_id},1.0\n")
-        with pytest.raises(OasisException, match=r"outside the valid range \[1, 3\]"):
+        with pytest.raises(OasisException, match=r"outside the footprint's intensity bins 1\.\.3"):
             csvtobin(Path(tmp, "bad.csv"), Path(tmp, "bad.bin"), "footprint", idx_file_out=Path(tmp, "bad.idx"),
                      max_intensity_bin_idx=3, no_intensity_uncertainty=True, decompressed_size=False,
                      no_validation=no_validation, zip_files=False)
+
+
+@pytest.mark.parametrize("no_validation", [False, True])
+def test_footprint_rejects_an_intensity_bin_listed_twice(no_validation):
+    """Not only next to each other: the kernels copy one row per bin into buffers of one slot per bin."""
+    with TemporaryDirectory() as tmp:
+        Path(tmp, "bad.csv").write_text(
+            "event_id,areaperil_id,intensity_bin_id,probability\n1,1,2,0.5\n1,1,3,0.2\n1,1,2,0.3\n")
+        with pytest.raises(OasisException, match="event 1 areaperil 1 has intensity_bin_id 2 listed twice"):
+            csvtobin(Path(tmp, "bad.csv"), Path(tmp, "bad.bin"), "footprint", idx_file_out=Path(tmp, "bad.idx"),
+                     max_intensity_bin_idx=3, no_intensity_uncertainty=False, decompressed_size=False,
+                     no_validation=no_validation, zip_files=False)
+
+
+@pytest.mark.parametrize("zip_files", [False, True])
+def test_footprint_accepts_intensity_bins_in_any_order(zip_files):
+    """An areaperil's bins need not be ascending, and two areaperils or events may list the same bin."""
+    with TemporaryDirectory() as tmp:
+        Path(tmp, "ok.csv").write_text("event_id,areaperil_id,intensity_bin_id,probability\n"
+                                       "1,1,3,0.5\n1,1,1,0.5\n1,2,3,1.0\n2,1,3,0.4\n2,1,2,0.6\n")
+        csvtobin(Path(tmp, "ok.csv"), Path(tmp, "ok.bin"), "footprint", idx_file_out=Path(tmp, "ok.idx"),
+                 max_intensity_bin_idx=3, no_intensity_uncertainty=False, decompressed_size=False,
+                 no_validation=False, zip_files=zip_files)
 
 
 def test_footprint_accepts_valid_intensity_bin_id():

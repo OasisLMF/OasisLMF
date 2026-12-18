@@ -46,10 +46,12 @@ from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.common import (
     Index_type, zvulnerability_filename, zvulnerability_index_filename,
     VulnerabilityIndex_dtype, VulnerabilityRow_dtype, vuln_offset, decompress_vuln_block, incomplete_zvuln_pair_msg,
+    intensity_bin_is_bad, bad_intensity_bin_message,
 )
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.utils import redirect_logging
 from oasislmf.utils.ping import oasis_ping_progress
+from oasislmf.utils.exceptions import OasisException
 
 from .vulnerability import vulnerability_dataset, parquetvulnerability_meta_filename
 from ..common.data import null_index
@@ -1012,7 +1014,9 @@ def doCdf(event_id, footprint,
 
     Yields:
         int: the number of bytes written into the buffer, emitted whenever the buffer is full and
-            once more at the end of the event (0 when the event produced no result)
+            once more at the end of the event (0 when the event produced no result); or, as the last
+            value, ``-1 - row`` for a footprint row whose intensity bin is out of range or repeated
+            (see ``intensity_bin_is_bad``).
     """
     n_records = footprint.shape[0]
     if n_records == 0:
@@ -1022,6 +1026,7 @@ def doCdf(event_id, footprint,
     haz_bin_ids = np.empty(num_intensity_bins, dtype=np.int32)
     haz_probs = np.empty(num_intensity_bins, dtype=oasis_float)
     haz_cdf = np.empty(num_intensity_bins, dtype=oasis_float)
+    bin_stamps = np.zeros(num_intensity_bins + 1, dtype=areaperil_int)  # this event's, for intensity_bin_is_bad
     cdf_acc = np.empty(num_damage_bins, dtype=np.float64)
     areaperil_id = np.zeros(1, dtype=areaperil_int)
     areaperil_words = areaperil_id.view(oasis_int)
@@ -1044,7 +1049,17 @@ def doCdf(event_id, footprint,
         # the areaperil's hazard, cut where its cdf reaches 1, as gulmc reads it
         has_hazard = False
         for haz_i in range(record_i - run_start):
-            haz_bin_ids[haz_i] = footprint[run_start + haz_i]['intensity_bin_id']
+            bin_id = footprint[run_start + haz_i]['intensity_bin_id']
+            # one bin has nothing to repeat; the branch also spares the loop the per-areaperil setup
+            # the stamp check adds, which a one-bin areaperil would pay on every row
+            if record_i - run_start == 1:
+                if bin_id < 1 or bin_id > num_intensity_bins:
+                    yield -1 - (run_start + haz_i)
+                    return
+            elif intensity_bin_is_bad(bin_id, num_intensity_bins, bin_stamps, areaperil_id[0]):
+                yield -1 - (run_start + haz_i)
+                return
+            haz_bin_ids[haz_i] = bin_id
             haz_probs[haz_i] = footprint[run_start + haz_i]['probability']
             has_hazard |= haz_probs[haz_i] > 0
         if not has_hazard:
@@ -1261,6 +1276,10 @@ def run(
                                           pair_to_blended_cdf_ja_offsets, pair_to_blended_cdf_ja_idxs,
                                           pair_tag, blended_cdf_tag, event_tag, kept_cdfs, kept_lengths, touched):
 
+                    if cursor_bytes < 0:
+                        row = event_footprint[-1 - cursor_bytes]
+                        raise OasisException(bad_intensity_bin_message(
+                            event_id, row['areaperil_id'], row['intensity_bin_id'], vuln_cdf.shape[1] - 1))
                     if cursor_bytes:
                         stream_out.write(mv[:cursor_bytes])
                     else:

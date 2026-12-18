@@ -47,6 +47,35 @@ Event_dtype = np.dtype([
 ])
 Event = nb.from_dtype(Event_dtype)
 
+
+@nb.njit(cache=True, inline='always')
+def intensity_bin_is_bad(bin_id, num_intensity_bins, bin_stamps, stamp):
+    """Whether a footprint row's ``bin_id`` is outside 1..num_intensity_bins or repeats one of its areaperil's.
+
+    Called on each row of an event as it is read, with the row's areaperil_id as ``stamp``: a bin
+    already holding it was listed before for the areaperil. The bins may come in any order. The
+    kernels copy one row per bin into arrays of ``num_intensity_bins`` slots and index the
+    vulnerability table by bin id, so either fault would read or write out of bounds.
+
+    ``bin_stamps`` (areaperil_int, num_intensity_bins + 1) must be zeroed at the start of every
+    event, as an areaperil comes back in the next event with the same stamp; 0 is not an
+    areaperil_id. It also catches a bin repeated across two blocks of one areaperil, which the
+    footprint should list as one.
+    """
+    if bin_id < 1 or bin_id > num_intensity_bins or bin_stamps[bin_id] == stamp:
+        return True
+    bin_stamps[bin_id] = stamp
+    return False
+
+
+def bad_intensity_bin_message(event_id, areaperil_id, intensity_bin_id, num_intensity_bins):
+    """The error for a row ``intensity_bin_is_bad`` refused."""
+    fault = (f"outside the footprint's intensity bins 1..{num_intensity_bins}"
+             if not 1 <= intensity_bin_id <= num_intensity_bins else "listed twice for the areaperil")
+    return (f"footprint: event {event_id} areaperil {areaperil_id} has intensity_bin_id {intensity_bin_id} {fault}. "
+            f"The model check (oasislmf model check) reports every such row.")
+
+
 EventDynamic = nb.from_dtype(np.dtype([('areaperil_id', areaperil_int),
                                        ('intensity_bin_id', np.int32),
                                        ('intensity', np.int32),

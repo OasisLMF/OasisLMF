@@ -24,12 +24,13 @@ from numba.types import int32 as nb_int32
 from numba.types import int64 as nb_int64
 
 from oasis_data_manager.filestore.config import get_storage_from_config_path
-from oasislmf.pytools.common.data import oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
+from oasislmf.pytools.common.data import areaperil_int, oasis_float, nb_oasis_int, oasis_int, correlations_dtype, items_dtype
 from oasislmf.pytools.common.event_stream import (PIPE_CAPACITY, ITEM_PACKED_STREAM, ITEM_STREAM, LOSS_STREAM_ID,
                                                   check_packed_item_fits, check_packing_supported,
                                                   max_emitted_blocks, stream_info_to_bytes, write_mv_to_stream)
 from oasislmf.pytools.data_layer.footprint_layer import FootprintLayerClient
 from oasislmf.pytools.getmodel.footprint import Footprint
+from oasislmf.pytools.getmodel.common import intensity_bin_is_bad, bad_intensity_bin_message
 from oasislmf.pytools.gul.common import MAX_LOSS_IDX, CHANCE_OF_LOSS_IDX, TIV_IDX, STD_DEV_IDX, MEAN_IDX, NUM_IDX
 from oasislmf.pytools.gul.core import (apply_alloc_rule, compute_mean_loss, get_gul, accumulate_hermite_coeffs_into, loss_correlation,
                                        HERMITE_TERMS)
@@ -416,6 +417,7 @@ def run(run_dir,
                                                 section_merge=section_merge,
                                                 shared_dir=footprint_shared_dir))
             num_intensity_bins: int = footprint_obj.num_intensity_bins
+        bin_stamps = np.zeros(num_intensity_bins + 1, dtype=areaperil_int)  # intensity_bin_is_bad's, reset each event
 
         # set up streams
         if file_out is None or file_out == '-':
@@ -671,13 +673,19 @@ def run(run_dir,
             if event_footprint is None:
                 logger.info(f"event {event_ids[0]} SKIPPED - no footprint")
             else:
-                Nhaz_arr_this_event, haz_pdf = process_areaperils_in_footprint(
+                Nhaz_arr_this_event, haz_pdf, bad_row = process_areaperils_in_footprint(
                     event_footprint,
                     item_map_ja_id_ind,
                     dynamic_footprint,
+                    num_intensity_bins,
+                    bin_stamps,
                     fp_ap_inds[1:],
                     fp_event_rps[1:],
                     fp_haz_arr_ptr[1:])
+                if bad_row >= 0:
+                    row = event_footprint[bad_row]
+                    raise OasisException(bad_intensity_bin_message(
+                        event_ids[0], row['areaperil_id'], row['intensity_bin_id'], num_intensity_bins))
                 if Nhaz_arr_this_event == 0:
                     # no items to be computed for this event
                     progress.event_done()
@@ -2576,6 +2584,8 @@ def compute_event_losses(compute_info,
 def process_areaperils_in_footprint(event_footprint,
                                     areaperil_id_ind,
                                     dynamic_footprint,
+                                    num_intensity_bins,
+                                    bin_stamps,
                                     ap_inds,
                                     event_rps,
                                     haz_arr_ptr):
@@ -2592,6 +2602,8 @@ def process_areaperils_in_footprint(event_footprint,
         event_footprint (np.array[Event or footprint_event_dtype]): footprint entries.
         areaperil_id_ind (np.array): id_index structure for known areaperil_ids.
         dynamic_footprint (bool): true if there is dynamic_footprint.
+        num_intensity_bins (int): the footprint's intensity bin count.
+        bin_stamps (np.array[areaperil_int]): ``intensity_bin_is_bad``'s stamps, reset here for the event.
         ap_inds (np.array[uint32]): pre-allocated output buffer for dense areaperil indices.
         event_rps (np.array[int32]): pre-allocated output buffer for return periods (dynamic only).
         haz_arr_ptr (np.array[int64]): pre-allocated output buffer for hazard pdf offsets.
@@ -2599,6 +2611,8 @@ def process_areaperils_in_footprint(event_footprint,
     Returns:
         Nhaz_arr_this_event (int): number of areaperils stored. If zero, no items have losses.
         haz_pdf (np.array[haz_arr_type]): hazard intensity pdf (freshly sliced).
+        bad_row (int): a row of a static footprint whose intensity bin is out of range or repeated, at
+            which the event stopped; -1 when there is none. A dynamic footprint's bins are gulmc's own.
     """
     n_rows = len(event_footprint)
     haz_pdf = np.empty(n_rows, dtype=haz_arr_type)  # max size
@@ -2609,6 +2623,9 @@ def process_areaperils_in_footprint(event_footprint,
     haz_arr_ptr[0] = 0
     hint = 0
     run_end = 0
+    check_bins = dynamic_footprint is None  # a dynamic footprint's bins are gulmc's own
+    if check_bins:
+        bin_stamps[:] = 0
     while run_end < n_rows:
         start = run_end
         areaperil_id = event_footprint[start]['areaperil_id']
@@ -2619,8 +2636,17 @@ def process_areaperils_in_footprint(event_footprint,
             continue
         ap_inds[haz_arr_i] = ap_ind
         for row in range(start, run_end):
+            bin_id = event_footprint[row]['intensity_bin_id']
+            if check_bins:
+                # one bin has nothing to repeat; the branch also spares the loop the per-areaperil
+                # setup the stamp check adds, which a one-bin areaperil would pay on every row
+                if run_end - start == 1:
+                    if bin_id < 1 or bin_id > num_intensity_bins:
+                        return haz_arr_i, haz_pdf[:arr_ptr_end], row
+                elif intensity_bin_is_bad(bin_id, num_intensity_bins, bin_stamps, areaperil_id):
+                    return haz_arr_i, haz_pdf[:arr_ptr_end], row
             haz_pdf[arr_ptr_end]['probability'] = event_footprint[row]['probability']
-            haz_pdf[arr_ptr_end]['intensity_bin_id'] = event_footprint[row]['intensity_bin_id']
+            haz_pdf[arr_ptr_end]['intensity_bin_id'] = bin_id
             if dynamic_footprint is not None:
                 haz_pdf[arr_ptr_end]['intensity'] = event_footprint[row]['intensity']
             arr_ptr_end += 1
@@ -2630,7 +2656,7 @@ def process_areaperils_in_footprint(event_footprint,
         haz_arr_i += 1
         haz_arr_ptr[haz_arr_i] = arr_ptr_end
 
-    return haz_arr_i, haz_pdf[:arr_ptr_end]
+    return haz_arr_i, haz_pdf[:arr_ptr_end], -1
 
 
 @nb.njit(cache=True, fastmath=True)
