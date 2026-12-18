@@ -167,38 +167,41 @@ Use the **overlay of every peril's grid**: each piece of ground in one cell of e
 each peril's own cells as positions would not work, as a building could then be at one place for
 wind and another for surge.
 
-For example, a postcode 600 m across, with wind on a 200 m grid (cells 3001 to 3009) and surge on
-a 300 m grid (cells 4001 to 4004). Cutting it at 200 and 400 m for wind and 300 m for surge, in
-both directions, gives 16 positions:
+For example, a postcode 600 m across, with wind on a 200 m grid (cells 3001 to 3009, numbered
+row by row from the south-west) and surge on a 300 m grid that covers only its southern half
+(cells 4001 and 4002). Cutting it at 200 and 400 m for wind and 300 m for surge, in both
+directions, gives 16 positions. Each is weighted by its area in hectares, 36 in all:
 
 ```text
-             x:  0-200   200-300   300-400   400-600
- y 400-600   |     12       13        14        15
- y 300-400   |      8        9        10        11
- y 200-300   |      4        5         6         7
- y   0-200   |      0        1         2         3
+position (weight)
+             x:   0-200    200-300   300-400   400-600
+ y 400-600   |   12 (4)    13 (2)    14 (2)    15 (4)
+ y 300-400   |    8 (2)     9 (1)    10 (1)    11 (2)
+ y 200-300   |    4 (2)     5 (1)     6 (1)     7 (2)
+ y   0-200   |    0 (4)     1 (2)     2 (2)     3 (4)
 ```
 
 ```text
 blended_areaperil_id,placement_scheme_id,placement_id,weight,areaperil_id
-5001,500,0,0.10,3001
-5001,500,1,0.08,3002
-5001,500,2,0.08,3002
+5001,500,0,4,3001
+5001,500,1,2,3002
+5001,500,2,2,3002
 ...
-5001,500,15,0.04,3009
-5002,500,0,0.10,4001
-5002,500,1,0.08,4001
-5002,500,2,0.08,4002
+5001,500,15,4,3009
+5002,500,0,4,4001
+5002,500,1,2,4001
+5002,500,2,2,4002
 ...
-5002,500,15,0.04,0
+5002,500,15,4,0
 ```
 
 - **A position has one weight**, the same for every peril.
 - **A coarser grid repeats its cells.** Surge positions 0, 1, 4 and 5 are all cell 4001, which
-  therefore gets 0.34: the probability the building is in it.
-- **`0` where a peril has no data.** Position 15 is outside the surge model: those 4% of samples
-  take no surge loss but still take wind loss from cell 3009. A cell id with no hazard behaves the
-  same, so a typo in `areaperil_id` is not detected: that position just never loses.
+  therefore gets 4 + 2 + 2 + 1 = 9 of 36, a quarter: the probability the building is in it.
+- **`0` where a peril has no data.** Positions 8 to 15 are outside the surge model: those 18 of
+  36, half the samples, take no surge loss but still take wind loss, from cell 3009 at position 15.
+  A cell id with no hazard behaves the same, so a typo in `areaperil_id` is not detected: that
+  position just never loses.
 - **Coverage types work like perils.** If buildings and contents read different cells, give each
   its own blended id, both naming the same scheme.
 - **Use another scheme for another spread**, for example a campus that covers more of the
