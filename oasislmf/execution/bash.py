@@ -1938,9 +1938,6 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
     custom_gulcalc_cmd = resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings)
 
     if custom_gulcalc_cmd:
-        # the run script is generated from the run directory
-        analysis_settings_fp = os.path.abspath(run_analysis_settings_fp('.'))
-
         def custom_get_getmodel_cmd(
             number_of_samples,
             gul_threshold,
@@ -1956,7 +1953,9 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
                 custom_gulcalc_cmd,
                 process_id,
                 max_process_id,
-                analysis_settings_fp,
+                # resolved when the command is built, as the run script is then generated from the
+                # run directory; callers such as bash_params create this function from elsewhere
+                os.path.abspath(run_analysis_settings_fp('.')),
                 "input")
             cmd = '{}{}'.format(cmd, item_output)
             if stderr_guard:

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 from unittest.mock import patch
 
+from oasislmf.utils.path import setcwd
 from oasislmf.execution import runner
 from oasislmf.execution.resource_monitor import ResourceMonitor
 from oasislmf.execution.bash import bash_params, get_complex_model_cmd
@@ -258,6 +259,14 @@ class TestCustomGulcalcCommand(TestCase):
     def test_bash_params_command(self):
         with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
             self._assert_command(get_complex_model_cmd('my_gulcalc', {}))
+
+    def test_settings_path_resolved_from_the_run_directory(self):
+        # bash_params creates the builder before the caller moves into the run directory
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, setcwd(run_dir):
+            self.assertIn(f"-a {os.path.join(os.getcwd(), 'input', 'analysis_settings.json')} ",
+                          get_cmd(**self._args('')))
 
     def test_run_command(self):
         proc = mock.Mock(pid=1, returncode=0)
