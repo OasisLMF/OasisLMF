@@ -25,7 +25,8 @@ from oasis_data_manager.df_reader.config import get_df_reader, clean_config, Inp
 from oasis_data_manager.filestore.backends.base import BaseStorage
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
-from oasislmf.utils.data import validate_vulnerability_replacements, analysis_settings_loader, get_run_analysis_settings_fp
+from oasislmf.utils.data import (analysis_settings_loader, get_run_analysis_settings_fp,
+                                 vulnerability_adjustments_have_valid_replacements)
 from oasislmf.pytools.common.data import (
     conditionalvulnerability_dtype, conditionalvulnerability_headers,
     areaperil_int, areaperil_int_size, nb_areaperil_int,
@@ -701,10 +702,9 @@ def get_vulnerability_replacements(run_dir, vuln_ids_set):
         logger.debug(f"analysis_settings.json not found in {run_dir}, no vulnerability adjustments applied.")
         return None
 
-    if not validate_vulnerability_replacements(settings_path):
-        return None
-
     vulnerability_replacements_key = analysis_settings_loader(settings_path).get('vulnerability_adjustments')
+    if not vulnerability_adjustments_have_valid_replacements(vulnerability_replacements_key):
+        return None
 
     # Inputting the data directly into the analysis_settings.json file takes precedence over the file path
     vulnerability_replacements_field = vulnerability_replacements_key.get('replace_data', None)

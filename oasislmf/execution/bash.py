@@ -70,7 +70,7 @@ from ..utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES,
                               KERNEL_ALLOC_GUL_DEFAULT,
                               KERNEL_ALLOC_IL_DEFAULT, KERNEL_ALLOC_RI_DEFAULT,
                               SERVER_DEFAULT_IP, SERVER_DEFAULT_PORT)
-from ..utils.data import get_run_analysis_settings_fp
+from ..utils.data import run_analysis_settings_fp
 from ..utils.exceptions import OasisException
 from ..pytools.getmodel.common import SECTION_MERGE_DEFAULT
 from ..utils.ping import platform_progress_configured
@@ -1912,15 +1912,6 @@ def check_custom_gulcalc_can_read_inputs(input_dir, custom_gulcalc_cmd, supports
         )
 
 
-def custom_gulcalc_analysis_settings_fp():
-    """Absolute path of the analysis settings file passed to a custom gulcalc with ``-a``.
-
-    Called from the run directory while the run script is generated. The run directory keeps
-    its analysis settings in ``input/``.
-    """
-    return os.path.abspath(get_run_analysis_settings_fp('.') or os.path.join('input', 'analysis_settings.json'))
-
-
 def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
     """Return a custom GUL command function for complex (third-party) models.
 
@@ -1947,6 +1938,9 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
     custom_gulcalc_cmd = resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings)
 
     if custom_gulcalc_cmd:
+        # the run script is generated from the run directory
+        analysis_settings_fp = os.path.abspath(run_analysis_settings_fp('.'))
+
         def custom_get_getmodel_cmd(
             number_of_samples,
             gul_threshold,
@@ -1962,7 +1956,7 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
                 custom_gulcalc_cmd,
                 process_id,
                 max_process_id,
-                custom_gulcalc_analysis_settings_fp(),
+                analysis_settings_fp,
                 "input")
             cmd = '{}{}'.format(cmd, item_output)
             if stderr_guard:

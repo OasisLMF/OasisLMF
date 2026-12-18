@@ -836,9 +836,6 @@ class GetModelTests(TestCase):
     #     print(vulnerability_array)
 
 
-if __name__ == "__main__":
-    main()
-
 ADJUSTMENTS_SETTINGS = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'test_adjustments_1', 'analysis_settings.json')
 
 
@@ -863,3 +860,7 @@ def test_vulnerability_replacements_without_analysis_settings(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         assert get_vulnerability_replacements(str(tmp_path), {1}) is None
     assert not caplog.records
+
+
+if __name__ == "__main__":
+    main()

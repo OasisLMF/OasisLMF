@@ -263,7 +263,7 @@ class TestCustomGulcalcCommand(TestCase):
         proc = mock.Mock(pid=1, returncode=0)
         proc.communicate.return_value = (b'', None)
         with TemporaryDirectory() as tmp_dir, \
-                mock.patch('oasislmf.execution.runner.shutil.which', return_value='/usr/bin/my_gulcalc'), \
+                mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'), \
                 mock.patch('oasislmf.execution.runner.check_custom_gulcalc_can_read_inputs'), \
                 mock.patch('oasislmf.execution.runner.genbash') as genbash, \
                 mock.patch('oasislmf.execution.runner.subprocess.Popen', return_value=proc), \
@@ -535,7 +535,7 @@ class TestRunCustomGulcalcCommand(TestCase):
         binary_cmd = 'fake_gulcalc -e 2 4 -a {} -p input'.format(os.path.abspath(os.path.join('input', 'analysis_settings.json')))
         self.assertEqual(self._build(getmodel_cmd), binary_cmd + ' | tee fifo/gul_P2')
         self.assertEqual(self._build(getmodel_cmd, item_output=''), binary_cmd)
-        self.assertTrue(self._build(getmodel_cmd, stderr_guard=True).endswith(') 2>> log/gul_stderror.err'))
+        self.assertTrue(self._build(getmodel_cmd, stderr_guard=True).endswith(') 2>> $LOG_DIR/gul_stderror.err'))
 
     def test_custom_gulcalc_missing_from_path_is_an_error(self):
         with self.assertRaises(OasisException):
