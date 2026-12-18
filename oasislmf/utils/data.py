@@ -998,6 +998,30 @@ def validate_vuln_csv_contents(file_path):
         return False
 
 
+def run_analysis_settings_fp(run_dir):
+    """Where a model run directory keeps its copy of the analysis settings."""
+    return os.path.join(run_dir, 'input', 'analysis_settings.json')
+
+
+def get_run_analysis_settings_fp(run_dir):
+    """Find the analysis settings file of a model run directory.
+
+    Looks where :func:`run_analysis_settings_fp` puts it, then in the run directory itself,
+    where older run directories kept it.
+
+    Args:
+        run_dir (str): path to the model run directory
+
+    Returns:
+        str: the path of the analysis settings file, or None if the run directory has none
+    """
+    for settings_fp in (run_analysis_settings_fp(run_dir),
+                        os.path.join(run_dir, 'analysis_settings.json')):
+        if os.path.exists(settings_fp):
+            return settings_fp
+    return None
+
+
 def validate_vulnerability_replacements(analysis_settings_json):
     """Validate vulnerability replacements in analysis settings file.
     If vulnerability replacements are specified as a file path, check that the file exists.
@@ -1011,8 +1035,19 @@ def validate_vulnerability_replacements(analysis_settings_json):
     """
     if analysis_settings_json is None:
         return False
+    return vulnerability_adjustments_have_valid_replacements(
+        analysis_settings_loader(analysis_settings_json).get('vulnerability_adjustments'))
 
-    vulnerability_adjustments_key = analysis_settings_loader(analysis_settings_json).get('vulnerability_adjustments')
+
+def vulnerability_adjustments_have_valid_replacements(vulnerability_adjustments_key):
+    """Validate the vulnerability replacements of an analysis settings ``vulnerability_adjustments`` entry.
+
+    Args:
+        vulnerability_adjustments_key (dict or None): the ``vulnerability_adjustments`` entry
+
+    Returns:
+        bool: True if the vulnerability replacements are present and valid, False otherwise
+    """
     if vulnerability_adjustments_key is None:
         return False
 

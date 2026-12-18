@@ -1,12 +1,11 @@
 """This file contains specific functionality needed for aggregate vulnerabilities."""
 import logging
-import os
 
 import numba as nb
 import numpy as np
 import pandas as pd
 from oasis_data_manager.filestore.backends.base import BaseStorage
-from oasislmf.utils.data import analysis_settings_loader
+from oasislmf.utils.data import analysis_settings_loader, get_run_analysis_settings_fp
 from oasislmf.pytools.common.data import (
     areaperil_int, nb_areaperil_int, nb_oasis_int, nb_oasis_float, oasis_float, oasis_int,
     aggregatevulnerability_dtype, vulnerability_weight_dtype,
@@ -51,8 +50,9 @@ def read_aggregate_vulnerability(storage: BaseStorage, ignore_file_type=set()):
             aggregate_vulnerability = np.loadtxt(f, dtype=aggregatevulnerability_dtype, delimiter=",", skiprows=1, ndmin=1)
 
     else:
+        # optional: most models have no aggregate vulnerabilities
         aggregate_vulnerability = None
-        logger.warning(
+        logger.debug(
             f"Aggregate vulnerability table not found at {storage.get_storage_url('', encode_params=False)[0]}. Continuing without aggregate vulnerability definitions.")
 
     return aggregate_vulnerability
@@ -81,8 +81,9 @@ def read_vulnerability_weights(storage: BaseStorage, ignore_file_type=set()):
             aggregate_weights = np.loadtxt(f, dtype=vulnerability_weight_dtype, delimiter=",", skiprows=1, ndmin=1)
 
     else:
+        # optional on its own: callers check it against the aggregate vulnerability table
         aggregate_weights = None
-        logger.warning(
+        logger.debug(
             f"Vulnerability weights not found at {storage.get_storage_url('', encode_params=False)[0]}. Continuing without vulnerability weights definitions.")
 
     return aggregate_weights
@@ -214,9 +215,9 @@ def get_vuln_rngadj(run_dir, vuln_map, vuln_map_keys):
         Vulnerability adjustments array (``np.ndarray[oasis_float]``), indexed by dense
         vuln index.
     """
-    settings_path = os.path.join(run_dir, "analysis_settings.json")
+    settings_path = get_run_analysis_settings_fp(run_dir)
     vuln_adj = np.ones(len(vuln_map_keys), dtype=oasis_float)
-    if not os.path.exists(settings_path):
+    if settings_path is None:
         logger.debug(f"analysis_settings.json not found in {run_dir}.")
         return vuln_adj
     vulnerability_adjustments_field = analysis_settings_loader(settings_path).get('vulnerability_adjustments', None)

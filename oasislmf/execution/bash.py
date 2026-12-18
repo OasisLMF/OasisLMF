@@ -70,6 +70,7 @@ from ..utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES,
                               KERNEL_ALLOC_GUL_DEFAULT,
                               KERNEL_ALLOC_IL_DEFAULT, KERNEL_ALLOC_RI_DEFAULT,
                               SERVER_DEFAULT_IP, SERVER_DEFAULT_PORT)
+from ..utils.data import run_analysis_settings_fp
 from ..utils.exceptions import OasisException
 from ..pytools.getmodel.common import SECTION_MERGE_DEFAULT
 from ..utils.ping import platform_progress_configured
@@ -1952,7 +1953,9 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
                 custom_gulcalc_cmd,
                 process_id,
                 max_process_id,
-                os.path.abspath("analysis_settings.json"),
+                # resolved when the command is built, as the run script is then generated from the
+                # run directory; callers such as bash_params create this function from elsewhere
+                os.path.abspath(run_analysis_settings_fp('.')),
                 "input")
             cmd = '{}{}'.format(cmd, item_output)
             if stderr_guard:

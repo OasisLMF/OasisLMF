@@ -2,6 +2,7 @@
 This file tests gulmc functionality
 """
 import filecmp
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -352,17 +353,22 @@ def test_alloc_rule_value(test_model: Tuple[str, str],
         file_out.unlink()
 
 
+@pytest.mark.parametrize("settings_dir", ["input", "."], ids=["settings-in-input", "settings-in-run-dir"])
 @pytest.mark.parametrize("test_model", [("test_adjustments_1", TESTS_ASSETS_DIR.joinpath("test_adjustments_1"))], ids=lambda x: x[0])
-def test_adjustments(test_model: Tuple[str, str]):
+def test_adjustments(test_model: Tuple[str, str], settings_dir):
     """Test gulmc to check that the adjustments are applied correctly.
+
+    A run directory keeps its analysis settings in input/, older ones kept them in the run directory itself.
     """
     _, test_model_dir_str = test_model
     test_model_dir = Path(test_model_dir_str)
     with TemporaryDirectory() as tmp_result_dir_str:
         tmp_result_dir = Path(tmp_result_dir_str).joinpath("assets")
 
-        # link to test model data and expected results (copy would be too slow)
-        os.symlink(test_model_dir, tmp_result_dir, target_is_directory=True)
+        # the model is small: copy it so the analysis settings can be moved
+        copy_test_model(tmp_result_dir, test_model_dir)
+        shutil.move(tmp_result_dir.joinpath('analysis_settings.json'),
+                    tmp_result_dir.joinpath(settings_dir, 'analysis_settings.json'))
 
         # run gulmc
         file_out = tmp_result_dir.joinpath('tmp.bin')
@@ -675,3 +681,21 @@ def test_dynamic_footprint_structures_load_no_sections_unless_saved(tmp_path, fo
 
     create_gulmc_structure(str(tmp_path / 'run'), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
     assert footprint_reads
+
+
+@pytest.mark.parametrize("weights, expected_warnings", [
+    (False, []),
+    (True, ['without an aggregate vulnerability table']),
+], ids=["no-aggregate-files", "weights-only"])
+def test_aggregate_vulnerability_files_are_optional(tmp_path, caplog, weights, expected_warnings):
+    """A model without aggregate vulnerabilities logs no warning, unless it has weights that nothing uses."""
+    from oasislmf.pytools.gulmc.structure import build_structures
+
+    run_dir = copy_test_model(tmp_path / 'run', TESTS_ASSETS_DIR.joinpath("test_adjustments_1"))
+    if weights:
+        run_dir.joinpath('static', 'weights.csv').write_text('areaperil_id,vulnerability_id,weight\n54,2,1.0\n')
+    with caplog.at_level(logging.WARNING):
+        build_structures(str(run_dir), set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == len(expected_warnings), warnings
+    assert all(expected in warning for expected, warning in zip(expected_warnings, warnings)), warnings

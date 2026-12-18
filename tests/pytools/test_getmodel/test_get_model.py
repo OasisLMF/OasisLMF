@@ -1,10 +1,12 @@
 from unittest import main, TestCase, mock
 
+import json
+import logging
 import os
 import shutil
 import tempfile
 
-from oasislmf.pytools.getmodel.manager import get_vulns
+from oasislmf.pytools.getmodel.manager import get_vulns, get_vulnerability_replacements
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
 from oasislmf.pytools.common.hashmap import (
     init_dict as hm_init_dict, unpack as hm_unpack, rehash as hm_rehash,
@@ -832,6 +834,32 @@ class GetModelTests(TestCase):
     #     print()
     #     print(second_vulnerability_array)
     #     print(vulnerability_array)
+
+
+ADJUSTMENTS_SETTINGS = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'test_adjustments_1', 'analysis_settings.json')
+
+
+def _write_replacement_settings(settings_fp):
+    with open(ADJUSTMENTS_SETTINGS) as f:
+        settings = json.load(f)
+    settings['vulnerability_adjustments'] = {'replace_data': {'1': [[1, 1, 0.5], [1, 2, 0.5]]}}
+    with open(settings_fp, 'w') as f:
+        json.dump(settings, f)
+
+
+def test_vulnerability_replacements_read_from_run_input_dir(tmp_path):
+    """A run directory keeps its analysis settings in input/."""
+    (tmp_path / 'input').mkdir()
+    _write_replacement_settings(tmp_path / 'input' / 'analysis_settings.json')
+    replacements = get_vulnerability_replacements(str(tmp_path), {1, 2})
+    assert replacements['vulnerability_id'].tolist() == [1, 1]
+    assert replacements['probability'].tolist() == [0.5, 0.5]
+
+
+def test_vulnerability_replacements_without_analysis_settings(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert get_vulnerability_replacements(str(tmp_path), {1}) is None
+    assert not caplog.records
 
 
 if __name__ == "__main__":

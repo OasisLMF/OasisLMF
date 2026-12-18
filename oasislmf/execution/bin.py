@@ -35,6 +35,7 @@ from itertools import chain
 from pathlib import Path
 
 from oasis_data_manager.filestore.backends.base import BaseStorage
+from ..utils.data import run_analysis_settings_fp
 from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.defaults import STATIC_DATA_FP
@@ -70,11 +71,11 @@ def prepare_run_directory(
         <run_directory>
         |-- fifo/
         |-- input/
-        |   `-- csv/
+        |   |-- csv/
+        |   `-- analysis_settings.json
         |-- output/
         |-- static/
         |-- work/
-        |-- analysis_settings.json
         `-- run_kernel.sh
 
     where the direct GUL and/or FM input files exist in the ``input/csv``
@@ -172,7 +173,7 @@ def prepare_run_directory(
             dst = os.path.join(oasis_dst_fp, p)
             if not (os.path.exists(dst) and filecmp.cmp(src, dst)):
                 shutil.copy2(src, pathlib.Path(dst).parent)
-        dst = os.path.join(run_dir, 'input', 'analysis_settings.json')
+        dst = run_analysis_settings_fp(run_dir)
         shutil.copy(analysis_settings_fp, dst) if not (os.path.exists(dst) and filecmp.cmp(analysis_settings_fp, dst, shallow=False)) else None
 
         model_data_dst_fp = os.path.join(run_dir, 'static')
