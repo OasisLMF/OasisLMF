@@ -41,6 +41,7 @@ The sign of the factor indicates the allocation direction:
 
 from numba import njit
 from oasislmf.pytools.common.event_stream import MAX_LOSS_IDX, MEAN_IDX, TIV_IDX
+from oasislmf.pytools.common.id_index import gallop
 from .common import DEDUCTIBLE, UNDERLIMIT, OVERLIMIT, EXTRA_SIDX_COUNT
 
 
@@ -67,43 +68,6 @@ def is_canonical_sidx(node_sidx, max_sidx_val):
 
 
 @njit(cache=True, error_model="numpy")
-def gallop(node_sidx, lo, target):
-    """Index of ``target`` in ascending ``node_sidx``, searching at or after ``lo``.
-
-    Exponential then binary search, which costs O(k log(n/k)) over k lookups into n values
-    rather than the O(n + k) of a lockstep walk -- the difference when a leaf carrying one
-    building is read against a node carrying many. ``target`` must be present at or after
-    ``lo``; the caller guarantees it by only ever looking up a subset.
-
-    Args:
-        node_sidx: ascending sidx values to search
-        lo: lower bound, the position after the previous hit
-        target: the sidx to locate
-
-    Returns:
-        int: index into node_sidx
-    """
-    n = node_sidx.shape[0]
-    if node_sidx[lo] == target:
-        return lo
-    step = 1
-    while lo + step < n and node_sidx[lo + step] < target:
-        lo += step
-        step <<= 1
-    hi = lo + step
-    if hi > n - 1:
-        hi = n - 1
-    lo += 1
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        if node_sidx[mid] < target:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo
-
-
-@njit(cache=True, error_model="numpy")
 def resolve_positions(node_sidx, child_sidx, canonical, child_pos):
     """Fill ``child_pos`` with the position in ``node_sidx`` of each value in ``child_sidx``.
 
@@ -116,7 +80,7 @@ def resolve_positions(node_sidx, child_sidx, canonical, child_pos):
     node's; both are ascending. Where the node carries the canonical collapsed set the
     position is arithmetic, otherwise it is searched.
 
-    The search is a gallop rather than a plain binary search because it probes ``lo`` first, so a
+    The search is a gallop rather than a plain binary search because it probes from the last hit first, so a
     child that is DENSE in its node costs one comparison per value. That is the ordinary case:
     the building count is uniform across a location's items, and what varies is only which sidx
     survive -- the loss threshold, a peril with no hazard, an undamaged coverage type. Measured
@@ -145,7 +109,7 @@ def resolve_positions(node_sidx, child_sidx, canonical, child_pos):
     else:
         pos = 0
         for val_i in range(child_sidx.shape[0]):
-            pos = gallop(node_sidx, pos, child_sidx[val_i])
+            pos = gallop(node_sidx, pos, node_sidx.shape[0], child_sidx[val_i])
             child_pos[val_i] = pos
             pos += 1
 

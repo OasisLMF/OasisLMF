@@ -17,7 +17,7 @@ try:
 except ImportError:
     gpd = None
 
-from ...pytools.common.data import areaperil_int, vulnerability_dtype
+from ...pytools.common.data import areaperil_int, isin_sorted, unique_sorted, vulnerability_dtype
 from ...pytools.common.input_files import read_amplifications, read_coverages
 from ...pytools.gulmc.items import read_items
 from .report import WARNING
@@ -105,7 +105,7 @@ def check_keys(report, keys, keys_errors, model_settings):
             report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils', unknown, level=WARNING)
 
 
-def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=()):
+def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=(), blend=None):
     """Check items and coverages against the model data.
 
     Reports:
@@ -113,7 +113,8 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
         ``items.areaperil_zero``: items with areaperil 0, which give zero loss (error).
         ``coverages.tiv``: coverages with TIV <= 0 (warning).
         ``items.vulnerability_exists``: item vulnerability ids in no vulnerability, aggregate or conditional file (error).
-        ``items.hit_by_events``: items whose areaperil no checked event hits; error if none are hit, warning otherwise.
+        ``items.hit_by_events``: items whose areaperil no checked event hits (a blended one: none of its positions'
+            areaperils); error if none are hit, warning otherwise.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -123,6 +124,7 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
         agg_map (dict): aggregate id -> sub-vulnerability ids.
         footprint (FootprintSummary | None): result of ``scan_footprint``.
         cond_ids (array-like): conditional vulnerability ids.
+        blend (BlendTable | None): the items' rows of the blended areaperil table (see read_blended_areaperil).
     """
     if items is None or not len(items):
         return
@@ -134,13 +136,18 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
     report.missing('coverages.tiv', 'coverages with TIV <= 0 produce zero loss', (np.flatnonzero(coverages <= 0) + 1).tolist(), level=WARNING)
 
     if vuln is not None:
-        item_vulns = np.unique(items['vulnerability_id'])
-        known = np.union1d(np.union1d(vuln.available_ids, np.array(sorted(agg_map), dtype=vulnerability_dtype['vulnerability_id'])), cond_ids)
+        item_vulns = unique_sorted(items['vulnerability_id'])
+        known = unique_sorted(np.concatenate([vuln.available_ids, np.array(sorted(agg_map), dtype=vulnerability_dtype['vulnerability_id']),
+                                              cond_ids]))
         report.missing('items.vulnerability_exists', f'item vulnerability ids missing from {vuln.source} (the run raises)',
-                       np.setdiff1d(item_vulns, known).tolist())
+                       np.setdiff1d(item_vulns, known, assume_unique=True).tolist())
 
     if footprint is not None and footprint.hit_areaperils is not None and footprint.events_checked:
-        not_hit = ~np.isin(items['areaperil_id'], footprint.hit_areaperils)
+        hit = footprint.hit_areaperils
+        if blend is not None:
+            table = blend.table
+            hit = unique_sorted(np.concatenate([hit, table['blended_areaperil_id'][isin_sorted(table['areaperil_id'], hit)]]))
+        not_hit = ~isin_sorted(items['areaperil_id'], hit)
         if not_hit.all():
             if footprint.sampled:
                 report.warning('items.hit_by_events', f'no item areaperil is hit by any of the {footprint.events_checked} sampled events '
@@ -190,7 +197,7 @@ def check_amplifications(report, input_dir, lossfactor_amp_ids, pla_enabled):
     if lossfactor_amp_ids is None:
         report.error('amplifications.lossfactors', 'pla is enabled but the model has no lossfactors.bin')
         return
-    used = np.unique(amps[amps > 0])
+    used = unique_sorted(amps[amps > 0])
     report.missing('amplifications.lossfactors', 'amplification ids never appear in lossfactors.bin (factor 1.0 applied silently)',
                    np.setdiff1d(used, lossfactor_amp_ids).tolist(), level=WARNING)
 
@@ -316,7 +323,7 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
             ids = df[col].dropna()
             if col == 'vulnerability_id' and vuln_available_ids is not None:
                 agg_id_array = np.asarray(sorted(agg_ids), dtype=vulnerability_dtype['vulnerability_id'])
-                known = np.union1d(np.union1d(vuln_available_ids, agg_id_array), cond_ids)
+                known = unique_sorted(np.concatenate([vuln_available_ids, agg_id_array, cond_ids]))
                 report.missing(f'{check}.vulnerability_id',
                                f'{os.path.basename(path)} maps to vulnerability ids missing from the vulnerability file; '
                                'any location that hits them fails the loss run', np.setdiff1d(ids.unique(), known).tolist(), level=WARNING)

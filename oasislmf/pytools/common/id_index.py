@@ -4,11 +4,22 @@ Auto-selects strategy at build time:
     mode 0: flat   (density >= 25%, shifted by min_id)
     mode 1: sorted uniform   (avg_err / n < 0.02, use interpolation)
     mode 2: sorted non-uniform (use binary search)
+    mode 3: empty (no keys)
 
 Keys must be sorted on input. Return array has same dtype as input keys.
 
+Sorted arrays, with or without an index (the search the sorted modes are made of):
+    lower_bound(values, start, end, key)  first position in [start, end) holding key or more
+    gallop(values, start, end, key)       the same, searched outward from start: cheap when near
+    intersect_sorted(...)                 the positions of a's values also in b, both ascending
+
+Lookups, by the order the keys come in:
+    get_idx(arr, key), get_idx_batch      any order, each key on its own
+    get_idx_from(arr, key, hint)          mostly ascending, one at a time
+    get_idx_sorted_batch                  mostly ascending, as an array
+
 Header (first HEADER elements, same dtype as keys):
-    arr[0] = mode (0=flat, 1=sorted_uniform, 2=sorted_nonuniform)
+    arr[0] = mode (0=flat, 1=sorted_uniform, 2=sorted_nonuniform, 3=empty)
     arr[1] = n_keys
     arr[2] = min_id
     arr[3] = max_id
@@ -25,7 +36,6 @@ import numba as nb
 from numba import types
 
 HEADER = 4
-HEADER_N_KEYS = 1
 NOT_FOUND = np.uint32(0xFFFFFFFF)
 
 MODE_FLAT = 0
@@ -41,6 +51,9 @@ FLAT_DENSITY_THRESHOLD = 0.25       # density >= this → MODE_FLAT
 # distribution shape; 0.02 is the tightest value that classifies every
 # distribution tested correctly. See tmp/id_index_bench/bench_heuristic.py.
 SORTED_UNIFORM_REL_ERR = 0.02       # _avg_err / n < this → MODE_SORTED_UNIFORM
+# get_idx_sorted_batch: on a uniform index, keys further apart than this (in index keys, on average)
+# are found faster by interpolation each than by galloping (measured crossover: 120 to 1200)
+INTERP_GAP = 400
 
 # dtype shorthand (used for hot-path helper signatures)
 _u32 = types.uint32
@@ -133,15 +146,6 @@ def build(keys):
 # Internal helpers
 # ──────────────────────────────────────────────────────────
 
-@nb.njit([_u32(_u32_1d, _u32, _u32),
-          _u32(_i32_1d, _i32, _i32),
-          _u32(_u64_1d, _u64, _u64),
-          _u32(_i64_1d, _i64, _i64)], cache=True, inline='always')
-def _flat_lookup_unsafe(flat_data, key, min_id):
-    """O(1) flat lookup. No bounds check — caller must ensure min_id <= key <= max_id."""
-    return flat_data[np.int64(key - min_id)]
-
-
 @nb.njit([_u32(_u32_1d, _u32, _u32, _u32),
           _u32(_i32_1d, _i32, _i32, _i32),
           _u32(_u64_1d, _u64, _u64, _u64),
@@ -151,14 +155,13 @@ def _flat_lookup(flat_data, key, min_id, max_id):
     return NOT_FOUND if key < min_id or key > max_id else flat_data[np.int64(key - min_id)]
 
 
-@nb.njit([_i64(_u32_1d, _u32, _i64),
-          _i64(_i32_1d, _i32, _i64),
-          _i64(_u64_1d, _u64, _i64),
-          _i64(_i64_1d, _i64, _i64)], cache=True, inline='always')
-def _interp_find_pos(data, key, lo):
-    """Interpolation search returning position.
-    If data[pos] == key: found at pos. Otherwise: not found, pos is resume point.
-    """
+@nb.njit([_i64(_u32_1d, _u32),
+          _i64(_i32_1d, _i32),
+          _i64(_u64_1d, _u64),
+          _i64(_i64_1d, _i64)], cache=True, inline='always')
+def _interp_find_pos(data, key):
+    """Interpolation search returning a position: the key's, if ``data[pos] == key``."""
+    lo = 0
     hi = len(data) - 1
     lo_val = data[lo]
     hi_val = data[hi]
@@ -189,64 +192,66 @@ def _interp_find_pos(data, key, lo):
           _u32(_i64_1d, _i64)], cache=True, inline='always')
 def _interp_search(data, key):
     """Interpolation search. Returns sorted position or NOT_FOUND."""
-    pos = _interp_find_pos(data, key, np.int64(0))
+    pos = _interp_find_pos(data, key)
     if data[pos] == key:
         return np.uint32(pos)
     return NOT_FOUND
 
 
-@nb.njit([_i64(_u32_1d, _u32, _i64),
-          _i64(_i32_1d, _i32, _i64),
-          _i64(_u64_1d, _u64, _i64),
-          _i64(_i64_1d, _i64, _i64)], cache=True, inline='always')
-def _binary_find_pos(data, key, lo):
-    """Binary search returning position.
-    If data[pos] == key: found at pos. Otherwise: not found, pos is resume point.
-    """
-    hi = len(data) - 1
-    while lo < hi:
-        mid = (lo + hi) >> 1
-        mid_val = data[mid]
-        if key == mid_val:
-            return mid
-        elif key < mid_val:
-            hi = mid - 1
+# ──────────────────────────────────────────────────────────
+# Sorted arrays
+# ──────────────────────────────────────────────────────────
+# Values are compared in their own types: a key is never uint64 against signed values, which
+# numba would compare as float64.
+
+@nb.njit(cache=True)
+def lower_bound(values, start, end, key):
+    """The first position in ``values[start:end]`` (ascending) holding ``key`` or more, ``end`` if none."""
+    while start < end:
+        middle = (start + end) >> 1
+        if values[middle] < key:
+            start = middle + 1
         else:
-            lo = mid + 1
-    return hi
-
-
-@nb.njit([_u32(_u32_1d, _u32),
-          _u32(_i32_1d, _i32),
-          _u32(_u64_1d, _u64),
-          _u32(_i64_1d, _i64)], cache=True, inline='always')
-def _binary_search(data, key):
-    """Binary search. Returns sorted position or NOT_FOUND."""
-    pos = _binary_find_pos(data, key, np.int64(0))
-    if data[pos] == key:
-        return np.uint32(pos)
-    return NOT_FOUND
+            end = middle
+    return start
 
 
 @nb.njit(cache=True)
-def _merge_scan(data, keys, out):
-    """Merge scan: for each key in keys, find key in data and set out to its index.
-    Writes NOT_FOUND for misses. Both data and keys must be sorted.
+def gallop(values, start, end, key):
+    """``lower_bound``, searched outward from ``start``: probes 1, 2, 4... past it, then bisects the last step.
+
+    About 2 log2(d) comparisons for an answer d past ``start``, whatever the length.
     """
-    if len(data) == 0 or len(keys) == 0:
-        return
-    data_i = np.int64(0)
-    keys_i = np.int64(0)
-    while data_i < len(data) and keys_i < len(keys):
-        if data[data_i] == keys[keys_i]:
-            out[keys_i] = data_i
-            keys_i += 1
-        elif data[data_i] < keys[keys_i]:
-            data_i += 1
+    step = 1
+    probe = start
+    while probe < end and values[probe] < key:
+        start = probe + 1
+        probe += step
+        step <<= 1
+    return lower_bound(values, start, min(probe, end), key)
+
+
+@nb.njit(cache=True)
+def intersect_sorted(a, a_start, a_end, b, b_start, b_end, out, n_out):
+    """Write to ``out`` from ``n_out`` the positions in ``a[a_start:a_end]`` of the values also in ``b[b_start:b_end]``.
+
+    Both ascending and distinct; ``out`` must have room for the shorter of the two. Returns the
+    new count. Costs about the shorter length times log2 of the length ratio.
+    """
+    i = a_start
+    j = b_start
+    while i < a_end and j < b_end:
+        if a[i] == b[j]:
+            out[n_out] = i
+            n_out += 1
+            i += 1
+            j += 1
+        elif a[i] < b[j]:
+            i = gallop(a, i + 1, a_end, b[j])
         else:
-            out[keys_i] = NOT_FOUND
-            keys_i += 1
-    out[keys_i:] = NOT_FOUND
+            j = gallop(b, j + 1, b_end, a[i])
+    return n_out
+
 
 # ──────────────────────────────────────────────────────────
 # Single lookup
@@ -268,7 +273,9 @@ def get_idx(arr, key):
     if mode == MODE_SORTED_UNIFORM:
         return np.uint32(_interp_search(data, key))
     if mode == MODE_SORTED_NONUNIFORM:
-        return np.uint32(_binary_search(data, key))
+        # stops on the last key at worst, so pos is a key's: a range check would refcount arr per lookup
+        pos = lower_bound(data, 0, data.shape[0] - 1, key)
+        return np.uint32(pos) if data[pos] == key else NOT_FOUND
     return NOT_FOUND
 
 
@@ -278,109 +285,56 @@ def get_idx(arr, key):
 
 @nb.njit(cache=True)
 def get_idx_batch(arr, keys, out):
-    """Batch lookup, keys may be unsorted.
+    """Batch lookup, keys in any order.
 
     Args:
         arr: structure from build().
         keys: array of lookup keys (same dtype as build input).
         out: uint32 array of length len(keys).
     """
+    for i in range(keys.shape[0]):
+        out[i] = get_idx(arr, keys[i])
+
+
+@nb.njit(cache=True)
+def get_idx_from(arr, key, hint):
+    """Lookup of one of a run of mostly ascending keys: ``(index or NOT_FOUND, hint for the next key)``.
+
+    Pass 0 as the first hint, then the one returned. A sorted index gallops from the last key's
+    position (see gallop); a key below the last restarts from the start, so any order is found.
+    """
     mode = arr[0]
-    data = arr[HEADER:]
     if mode == MODE_FLAT:
-        for i in range(keys.shape[0]):
-            out[i] = _flat_lookup(data, keys[i], arr[2], arr[3])
-    elif mode == MODE_SORTED_UNIFORM:
-        for i in range(keys.shape[0]):
-            out[i] = _interp_search(data, keys[i])
-    elif mode == MODE_SORTED_NONUNIFORM:
-        for i in range(keys.shape[0]):
-            out[i] = _binary_search(data, keys[i])
-    else:
-        out[:len(keys)] = NOT_FOUND
+        return np.uint32(_flat_lookup(arr[HEADER:], key, arr[2], arr[3])), hint
+    if mode == MODE_EMPTY:
+        return NOT_FOUND, hint
+    pos = HEADER + hint
+    if pos > HEADER and arr[pos - 1] >= key:
+        pos = HEADER
+    # stops on the last key at worst (as in get_idx)
+    pos = gallop(arr, pos, arr.shape[0] - 1, key)
+    return (np.uint32(pos - HEADER) if arr[pos] == key else NOT_FOUND), pos - HEADER
 
-
-# ──────────────────────────────────────────────────────────
-# Sorted batch lookup
-# ──────────────────────────────────────────────────────────
 
 @nb.njit(cache=True)
 def get_idx_sorted_batch(arr, sorted_keys, out):
-    """Batch lookup for sorted keys.
+    """Batch lookup for mostly ascending keys (see get_idx_from).
 
-    Precondition: sorted_keys must be unique. In the FLAT branch, duplicates equal to
-    arr[3] (the structure's max_id) are silently dropped past the first occurrence
-    because the truncation uses `_interp_find_pos`, which returns only one position.
-    Callers in this codebase pass deduplicated event/key arrays, so this is fine in
-    practice — but if you add a new caller, dedupe first.
+    A uniform index whose keys are very sparse in it (more than ``INTERP_GAP`` index keys apart
+    on average) looks each one up on its own instead: interpolation finds a key in a probe or two.
 
     Args:
         arr: structure from build().
-        sorted_keys: sorted array (same dtype as build input).
+        sorted_keys: mostly ascending array (same dtype as build input).
         out: uint32 array of length len(sorted_keys).
     """
-    if len(sorted_keys) == 0:
+    if arr[0] == MODE_SORTED_UNIFORM and np.int64(arr[1]) > INTERP_GAP * sorted_keys.shape[0]:
+        get_idx_batch(arr, sorted_keys, out)
         return
+    hint = 0
+    for i in range(sorted_keys.shape[0]):
+        out[i], hint = get_idx_from(arr, sorted_keys[i], hint)
 
-    mode = arr[0]
-    data = arr[HEADER:]
-
-    # ── FLAT ──
-    if mode == MODE_FLAT:
-        if sorted_keys[0] >= arr[2]:
-            lo = 0
-        else:
-            lo = _interp_find_pos(sorted_keys, arr[2], 0)
-            if sorted_keys[lo] < arr[2]:
-                lo += 1
-            out[:lo] = NOT_FOUND
-
-        if sorted_keys[-1] <= arr[3]:
-            hi = len(sorted_keys)
-        else:
-            hi = _interp_find_pos(sorted_keys, arr[3], lo) + 1
-            out[hi:] = NOT_FOUND
-
-        for i in range(lo, hi):
-            out[i] = _flat_lookup_unsafe(data, sorted_keys[i], arr[2])
-
-    # ── SORTED: merge scan if batch large enough ──
-    elif len(sorted_keys) > len(arr) // 10:
-        # find first value bigger or equal to min_id
-        lo = _interp_find_pos(sorted_keys, arr[2], 0)
-        # fill head (keys < min_id)
-        out[:lo] = NOT_FOUND
-        _merge_scan(data, sorted_keys[lo:], out[lo:])
-
-    # ── SORTED: interpolation with narrowing lo_base ──
-    elif mode == MODE_SORTED_UNIFORM:
-        pos = np.int64(0)
-        for i in range(len(sorted_keys)):
-            pos = _interp_find_pos(data, sorted_keys[i], pos)
-
-            if data[pos] == sorted_keys[i]:
-                out[i] = np.uint32(pos)
-            elif pos == len(data):
-                out[i:] = NOT_FOUND
-                break
-            else:
-                out[i] = NOT_FOUND
-
-    elif mode == MODE_SORTED_NONUNIFORM:
-        # ── SORTED: binary search with narrowing lo_base ──
-        pos = np.int64(0)
-        for i in range(len(sorted_keys)):
-            pos = _binary_find_pos(data, sorted_keys[i], pos)
-            if data[pos] == sorted_keys[i]:
-                out[i] = np.uint32(pos)
-            elif pos == len(data):
-                out[i:] = NOT_FOUND
-                break
-            else:
-                out[i] = NOT_FOUND
-
-    else:
-        out[:len(sorted_keys)] = NOT_FOUND
 
 # ──────────────────────────────────────────────────────────
 # Match: find query keys in target
@@ -417,7 +371,7 @@ def match(target, query, out):
     min_t = target[2]
     max_t = target[3]
 
-    # ── both sorted: merge scan ──
+    # ── query sorted ──
     if mode_q != MODE_FLAT:
         get_idx_sorted_batch(target, query[HEADER:], out)
         return
@@ -448,12 +402,7 @@ def match(target, query, out):
     min_q_i64 = np.int64(min_q)
 
     # find first target key >= min_q
-    if mode_t == MODE_SORTED_UNIFORM:
-        j_start = _interp_find_pos(data_t, min_q, 0)
-    else:
-        j_start = _binary_find_pos(data_t, min_q, 0)
-    if data_t[j_start] < min_q:
-        j_start += 1
+    j_start = lower_bound(data_t, 0, n_t, min_q)
 
     for j in range(j_start, n_t):
         key = data_t[j]  # look key in target

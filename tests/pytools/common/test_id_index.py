@@ -17,6 +17,7 @@ from oasislmf.pytools.common.id_index import (
     get_idx,
     get_idx_batch,
     get_idx_sorted_batch,
+    intersect_sorted,
     match,
 )
 
@@ -55,6 +56,13 @@ def _check_lookup(keys, missing):
     get_idx_sorted_batch(arr, sorted_lookup, out_s)
     for i in range(sorted_lookup.shape[0]):
         assert out_s[i] == get_idx(arr, sorted_lookup[i])
+
+    # Ascending runs that restart, as a footprint's sections do: still found.
+    runs = np.concatenate([sorted_lookup[1::2], sorted_lookup[::2]])
+    out_r = np.empty(runs.shape[0], dtype=np.uint32)
+    get_idx_sorted_batch(arr, runs, out_r)
+    for i in range(runs.shape[0]):
+        assert out_r[i] == get_idx(arr, runs[i])
 
 
 # ---------------------------------------------------------------------------
@@ -271,3 +279,19 @@ def test_match_full_x_empty():
     kq = np.arange(100, dtype=np.uint32)
     kt = np.array([], dtype=np.uint32)
     _check_match(kq, kt)
+
+
+# ---------------------------------------------------------------------------
+# intersect_sorted
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("n_a, n_b", [(0, 50), (50, 0), (1, 10_000), (10_000, 1), (3_000, 3_000), (20, 100_000)])
+def test_intersect_sorted_matches_numpy(n_a, n_b):
+    rng = np.random.RandomState(n_a * 7 + n_b)
+    a = np.unique(rng.randint(0, 200_000, size=n_a)).astype(np.uint32)
+    b = np.unique(rng.randint(0, 200_000, size=n_b)).astype(np.int64)
+    out = np.full(min(a.shape[0], b.shape[0]) + 1, -1, dtype=np.int64)
+    out[0] = 99  # written from n_out=1: what is before stays
+    n = intersect_sorted(a, 0, a.shape[0], b, 0, b.shape[0], out, 1)
+    assert out[0] == 99
+    np.testing.assert_array_equal(a[out[1:n]], np.intersect1d(a, b))

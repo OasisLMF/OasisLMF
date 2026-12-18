@@ -187,7 +187,7 @@ Z_ijk=Y_jk √(ρ_k )+X_ijk √(〖1-ρ〗_k )
 
 Where ρ_k is the input correlation factor for peril correlation group k.
 
-The normal inverse function is used to transform independent uniform random numbers generated from the chosen RNG function (Mersenne Twister / Latin Hypercube) into the normally distributed random variables, X_ijk and Y_jk. The cumulative normal distribution function is used to transform the dependent normally distributed Z_ijk values to the uniform distribution, which are the correlated uniform random numbers to use for damage interpolation of the cdf.
+The normal inverse function is used to transform independent uniform random numbers generated from the chosen RNG function (Mersenne Twister, Latin Hypercube, or the default Latin Hypercube on Philox4x32-7) into the normally distributed random variables, X_ijk and Y_jk. The cumulative normal distribution function is used to transform the dependent normally distributed Z_ijk values to the uniform distribution, which are the correlated uniform random numbers to use for damage interpolation of the cdf.
 
 Future enhancements 
 

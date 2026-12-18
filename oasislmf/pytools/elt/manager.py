@@ -8,6 +8,7 @@ import numba as nb
 from contextlib import ExitStack
 from pathlib import Path
 
+from oasislmf.pytools.common.id_index import lower_bound
 from oasislmf.pytools.common.data import (DEFAULT_BUFFER_SIZE, MEAN_TYPE_ANALYTICAL, MEAN_TYPE_SAMPLE, oasis_int, oasis_float,
                                           write_ndarray_to_fmt_csv, loss_pair_size, def_to_type_and_size)
 from oasislmf.pytools.common.event_stream import (MAX_LOSS_IDX, MEAN_IDX, EventReader, init_streams_in,
@@ -262,7 +263,7 @@ def read_buffer(
                         mean_imp_exp = state["impacted_exposure"] * chance_of_loss
 
                         if unique_event_ids.size > 0:
-                            idx_ev = np.searchsorted(unique_event_ids, event_id)
+                            idx_ev = lower_bound(unique_event_ids, 0, unique_event_ids.size, event_id)
                             if idx_ev < unique_event_ids.size and unique_event_ids[idx_ev] == event_id:
                                 event_rate = event_rates[idx_ev]
                             else:

@@ -3,16 +3,18 @@
 # The CSV is read in fixed-size chunks (via iter_csv_as_ndarray) so memory usage is O(chunk)
 # regardless of file size. Each chunk is processed as follows:
 #
-#   1. Validation (unless no_validation=True): three Numba JIT checks run over the chunk,
+#   1. Validation (unless no_validation=True): two Numba JIT checks run over the chunk,
 #      carrying state across chunk boundaries via scalar "prev_*" variables —
-#      sort order, probability sums per (event_id, areaperil_id) group, and
-#      duplicate intensity_bin_id detection.
+#      sort order and probability sums per (event_id, areaperil_id) group.
 #
 #   2. Event boundary detection: a single np.diff pass finds all event-id change points,
 #      producing start/end slices for every event in the chunk in one vectorised step.
 #
-#   3. Writing: complete events (all rows present in this chunk) are batch-converted and
-#      written in one tobytes()/write() call (non-zip), or compressed individually per
+#   3. Writing: each event's intensity_bin_ids are checked, whatever no_validation says, with the
+#      kernels' own check (intensity_bin_is_bad): within 1..max_intensity_bin_idx and listed
+#      once per (event_id, areaperil_id), in any order. Complete events (all rows present in
+#      this chunk) are batch-converted and written in one tobytes()/write() call (non-zip), or
+#      compressed individually per
 #      event (zip). Events that span a chunk boundary are buffered in partial_chunks and
 #      flushed once their final rows arrive in the next chunk.
 #
@@ -28,10 +30,12 @@ import zlib
 import numba as nb
 import numpy as np
 
-from oasislmf.pytools.common.data import resolve_file
+from oasislmf.pytools.common.data import areaperil_int, resolve_file
 from oasislmf.pytools.converters.csvtobin.utils.common import iter_csv_as_ndarray
 from oasislmf.pytools.converters.data import TOOL_INFO
-from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype
+from oasislmf.pytools.getmodel.common import (
+    Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype, bad_intensity_bin_message, intensity_bin_is_bad,
+)
 from oasislmf.utils.exceptions import OasisException
 
 # Named explicitly (not __name__) to share csvtobin.manager's logger -- the one cli.py configures
@@ -99,41 +103,29 @@ def _check_prob_sums(event_ids, areaperil_ids, probs,
     return np.int64(-1), prev_event_id, prev_areaperil_id, running_sum
 
 
-@nb.njit(cache=True, error_model="numpy")
-def _check_duplicates(event_ids, areaperil_ids, intensity_bin_ids,
-                      prev_event_id, prev_areaperil_id, prev_intensity_bin_id, first_chunk):
-    """Single-pass duplicate intensity_bin_id check assuming sorted data.
-    Returns (bad_idx, last_event_id, last_areaperil_id, last_intensity_bin_id).
-    """
-    if len(event_ids) == 0:
-        return np.int64(-1), prev_event_id, prev_areaperil_id, prev_intensity_bin_id
-    if not first_chunk:
-        if (event_ids[0] == prev_event_id and areaperil_ids[0] == prev_areaperil_id
-                and intensity_bin_ids[0] == prev_intensity_bin_id):
-            return np.int64(0), event_ids[0], areaperil_ids[0], intensity_bin_ids[0]
-    for i in range(1, len(event_ids)):
-        if (event_ids[i] == event_ids[i - 1] and areaperil_ids[i] == areaperil_ids[i - 1]
-                and intensity_bin_ids[i] == intensity_bin_ids[i - 1]):
-            return np.int64(i), event_ids[i], areaperil_ids[i], intensity_bin_ids[i]
-    return np.int64(-1), event_ids[-1], areaperil_ids[-1], intensity_bin_ids[-1]
+@nb.njit(cache=True)
+def _first_bad_intensity_bin(rows, max_intensity_bin_idx, bin_stamps):
+    """The first of whole events' rows ``intensity_bin_is_bad`` refuses; -1 if none."""
+    for row in range(rows.shape[0]):
+        if row == 0 or rows[row]['event_id'] != rows[row - 1]['event_id']:
+            bin_stamps[:] = 0
+        if intensity_bin_is_bad(rows[row]['intensity_bin_id'], max_intensity_bin_idx, bin_stamps, rows[row]['areaperil_id']):
+            return row
+    return -1
 
 
-@nb.njit(cache=True, error_model="numpy")
-def _intensity_out_of_range(intensity_bin_ids, max_val):
-    """Early-exit check for any intensity_bin_id outside [1, max_val]. 0 or below would wrap to
-    the last intensity column when gulmc indexes vuln_array with intensity_bin_id - 1.
-    """
-    for v in intensity_bin_ids:
-        if v > max_val or v < 1:
-            return True
-    return False
+def _check_intensity_bins(rows, max_intensity_bin_idx, bin_stamps):
+    bad = _first_bad_intensity_bin(rows, max_intensity_bin_idx, bin_stamps)
+    if bad >= 0:
+        row = rows[bad]
+        raise OasisException(bad_intensity_bin_message(
+            row['event_id'], row['areaperil_id'], row['intensity_bin_id'], max_intensity_bin_idx))
 
 
 def _validate_chunk(chunk, event_ids, areaperil_ids, first_chunk, row_offset,
                     prev_sort_event, prev_sort_areaperil,
-                    prev_prob_event, prev_prob_areaperil, running_sum,
-                    prev_dup_event, prev_dup_areaperil, prev_dup_intensity):
-    """Run all three streaming validation checks for one chunk. Returns updated carry state."""
+                    prev_prob_event, prev_prob_areaperil, running_sum):
+    """Run the streaming validation checks for one chunk. Returns updated carry state."""
     # Check sorted by (event_id, areaperil_id)
     bad_idx, prev_sort_event, prev_sort_areaperil = _check_sorted(
         event_ids, areaperil_ids,
@@ -160,38 +152,21 @@ def _validate_chunk(chunk, event_ids, areaperil_ids, first_chunk, row_offset,
             f"event_id={prev_prob_event}, areaperil_id={prev_prob_areaperil}"
         )
 
-    # Check no duplicate intensity_bin_id within a group
-    bad_idx, prev_dup_event, prev_dup_areaperil, prev_dup_intensity = _check_duplicates(
-        event_ids, areaperil_ids, np.ascontiguousarray(chunk["intensity_bin_id"]),
-        prev_dup_event, prev_dup_areaperil, prev_dup_intensity, first_chunk,
-    )
-    if bad_idx != -1:
-        raise OasisException(
-            f"Duplicate intensity_bin_id at row {row_offset + bad_idx}: "
-            f"event_id={chunk['event_id'][bad_idx]}, areaperil_id={chunk['areaperil_id'][bad_idx]}, "
-            f"intensity_bin_id={chunk['intensity_bin_id'][bad_idx]}"
-        )
-
     return (prev_sort_event, prev_sort_areaperil,
-            prev_prob_event, prev_prob_areaperil, running_sum,
-            prev_dup_event, prev_dup_areaperil, prev_dup_intensity)
+            prev_prob_event, prev_prob_areaperil, running_sum)
 
 
 def _flush_event(event_id, rows, file_out, idx_file_out, idx_dtype,
-                 max_intensity_bin_idx, zip_files, decompressed_size, offset):
+                 max_intensity_bin_idx, zip_files, decompressed_size, offset, bin_stamps):
     """Convert, optionally compress, and write a single event. Used for partial events
     (spanning chunk boundaries) and for the zip path where per-event compression is required.
     The index entry is written straight to idx_file_out, not accumulated in memory.
     """
+    _check_intensity_bins(rows, max_intensity_bin_idx, bin_stamps)
     bin_data = np.empty(len(rows), dtype=Event_dtype)
     bin_data["areaperil_id"] = rows["areaperil_id"]
     bin_data["intensity_bin_id"] = rows["intensity_bin_id"]
     bin_data["probability"] = rows["probability"]
-
-    if _intensity_out_of_range(bin_data["intensity_bin_id"], max_intensity_bin_idx):
-        raise OasisException(
-            f"Error: Found intensity_bin_idx in data outside the valid range [1, {max_intensity_bin_idx}]"
-        )
 
     bin_bytes = bin_data.tobytes()
     dsize = len(bin_bytes)
@@ -248,9 +223,7 @@ def footprint_tobin(
     prev_prob_event = np.int32(0)
     prev_prob_areaperil = dtype['areaperil_id'].type(0)
     running_sum = np.float64(0.0)
-    prev_dup_event = np.int32(0)
-    prev_dup_areaperil = dtype['areaperil_id'].type(0)
-    prev_dup_intensity = np.int32(0)
+    bin_stamps = np.zeros(max_intensity_bin_idx + 1, dtype=areaperil_int)  # intensity_bin_is_bad's, reset each event
 
     # Partial-event buffer for events that span chunk boundaries
     partial_event_id = None
@@ -265,12 +238,10 @@ def footprint_tobin(
 
         if not no_validation:
             (prev_sort_event, prev_sort_areaperil,
-             prev_prob_event, prev_prob_areaperil, running_sum,
-             prev_dup_event, prev_dup_areaperil, prev_dup_intensity) = _validate_chunk(
+             prev_prob_event, prev_prob_areaperil, running_sum) = _validate_chunk(
                 chunk, event_ids, areaperil_ids, first_chunk, row_offset,
                 prev_sort_event, prev_sort_areaperil,
                 prev_prob_event, prev_prob_areaperil, running_sum,
-                prev_dup_event, prev_dup_areaperil, prev_dup_intensity,
             )
 
         first_chunk = False
@@ -288,7 +259,7 @@ def footprint_tobin(
                 continue
             offset = _flush_event(
                 partial_event_id, np.concatenate(partial_chunks), file_out, idx_file_out, idx_dtype,
-                max_intensity_bin_idx, zip_files, decompressed_size, offset,
+                max_intensity_bin_idx, zip_files, decompressed_size, offset, bin_stamps,
             )
             partial_event_id = None
             partial_chunks = []
@@ -312,21 +283,17 @@ def footprint_tobin(
                     e = pos + int(rel_ends[i])
                     offset = _flush_event(
                         int(event_ids[s]), chunk[s:e], file_out, idx_file_out, idx_dtype,
-                        max_intensity_bin_idx, zip_files, decompressed_size, offset,
+                        max_intensity_bin_idx, zip_files, decompressed_size, offset, bin_stamps,
                     )
             else:
                 # Non-zip path: batch convert and write all complete events in one shot
                 complete_end = pos + int(rel_ends[n_complete - 1])
                 complete_rows = chunk[pos:complete_end]
+                _check_intensity_bins(complete_rows, max_intensity_bin_idx, bin_stamps)
                 bin_data = np.empty(len(complete_rows), dtype=Event_dtype)
                 bin_data["areaperil_id"] = complete_rows["areaperil_id"]
                 bin_data["intensity_bin_id"] = complete_rows["intensity_bin_id"]
                 bin_data["probability"] = complete_rows["probability"]
-
-                if _intensity_out_of_range(bin_data["intensity_bin_id"], max_intensity_bin_idx):
-                    raise OasisException(
-                        f"Error: Found intensity_bin_idx in data outside the valid range [1, {max_intensity_bin_idx}]"
-                    )
 
                 file_out.write(bin_data.tobytes())
 
@@ -355,7 +322,7 @@ def footprint_tobin(
     if partial_event_id is not None:
         offset = _flush_event(
             partial_event_id, np.concatenate(partial_chunks), file_out, idx_file_out, idx_dtype,
-            max_intensity_bin_idx, zip_files, decompressed_size, offset,
+            max_intensity_bin_idx, zip_files, decompressed_size, offset, bin_stamps,
         )
 
     # Finalise last probability group (not checked inside the loop)

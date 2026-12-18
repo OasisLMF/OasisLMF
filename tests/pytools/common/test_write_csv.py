@@ -408,6 +408,7 @@ _PYTHON_FLOAT_FMTS = [
     '%.2e', '%.2E',
     '%g', '%G',
     '%.4g', '%.4G',
+    '%r',           # shortest exact float (blended areaperil weights)
     '%10.2f',       # width field → COL_PYTHON
     '%-10.2f',      # left-aligned
     '%010.2f',      # zero-padded width

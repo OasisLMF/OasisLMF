@@ -82,6 +82,58 @@ def memmap_or_empty_path(path, dtype):
     return np.memmap(path, dtype=dtype, mode='r')
 
 
+# numpy 2.x answers a plain ``np.unique`` (no return_index / return_inverse / return_counts, no axis)
+# through a hash table. On integer arrays with many distinct values that is about 1 us an element,
+# 40-120 times slower than sorting: 20 s against 0.2 s for 12.5M areaperil ids on numpy 2.4.6.
+# np.isin, np.intersect1d, np.union1d, np.setdiff1d and np.setxor1d call it internally on their
+# inputs. Few distinct values hash quickly, and floats do not take that path.
+
+def unique_sorted(values):
+    """``np.unique(values)`` by sorting: the distinct values, ascending, flattened, in the input's dtype.
+
+    For integer arrays. Unlike ``np.unique``, NaNs are not collapsed into one.
+
+    >>> unique_sorted(np.array([3, 1, 3, 2, 1], dtype=np.int32))
+    array([1, 2, 3], dtype=int32)
+    """
+    values = np.sort(np.asarray(values).ravel())
+    if values.shape[0] < 2:
+        return values
+    is_first = np.empty(values.shape[0], dtype=np.bool_)
+    is_first[0] = True
+    np.not_equal(values[1:], values[:-1], out=is_first[1:])
+    return values[is_first]
+
+
+def index_sorted(values, sorted_keys):
+    """Each of ``values``' position in the ascending ``sorted_keys`` (its first, if repeated), -1 where absent.
+
+    A scalar gives a 0-d array.
+
+    >>> index_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 9]))
+    array([ 1, -1, -1,  0])
+    >>> int(index_sorted(5, np.array([2, 5, 9])))
+    1
+    """
+    values = np.asarray(values)
+    sorted_keys = np.asarray(sorted_keys)
+    if sorted_keys.shape[0] == 0:
+        return np.full(values.shape, -1, dtype=np.int64)
+    pos = np.minimum(np.searchsorted(sorted_keys, values), sorted_keys.shape[0] - 1)
+    return np.where(sorted_keys[pos] == values, pos, -1)
+
+
+def isin_sorted(values, test_values, sorted_unique=False):
+    """``np.isin(values, test_values)`` by binary search over the sorted ``test_values`` (see index_sorted).
+
+    ``sorted_unique=True`` takes ``test_values`` as already ascending, skipping their sort.
+
+    >>> isin_sorted(np.array([5, 1, 7, 2]), np.array([2, 5, 5]))
+    array([ True, False, False,  True])
+    """
+    return index_sorted(values, test_values if sorted_unique else unique_sorted(test_values)) >= 0
+
+
 def generate_output_metadata(output):
     """Generates ``*_header``, ``*_dtype`` and ``*_fmt`` items given a list of tuples describing some output description
     output description has type List(Tuple({name: str}, {type: Any}, {format: str}))
@@ -497,6 +549,29 @@ vulnerability_weight_output = [
 ]
 vulnerability_weight_headers, vulnerability_weight_dtype, vulnerability_weight_fmt = generate_output_metadata(vulnerability_weight_output)
 
+# Blended areaperil table (model data): one row per (blended areaperil, candidate position).
+# The weight column depends on the file's weight type, so there is one record layout per type;
+# see pytools/common/blended_areaperil.py for the binary header that says which one a file holds.
+blended_areaperil_id = ("blended_areaperil_id", areaperil_int, "%d")
+placement_scheme_id = ("placement_scheme_id", 'i4', "%d")
+placement_id = ("placement_id", 'i4', "%d")
+# f8, not oasis_float: probabilities are accumulated and compared against a uniform, and an f4
+# running sum drifts enough to move a position boundary. Fixed rather than following OASIS_FLOAT
+# because it is part of an on-disk record.
+# %r: exact, and keeps whole weights as 1.0 so the csv still reads as float weights
+placement_weight_float = ("weight", 'f8', "%r")
+placement_weight_count = ("weight", 'i4', "%d")
+
+blended_areaperil_equal_output = [blended_areaperil_id, placement_scheme_id, placement_id, areaperil_id]
+blended_areaperil_count_output = [blended_areaperil_id, placement_scheme_id, placement_id, placement_weight_count, areaperil_id]
+blended_areaperil_float_output = [blended_areaperil_id, placement_scheme_id, placement_id, placement_weight_float, areaperil_id]
+(blended_areaperil_equal_headers, blended_areaperil_equal_dtype,
+ blended_areaperil_equal_fmt) = generate_output_metadata(blended_areaperil_equal_output)
+(blended_areaperil_count_headers, blended_areaperil_count_dtype,
+ blended_areaperil_count_fmt) = generate_output_metadata(blended_areaperil_count_output)
+(blended_areaperil_float_headers, blended_areaperil_float_dtype,
+ blended_areaperil_float_fmt) = generate_output_metadata(blended_areaperil_float_output)
+
 loss_pair_dtype = np.dtype([('sidx', sidx[1]), ('loss', loss[1])], align=False)
 loss_pair_size = loss_pair_dtype.itemsize
 
@@ -627,7 +702,8 @@ def write_ndarray_to_fmt_csv(output_file, data, headers, row_fmt, use_cython=Tru
 
     # Create one large formatted string
     final_fmt = "\n".join([row_fmt] * data_cpy.shape[0])
-    str_data = final_fmt % tuple(np.ravel(data_cpy))
+    # Python floats, as in the Cython path: a numpy scalar's %r is 'np.float64(1.0)'
+    str_data = final_fmt % tuple(np.ravel(data_cpy).tolist())
 
     output_file.write(str_data)
     output_file.write("\n")

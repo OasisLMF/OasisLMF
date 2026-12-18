@@ -289,7 +289,7 @@ item's areaperil is below it, the event's hazard does not reach the item. That i
 how the item's damage would be computed, so it **does** apply to a dependent, exactly as to any
 other item: the item is skipped whole and reports zero for both its samples and its analytic
 values (mean, standard deviation, maximum loss). A protected source additionally exposes "no
-damage" (damage bin 0) to its dependents, so protection propagates down a dependency chain.
+damage" (damage bin 1, the no-damage bin) to its dependents, so protection propagates down a dependency chain.
 
 .. note::
 

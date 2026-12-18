@@ -141,6 +141,9 @@ exposures can be matched to these footprints as appropriate.
 The relative frequencies are interpreted as probabilities of an exposure experiencing different levels of hazard intensity 
 for an event, which proxies the uncertainty of the precise location. These probabilities can be represented in the footprint by intensity bin, for each event and areaperil.
 
+An aggregate footprint draws an intensity, not a place, so a building's perils and coverages may each see a different
+part of the area. To keep them at the same place, see :doc:`blended-areaperils`.
+
 Both fine-grid hazard intensity footprints and aggregate footprints for the low resolution admin zones can be stored in the same footprint file. This means that an exposure location can be matched to the fine-grid footprint when its lat-lon is known, or to the aggregate footprint for the admin zone otherwise. Multiple levels of admin zones can be stored in the footprint if required.
 
 |
@@ -412,6 +415,8 @@ produces a byte-for-byte identical stream to the one it would produce without pa
 
 * The Python ground-up engines, ``gulmc`` or ``gulpy``. They are what write the packed sample
   dimension; an engine that does not understand the encoding would misread the sample indices.
+* The default random number generator, ``--gul-random-generator 2``. Generators 0 and 1 refuse
+  packed inputs.
 * Nothing in the model files. Packing is derived from the exposure, not configured by the modeller.
 
 **Models with their own ground-up binary**

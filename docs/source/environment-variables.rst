@@ -39,9 +39,25 @@ running any ``oasislmf`` command or importing the package.
 
         export OASIS_INT=i8
 
+``OASIS_GROUP_AREAPERIL_INDEX_TYPE``
+    Controls the integer type gulmc indexes its group areaperils with: one per
+    mixed cdf group (blended areaperil and vulnerability, plus intensity
+    adjustment and protection return period under a dynamic footprint) and
+    distinct areaperil of its blended areaperil.
+    Default: ``i4`` (int32, at most 2,147,483,647 group areaperils).
+    Set to ``i8`` (int64) for a portfolio of many groups on large blended
+    areaperils, at 4 more bytes per group areaperil in the gulmc structures and
+    in each gulmc process. Without it, such a run stops when the structures are
+    built, with an error naming this variable. It applies when the gulmc
+    structures are built; a run reads them at the width they were built with.
+
+    .. code-block:: bash
+
+        export OASIS_GROUP_AREAPERIL_INDEX_TYPE=i8
+
 .. note::
 
-   All three variables must be consistent with the binary model data files
+   ``OASIS_AREAPERIL_TYPE``, ``OASIS_FLOAT`` and ``OASIS_INT`` must be consistent with the binary model data files
    on disk. Changing them without regenerating model data will produce
    incorrect results. See issue `#1990
    <https://github.com/OasisLMF/OasisLMF/issues/1990>`_ for details on

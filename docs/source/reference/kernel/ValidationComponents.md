@@ -17,7 +17,10 @@ read the data.
   interpolation (mean) damage lies within its bin range. *(Warning if the lower limit of
   the first bin is not 0.)*
 - **`csvtobin footprint`** — the probabilities for each `(event_id, areaperil_id)` group
-  sum to 1; rows are sorted by `event_id` then `areaperil_id` ascending.
+  sum to 1; rows are sorted by `event_id` then `areaperil_id` ascending. Always, even with
+  `-N`: every `intensity_bin_id` lies within 1 to the number of intensity bins, and an
+  `(event_id, areaperil_id)` group lists a bin at most once, in any order (the check gulmc
+  and getmodel run as they read the footprint).
 - **`csvtobin vulnerability`** — `vulnerability_id`s are ascending; the probabilities for
   each `(vulnerability_id, intensity_bin_id)` group sum to 1; damage bins are contiguous.
 

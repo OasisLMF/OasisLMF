@@ -478,11 +478,10 @@ def test_damage_bin_dict_type_block_without_zero_bin(tmp_path):
     assert 'damage_bin_dict.zero_bin' not in checks(report)
 
 
-@pytest.mark.parametrize('dynamic', [False, True])
-def test_footprint_intensity_zero_allowed_for_dynamic(tmp_path, dynamic):
+def test_footprint_intensity_zero_is_an_error_for_a_static_footprint(tmp_path):
     model = default_model()
     model['footprint'][1] = [(10, 0, 1.)]
-    assert ('footprint.intensity_range' in checks(run_check(tmp_path, model, dynamic_footprint=dynamic), 'ERROR')) != dynamic
+    assert 'footprint.intensity_range' in checks(run_check(tmp_path, model), 'ERROR')
 
 
 def test_dynamic_footprint_reads_inputs_from_run_dir(tmp_path, monkeypatch):
@@ -501,7 +500,7 @@ def test_dynamic_footprint_reads_inputs_from_run_dir(tmp_path, monkeypatch):
     monkeypatch.chdir(elsewhere)
 
     report = CheckReport()
-    summary = scan_footprint(report, LocalStorage(str(static)), str(tmp_path), [1], dynamic=True)
+    summary = scan_footprint(report, LocalStorage(str(static)), str(tmp_path), [1])
     assert not report.errors, report.format()
     assert summary.events_checked == 1
     assert os.getcwd() == str(elsewhere)

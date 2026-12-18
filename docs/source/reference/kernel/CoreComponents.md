@@ -99,7 +99,8 @@ statistics below to negative sample indices.
   step), and supports coverage dependency and separate hazard/damage correlation. It is
   the default engine in generated runs.
 
-**Output stream** — a loss stream (stream type `2/1`).
+**Output stream** — a loss stream (stream type `2/1`, or `2/3` when a location's buildings are
+packed into the sample dimension and kept separate).
 
 **Parameters** (common)
 
@@ -110,8 +111,8 @@ statistics below to negative sample indices.
 - `--run-dir` — run directory (default `.`).
 - `--random-generator` — `0` Mersenne-Twister, `1` Latin Hypercube, `2` Latin
   Hypercube on Philox4x32-7 (**default `2`**). See {doc}`RandomNumbers`.
-- `--ignore-correlation` (and `--ignore-haz-correlation` for `gulmc`) — ignore the
-  peril correlation groups.
+- `--ignore-correlation` — ignore damage correlation; `gulmc`'s `--ignore-haz-correlation`
+  ignores hazard correlation.
 - `gulmc` also: `--effective-damageability` (draw from the effective-damage
   distribution instead of full MC).
 
@@ -133,7 +134,9 @@ it is.
 
 **Random sampling** — for each item CDF and each sample, a uniform random number is
 drawn and used to sample a damage factor by interpolation (linear, quadratic, or point-
-value depending on the damage-bin definitions), which is multiplied by the item TIV.
+value depending on the damage-bin definitions), which is multiplied by the item TIV (unless the
+damage is absolute). In full Monte Carlo, `gulmc` first draws a hazard intensity bin with a second
+number when the footprint has hazard uncertainty.
 Random numbers are reproducible; the generator is selected with `--random-generator`
 (see {doc}`RandomNumbers`), replacing the ktools `-R`/`-r`/`-s` flags.
 
@@ -143,7 +146,7 @@ Random numbers are reproducible; the generator is selected with `--random-genera
 |------|-------------|
 | -1 | numerical integration mean |
 | -2 | numerical integration standard deviation |
-| -3 | impacted exposure |
+| -3 | impacted exposure: the coverage TIV shared among its items hit by the event |
 | -4 | chance of loss |
 | -5 | maximum loss |
 

@@ -169,7 +169,13 @@ The csv file should contain the following fields and include a header row.
 | areaperil_id       | int    |    4   | Oasis areaperil_id                                            |   4545      |
 | intensity_bin_index| int    |    4   | Identifier of the intensity bin                               |     10      |
 | prob               | float  |    4   | The probability mass for the intensity bin between 0 and 1    |    0.765    | 
-The data should be ordered by event_id, areaperil_id and not contain nulls. 
+The data should be ordered by event_id, areaperil_id and not contain nulls. An areaperil lists each of its
+intensity bins at most once per event, in any order, and every intensity bin lies within 1 to the number of
+intensity bins. gulmc and getmodel stop with an error on a row that breaks either rule.
+
+gulmc samples an areaperil's hazard by walking its rows in the order they are given, so with hazard
+correlation the areaperils of a group are correlated by row position. List the bins in the same order in
+every areaperil, ascending as a rule, for the correlation to be one of intensity.
 
 ##### footprinttobin
 ```
@@ -177,7 +183,8 @@ $ footprinttobin -i {number of intensity bins} < footprint.csv
 ```
 This command will create a binary file footprint.bin and an index file footprint.idx in the working directory. The number of intensity bins is the maximum value of intensity_bin_index.
 
-Validation checks on the footprint csv file are conducted by default during conversion to binary format. These can be suppressed with the -N argument:
+Validation checks on the footprint csv file are conducted by default during conversion to binary format. These can be suppressed with the -N argument,
+except the intensity bin checks, which always run (see the validation components):
 ```
 $ footprinttobin -i {number of intensity bins} -N < footprint.csv > footprint.bin
 ```

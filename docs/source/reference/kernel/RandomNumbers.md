@@ -11,7 +11,9 @@ Items (typically representing, in insurance terms, the underlying risk coverages
 assigned the same group_id will use the same random number to sample damage for a given event
 and sample number. Items with different group_ids will be assigned independent random numbers.
 Therefore sampled damage is fully correlated within groups and fully independent between
-groups, where group is an abstract collection of items defined by the user.
+groups, where group is an abstract collection of items defined by the user. A peril correlation
+group with a correlation value partially correlates the groups (see
+{doc}`../../explanation/correlation`).
 
 The item_id, group_id data is provided by the user in the items input file (items.bin).
 
@@ -60,6 +62,8 @@ described above.
 evepy 1 1 | gulmc -S 100 --random-generator 0 -o gulmc.bin
 ```
 
+Building packing (several buildings in one item) needs generator `2`.
+
 There is no seed option and no random-number file: seeding is derived as above, so repeatability
 is inherent rather than something to switch on.
 
@@ -68,9 +72,11 @@ is inherent rather than something to switch on.
 `-d` writes the random numbers instead of the losses, which is the way to check what a run drew:
 
 ```bash
-evepy 1 1 | gulmc -S 100 -d 1 -o hazard_rands.bin      # hazard sampling numbers
-evepy 1 1 | gulmc -S 100 -d 2 -o damage_rands.bin      # damage sampling numbers
+evepy 1 1 | gulmc -S 100 -a 0 -d 1 -o hazard_rands.bin      # hazard sampling numbers
+evepy 1 1 | gulmc -S 100 -a 0 -d 2 -o damage_rands.bin      # damage sampling numbers
 ```
+
+`-d` needs `-a 0`, and writes every building of a packed item separately.
 
 `-d 0` (the default) writes the ground up loss stream.
 

@@ -47,7 +47,7 @@ class CheckModel(ComputationStep):
         {'name': 'full_model_check', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'Check every vulnerability function, not just those referenced by the portfolio'},
         {'name': 'dynamic_footprint', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
-         'help': 'The model uses a dynamic footprint (intensity bins are computed at run time)'},
+         'help': 'Deprecated and ignored: the check finds a dynamic footprint in the model data'},
         {'name': 'check_warnings_as_errors', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'Fail on WARNING level findings as well as ERROR'},
     ]
@@ -133,7 +133,7 @@ class CheckModel(ComputationStep):
             analysis_settings = analysis_settings_loader(self.analysis_settings_json) if self.analysis_settings_json else {}
             model_settings = model_settings_loader(self.model_settings_json) if self.model_settings_json else {}
             run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, self.settings,
-                            lookup_config_json=self.lookup_config_json, dynamic_footprint=self.dynamic_footprint,
+                            lookup_config_json=self.lookup_config_json,
                             max_events=self.check_max_events, full_model=self.full_model_check, check_portfolio=inputs_generated)
         finally:
             if not self.check_dir:

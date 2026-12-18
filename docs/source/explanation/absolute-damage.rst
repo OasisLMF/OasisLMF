@@ -24,6 +24,11 @@ damage is applied as the loss.
 A `damage_type=1` corresponds to the damage bin being treated as a damage factor.
 
 A `damage_type=2` corresponds to the damage bin being treated as an absolute damage.
+
+A `damage_type=3` corresponds to a duration in days: the loss is the sampled damage times TIV / 365.
+
+gulmc decides per item and event, from the highest damage bin the item can reach in that event. A coverage with a TIV
+of 0 loses nothing, whatever the damage type.
 |
 An example toy model with the absolute damage factor option is availible to use from `here <https://github.com/OasisLMF/
 OasisModels/tree/main/PiWindAbsoluteDamage>`_.

@@ -390,9 +390,9 @@ When considering correlation of loss between locations, it was thought to be mor
 
 An alternative methodology 'full Monte Carlo sampling' has been introduced in OasisLMF 1.27, implemented in the 'gulmc' component of pytools, which is to sample an intensity bin from the hazard uncertainty distribution first, and then to sample damage second. This makes it possible to apply different correlation assumptions for hazard uncertainty (where present) and conditional damage uncertainty. 
 
-For models which do not have hazard uncertainty in the footprint, there is no difference between the effective damage distribution and the conditional damage distribution contained within the vulnerability files, i.e. all uncertainty is damage uncertainty. Therefore there no benefit in using gulmc and it is recommended to continue using the effective damageability method and the group correlation methods for damage as in previous versions. 
+For models which do not have hazard uncertainty in the footprint, there is no difference between the effective damage distribution and the conditional damage distribution contained within the vulnerability files, i.e. all uncertainty is damage uncertainty. Therefore there is no benefit in sampling hazard separately, and the effective damageability method with the group correlation methods for damage gives the same results as in previous versions. 
 
-gulmc is recommended for production use in OasisLMF 1.28.  It can continue to be used in effective damageability mode for models with no hazard intensity uncertainty with unchanged damage group and correlation settings.  The oasislmf settings for this use case is as follows.
+gulmc is the default ground-up engine (setting ``gulmc``, default true).  It can be used in effective damageability mode for models with no hazard intensity uncertainty with unchanged damage group and correlation settings.  The oasislmf settings for this use case are as follows.
 
 ``oasislmf.json``
 

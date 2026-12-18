@@ -1,16 +1,23 @@
 """
-An areaperil whose dynamic footprint holds more hazard records than the model has intensity bins.
+An areaperil whose footprint holds more hazard records than the model has intensity bins.
 
 A dynamic footprint record is a raw intensity, so an areaperil can carry many records that fall in
 the same intensity bin, more than the bins gulmc sizes its per-hazard buffers on. Splitting each
 bin's record into several records of that bin, with its probability shared between them, describes
 the same hazard, so gulmc must write the same losses, sample for sample.
+
+A static footprint record is an intensity bin, which an areaperil lists once per event, in any
+order: gulmc and getmodel refuse a bin listed twice or out of range, which would overrun the same
+buffers, and run a footprint whose bins are out of order.
 """
 import numpy as np
 import pandas as pd
 import pytest
 
+from oasislmf.pytools.getmodel.manager import run as run_getmodel
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
+from oasislmf.utils.exceptions import OasisException
+from tests.pytools.utils import copy_test_model, read_gul_stream
 
 ONE_RECORD_PER_BIN = [6, 2]               # bin 3 then bin 2, as the footprint gives intensities largest first
 MANY_RECORDS_PER_BIN = list(range(1, 9))   # 4 in each bin: above the 3 intensity and 3 damage bins the buffers are sized on
@@ -77,3 +84,65 @@ def test_records_of_a_bin_give_the_losses_of_one_record_per_bin(tmp_path, monkey
     # loss (sidx -1) of each item is TIV x (.5 in bin 2 x damage .25 + .5 in bin 3 x damage .75)
     pairs = np.frombuffer(many_records[8:], dtype=[('sidx', np.int32), ('loss', np.float32)])
     np.testing.assert_allclose(pairs['loss'][pairs['sidx'] == -1], [500.] * len(AREAPERIL_IDS), rtol=1e-6)
+
+
+# --------------------------------------------------------------------------------------------------
+# a static footprint
+# --------------------------------------------------------------------------------------------------
+
+READ_AREAPERIL = 154  # read by test_model_1's items, with 5 intensity bins in event 1
+
+
+def one_row(rows, bin_id):
+    return rows.iloc[:1].assign(intensity_bin_id=bin_id, probability=1.)
+
+
+STATIC_EDITS = {  # READ_AREAPERIL's rows in event 1 -> the rows written in their place
+    'bins in order': lambda rows: rows,
+    'bins out of order': lambda rows: rows[::-1],
+    'a bin listed twice': lambda rows: rows.assign(intensity_bin_id=rows['intensity_bin_id'].tolist()[:-1]
+                                                   + rows['intensity_bin_id'].tolist()[:1]),  # not next to each other
+    'bin 0': lambda rows: rows.assign(intensity_bin_id=[0] + rows['intensity_bin_id'].tolist()[1:]),
+    'one bin, bin 0': lambda rows: one_row(rows, 0),
+}
+
+
+def static_model(tmp_path, edit):
+    """test_model_1, its footprint read from csv, with ``edit`` applied to READ_AREAPERIL's rows in event 1."""
+    run_dir = copy_test_model(tmp_path / edit)
+    static = run_dir / 'static'
+    for name in ('footprint.bin', 'footprint.idx'):
+        (static / name).unlink()
+    footprint = pd.read_csv(static / 'footprint.csv')
+    rows = (footprint['event_id'] == 1) & (footprint['areaperil_id'] == READ_AREAPERIL)
+    first = int(rows.to_numpy().argmax())
+    pd.concat([footprint[:first], STATIC_EDITS[edit](footprint[rows]), footprint[first:][~rows[first:]]]
+              ).to_csv(static / 'footprint.csv', index=False)
+    return run_dir
+
+
+def run_engine(engine, run_dir):
+    events, out = run_dir / 'input' / 'events.bin', run_dir / f'{engine}.bin'
+    if engine == 'gulmc':
+        run_gulmc(run_dir=str(run_dir), ignore_file_type=set(), file_in=str(events), file_out=str(out), sample_size=10,
+                  loss_threshold=0., alloc_rule=1, debug=0, random_generator=1, effective_damageability=False)
+    else:
+        run_getmodel(str(run_dir), str(events), str(out), set(), False, [])
+    return out
+
+
+@pytest.mark.parametrize('engine', ['gulmc', 'getmodel'])
+@pytest.mark.parametrize('edit, bin_id', [('a bin listed twice', 30), ('bin 0', 0), ('one bin, bin 0', 0)])
+def test_a_static_footprint_bin_listed_twice_or_out_of_range_is_refused(tmp_path, engine, edit, bin_id):
+    with pytest.raises(OasisException, match=f'event 1 areaperil {READ_AREAPERIL} has intensity_bin_id {bin_id} '):
+        run_engine(engine, static_model(tmp_path, edit))
+
+
+def test_a_static_footprint_runs_with_its_bins_out_of_order(tmp_path):
+    """The bins' order is only the order gulmc samples them in: the mean losses do not depend on it."""
+    def means(edit):
+        losses = read_gul_stream(run_engine('gulmc', static_model(tmp_path, edit)))[2]
+        return losses[losses['sidx'] == -1].set_index(['event_id', 'item_id'])['loss']
+
+    pd.testing.assert_series_equal(means('bins out of order'), means('bins in order'), rtol=1e-6)
+    run_engine('getmodel', static_model(tmp_path / 'getmodel', 'bins out of order'))

@@ -63,8 +63,8 @@ def apply_alloc_rule(item_losses, alloc_rule, tiv):
     """Apply the back-allocation cap to one cross-item vector, in place.
 
     ``item_losses`` is the losses of every item on a coverage at ONE (sample, building) -- the
-    axis the rules reduce over. ``write_losses`` calls it once per special and once per
-    (sample, building).
+    axis the rules reduce over. ``write_losses`` calls it once per special, and ``cap_sample_runs``
+    once per code ``(building - 1) * S + sample`` any item has.
 
     Order matters and is the one write_losses established: setmaxloss first, then the tiv split.
 
