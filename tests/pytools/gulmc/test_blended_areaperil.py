@@ -387,18 +387,25 @@ def with_conditional_dependency(run_dir, dependent_item_id):
 
 @pytest.mark.parametrize('dynamic', [True, False], ids=['dynamic footprint', 'static footprint'])
 def test_the_model_data_decides_whether_the_footprint_is_dynamic(tmp_path, monkeypatch, dynamic):
-    """The deprecated dynamic_footprint option changes nothing: a dynamic model run without it is not left
-    without its intensities (it lost nothing), and a static model run with it is not refused."""
+    """The deprecated dynamic_footprint option changes nothing but a warning in gulmc's log: a dynamic model
+    run without it is not left without its intensities (it lost nothing), and a static model run with it is
+    not refused."""
     def losses(name, option):
         run_dir = write_model(tmp_path / name, [(1, 1, A, 1, 1), (2, 2, A, 1, 1)])
         if dynamic:
             make_dynamic(run_dir, protection=0)
         monkeypatch.chdir(run_dir)
-        return gul_losses(run_dir, dynamic_footprint=option)
+        log_dir = tmp_path / f'{name}_log'
+        monkeypatch.delenv('OASIS_PYTEST_REDIRECT_LOGS', raising=False)  # the session's redirect deletes the log
+        monkeypatch.setenv('OASIS_PYTOOLS_LOG_DIR', str(log_dir))
+        return gul_losses(run_dir, dynamic_footprint=option), ''.join(f.read_text() for f in log_dir.glob('*.log'))
 
-    without_option = losses('without', False)
+    without_option, log = losses('without', False)
     assert (sampled(without_option) > 0).any()
-    pd.testing.assert_series_equal(losses('with', True), without_option)
+    assert 'dynamic_footprint is deprecated' not in log
+    with_option, log = losses('with', True)
+    pd.testing.assert_series_equal(with_option, without_option)
+    assert f"this model's footprint is {'' if dynamic else 'not '}dynamic" in log
 
 
 def test_protection_holds_or_fails_at_each_position(tmp_path, monkeypatch):

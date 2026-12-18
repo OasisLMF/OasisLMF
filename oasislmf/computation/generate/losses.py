@@ -307,7 +307,8 @@ class GenerateLossesDir(GenerateLossesBase):
         {'name': 'custom_gulcalc_supports_packing', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
          'help': 'Set when a custom gulcalc understands building-packed streams, so packed inputs are not refused'},
         {'name': 'peril_filter', 'default': [], 'nargs': '+', 'help': 'Peril specific run'},
-        {'name': 'dynamic_footprint', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?', 'help': 'Dynamic Footprint'},
+        {'name': 'dynamic_footprint', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
+         'help': 'Deprecated and ignored: a model whose footprint is dynamic runs it as such'},
         {'name': 'base_df_engine', 'default': "oasis_data_manager.df_reader.reader.OasisPandasReader", 'help': 'The engine to use when loading dataframes'},
         {'name': 'model_df_engine', 'default': None,
             'help': 'The engine to use when loading model data dataframes (default: --base-df-engine if not set)'},
@@ -329,6 +330,9 @@ class GenerateLossesDir(GenerateLossesBase):
         return model_storage
 
     def run(self):
+        if self.dynamic_footprint:
+            self.logger.warning("dynamic_footprint is deprecated and ignored: whether the footprint is dynamic is "
+                                "read from the model data, and a model whose footprint is dynamic runs it as such")
         # need to load from exposure data info or recreate it
         model_run_fp = self._get_output_dir()
         model_storage = self._get_storage_manager()
@@ -464,7 +468,7 @@ class GenerateLossesDir(GenerateLossesBase):
                 run_dir=model_run_fp,
                 ignore_file_type=set(),
                 peril_filter=self._get_peril_filter(self.settings),
-                dynamic_footprint=self.dynamic_footprint,
+                dynamic_footprint=False,  # deprecated and ignored, the model data decides
                 model_df_engine=model_df_engine,
                 sample_size=self.settings['number_of_samples'],
             )
@@ -614,7 +618,6 @@ class GenerateLossesPartial(GenerateLossesDir):
             join_summary_info=self.join_summary_info,
             exposure_df_engine=self.exposure_df_engine or self.base_df_engine,
             model_df_engine=self.model_df_engine or self.base_df_engine,
-            dynamic_footprint=self.dynamic_footprint,
         )
         # Workaround test -- needs adding into bash_params
         if self.kernel_fifo_queue_dir:
@@ -842,7 +845,6 @@ class GenerateLosses(GenerateLossesDir):
                         peril_filter=self._get_peril_filter(self.settings),
                         join_summary_info=self.join_summary_info,
                         model_df_engine=self.model_df_engine or self.base_df_engine,
-                        dynamic_footprint=self.dynamic_footprint,
                         analysis_pk=self.kwargs.get('analysis_pk', None),
                         socket_server_size=socket_server_size,
                         socket_server_port=socket_server_port,

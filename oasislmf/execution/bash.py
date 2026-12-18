@@ -331,7 +331,7 @@ def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc
         modelpy_server (bool): if True, run gulmc against the 'TCP' ipc data server
         peril_filter (list): list of perils to include (all included if empty)
         model_df_engine (str): the dataframe reading engine to use when loading model files
-        dynamic_footprint (bool): if True, enable dynamic footprint processing
+        dynamic_footprint (bool): deprecated and ignored: a model whose footprint is dynamic runs it as such
         section_merge (str): dynamic footprint section merge option, written only when it is not
             the default gulmc already applies
 
@@ -349,9 +349,6 @@ def get_gulcmd(gulmc, gul_random_generator, gulmc_effective_damageability, gulmc
 
         if gulmc_vuln_cache_size:
             cmd += f" --vuln-cache-size {gulmc_vuln_cache_size}"
-
-        if dynamic_footprint:
-            cmd += " --dynamic-footprint True"
 
         if section_merge and section_merge != SECTION_MERGE_DEFAULT:
             cmd += f" --section-merge {section_merge}"
@@ -1651,7 +1648,7 @@ def get_getmodel_cmd(
             samples instead of the full Monte Carlo method
         gulmc_vuln_cache_size (int): size in MB of the cache for the vulnerability calculations
         model_df_engine (str): The engine to use when loading dataframes
-        dynamic_footprint (bool): if True, enable dynamic footprint processing
+        dynamic_footprint (bool): deprecated and ignored: a model whose footprint is dynamic runs it as such
         section_merge (str): dynamic footprint section merge option, passed to gulmc (modelpy
             cannot run a dynamic footprint)
         **kwargs: additional keyword arguments, accepted and ignored so that callers can forward
@@ -2179,7 +2176,7 @@ def bash_params(
         exposure_df_engine (str): DataFrame engine for exposure data.
         model_df_engine (str): DataFrame engine for model data.
         section_merge (str): Dynamic footprint section merge option for ``gulmc``.
-        dynamic_footprint (bool): Enable dynamic footprint mode.
+        dynamic_footprint (bool): Deprecated and ignored: a model whose footprint is dynamic runs it as such.
         log_level (int or None): Enable logging of pytools subprocesses.
         **kwargs: additional keyword arguments, accepted and ignored so that callers can forward a
             whole computation-step parameter dict.
@@ -3393,7 +3390,7 @@ def genbash(
         join_summary_info (bool): join summary id information to outputcalc csvs.
         base_df_engine (str): The engine to use when loading dataframes.
         model_df_engine (str): The engine to use when loading model dataframes.
-        dynamic_footprint (bool): Enable dynamic footprint mode.
+        dynamic_footprint (bool): Deprecated and ignored: a model whose footprint is dynamic runs it as such.
         section_merge (str): Dynamic footprint section merge option for ``gulmc``.
         analysis_pk (int or None): analysis primary key reported with progress pings. When set,
             no local socket-server is started.

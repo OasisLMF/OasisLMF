@@ -551,12 +551,12 @@ def footprint_is_dynamic(model_storage, ignore_file_type, requested=False):
     """Whether the model's footprint is dynamic: the format the footprint reader finds in the model data.
 
     ``requested`` is the deprecated ``dynamic_footprint`` option, which decides nothing: it is only
-    warned about when set on a model whose footprint is not dynamic.
+    warned about.
     """
     dynamic = Footprint.get_footprint_class(model_storage, set(ignore_file_type)) is FootprintParquetDynamic
-    if requested and not dynamic:
-        logger.warning("dynamic_footprint is set but the model's footprint is not dynamic: the option is deprecated "
-                       "and ignored, the footprint format decides")
+    if requested:
+        logger.warning("dynamic_footprint is deprecated and ignored: the footprint format in the model data decides, "
+                       f"and this model's footprint is {'' if dynamic else 'not '}dynamic")
     return dynamic
 
 

@@ -668,6 +668,12 @@ def test_default_section_merge_is_left_to_the_kernels(tmp_path):
                    fifo_tmp_dir=False) == default_script
 
 
+def test_the_deprecated_dynamic_footprint_option_changes_no_script(tmp_path):
+    """Whether a footprint is dynamic is read from the model data, so the option writes no flag."""
+    assert _script(tmp_path, gulmc=True, dynamic_footprint=True, fifo_tmp_dir=False) == \
+        _script(tmp_path, gulmc=True, fifo_tmp_dir=False)
+
+
 def test_gulmc_accepts_the_section_merge_flag():
     parser = importlib.import_module('oasislmf.pytools.gulmc.cli').parser
     assert parser.parse_args(['--section-merge', 'sum']).section_merge == 'sum'
