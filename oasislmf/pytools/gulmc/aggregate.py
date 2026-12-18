@@ -50,8 +50,9 @@ def read_aggregate_vulnerability(storage: BaseStorage, ignore_file_type=set()):
             aggregate_vulnerability = np.loadtxt(f, dtype=aggregatevulnerability_dtype, delimiter=",", skiprows=1, ndmin=1)
 
     else:
+        # optional: most models have no aggregate vulnerabilities
         aggregate_vulnerability = None
-        logger.warning(
+        logger.debug(
             f"Aggregate vulnerability table not found at {storage.get_storage_url('', encode_params=False)[0]}. Continuing without aggregate vulnerability definitions.")
 
     return aggregate_vulnerability
@@ -80,8 +81,9 @@ def read_vulnerability_weights(storage: BaseStorage, ignore_file_type=set()):
             aggregate_weights = np.loadtxt(f, dtype=vulnerability_weight_dtype, delimiter=",", skiprows=1, ndmin=1)
 
     else:
+        # optional on its own: callers check it against the aggregate vulnerability table
         aggregate_weights = None
-        logger.warning(
+        logger.debug(
             f"Vulnerability weights not found at {storage.get_storage_url('', encode_params=False)[0]}. Continuing without vulnerability weights definitions.")
 
     return aggregate_weights

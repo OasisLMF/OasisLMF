@@ -2,6 +2,7 @@
 This file tests gulmc functionality
 """
 import filecmp
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -680,3 +681,21 @@ def test_dynamic_footprint_structures_load_no_sections_unless_saved(tmp_path, fo
 
     create_gulmc_structure(str(tmp_path / 'run'), set(), [], True, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
     assert footprint_reads
+
+
+@pytest.mark.parametrize("weights", [False, True], ids=["no-aggregate-files", "weights-only"])
+def test_aggregate_vulnerability_files_are_optional(tmp_path, caplog, weights):
+    """A model without aggregate vulnerabilities logs no warning, unless it has weights that nothing uses."""
+    from oasislmf.pytools.gulmc.structure import build_structures
+
+    run_dir = tmp_path / 'run'
+    shutil.copytree(TESTS_ASSETS_DIR.joinpath("test_adjustments_1"), run_dir)
+    if weights:
+        run_dir.joinpath('static', 'weights.csv').write_text('areaperil_id,vulnerability_id,weight\n54,2,1.0\n')
+    with caplog.at_level(logging.WARNING):
+        build_structures(str(run_dir), set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    if weights:
+        assert len(warnings) == 1 and 'without an aggregate vulnerability table' in warnings[0], warnings
+    else:
+        assert warnings == []

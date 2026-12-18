@@ -592,6 +592,14 @@ def test_aggregate_vulnerability(tmp_path, aggregate, weights, errors, warnings)
     assert 'items.vulnerability_exists' in report.passed
 
 
+def test_vulnerability_weights_without_aggregate_vulnerability(tmp_path):
+    model = default_model()
+    model['weights'] = [(10, 1, 1.)]
+    report = run_check(tmp_path, model)
+    assert 'aggregate_vulnerability.weights_unused' in checks(report, 'WARNING')
+    assert not checks(report, 'ERROR'), report.format()
+
+
 @pytest.mark.parametrize('lossfactors, amplifications, expected', [
     ([(1, 1, 1.1), (2, 1, 1.2)], [(1, 1), (2, 2)], ('WARNING', 'amplifications.lossfactors')),
     ([(1, 1, 1.1)], None, ('ERROR', 'amplifications.exists')),

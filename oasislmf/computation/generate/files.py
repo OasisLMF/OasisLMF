@@ -396,10 +396,6 @@ class GenerateFiles(ComputationStep):
             )
         del keys_errors_df
 
-        # Columns from loc file to assign group_id
-        model_damage_group_fields = []
-        model_hazard_group_fields = []
-
         # If analysis settings file contains correlation settings, they will overwrite the ones in model settings
         correlations_analysis_settings = self.settings.get('model_settings', {}).get('correlation_settings', None)
 
@@ -407,14 +403,11 @@ class GenerateFiles(ComputationStep):
         if correlations_analysis_settings is not None:
             model_settings['correlation_settings'] = correlations_analysis_settings
         correlations = establish_correlations(model_settings=model_settings)
-        try:
-            model_damage_group_fields = model_settings["data_settings"].get("damage_group_fields")
-        except (KeyError, AttributeError, OasisException) as e:
-            self.logger.warning(f'WARNING: Failed to load "damage_group_fields", file: {self.model_settings_json}, error: {e}')
-        try:
-            model_hazard_group_fields = model_settings["data_settings"].get("hazard_group_fields")
-        except (KeyError, AttributeError, OasisException) as e:
-            self.logger.warning(f'WARNING: Failed to load "hazard_group_fields", file: {self.model_settings_json}, error: {e}')
+        # data_settings and its group fields are optional: without them the default group columns
+        # apply. The settings schema has already checked that data_settings is an object.
+        data_settings = model_settings.get("data_settings") or {}
+        model_damage_group_fields = data_settings.get("damage_group_fields")
+        model_hazard_group_fields = data_settings.get("hazard_group_fields")
 
         # The model settings' group columns apply unless the parameter was set to something other
         # than its default. Compared against the default rather than checked for presence in

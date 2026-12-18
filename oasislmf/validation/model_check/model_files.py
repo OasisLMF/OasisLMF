@@ -504,6 +504,9 @@ def check_aggregate_vulnerability(report, model_storage, vuln_available_ids, use
     agg = read_aggregate_vulnerability(model_storage)
     weights = read_vulnerability_weights(model_storage)
     if agg is None:
+        if weights is not None:
+            report.warning('aggregate_vulnerability.weights_unused',
+                           'weights.bin/csv is present without aggregate_vulnerability, so gulmc ignores it')
         return {}
     if weights is None:
         report.error('aggregate_vulnerability.weights', 'aggregate_vulnerability is present but weights.bin/csv is missing (gulmc raises)')
