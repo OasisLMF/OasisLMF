@@ -70,11 +70,11 @@ def prepare_run_directory(
         <run_directory>
         |-- fifo/
         |-- input/
-        |   `-- csv/
+        |   |-- csv/
+        |   `-- analysis_settings.json
         |-- output/
         |-- static/
         |-- work/
-        |-- analysis_settings.json
         `-- run_kernel.sh
 
     where the direct GUL and/or FM input files exist in the ``input/csv``

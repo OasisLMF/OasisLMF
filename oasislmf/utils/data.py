@@ -998,6 +998,25 @@ def validate_vuln_csv_contents(file_path):
         return False
 
 
+def get_run_analysis_settings_fp(run_dir):
+    """Find the analysis settings file of a model run directory.
+
+    The run directory keeps its copy in ``input/``. Older run directories kept it in the
+    run directory itself, which is checked second so they still work.
+
+    Args:
+        run_dir (str): path to the model run directory
+
+    Returns:
+        str: the path of the analysis settings file, or None if the run directory has none
+    """
+    for settings_fp in (os.path.join(run_dir, 'input', 'analysis_settings.json'),
+                        os.path.join(run_dir, 'analysis_settings.json')):
+        if os.path.exists(settings_fp):
+            return settings_fp
+    return None
+
+
 def validate_vulnerability_replacements(analysis_settings_json):
     """Validate vulnerability replacements in analysis settings file.
     If vulnerability replacements are specified as a file path, check that the file exists.

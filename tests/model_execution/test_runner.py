@@ -251,7 +251,7 @@ class TestCustomGulcalcCommand(TestCase):
                     process_id=2, max_process_id=8, gul_alloc_rule=0, stderr_guard=False)
 
     def _assert_command(self, get_cmd):
-        binary_cmd = f"my_gulcalc -e 2 8 -a {os.path.abspath('analysis_settings.json')} -p input"
+        binary_cmd = f"my_gulcalc -e 2 8 -a {os.path.abspath(os.path.join('input', 'analysis_settings.json'))} -p input"
         self.assertEqual(get_cmd(**self._args(self.ITEM_OUTPUT)), binary_cmd + self.ITEM_OUTPUT)
         self.assertEqual(get_cmd(**self._args('')), binary_cmd)
 
@@ -532,7 +532,7 @@ class TestRunCustomGulcalcCommand(TestCase):
     def test_custom_gulcalc_builds_its_own_command(self):
         getmodel_cmd = self._getmodel_cmd_passed_to_genbash(executables=['fake_gulcalc'], custom_gulcalc_cmd='fake_gulcalc')
 
-        binary_cmd = 'fake_gulcalc -e 2 4 -a {} -p input'.format(os.path.abspath('analysis_settings.json'))
+        binary_cmd = 'fake_gulcalc -e 2 4 -a {} -p input'.format(os.path.abspath(os.path.join('input', 'analysis_settings.json')))
         self.assertEqual(self._build(getmodel_cmd), binary_cmd + ' | tee fifo/gul_P2')
         self.assertEqual(self._build(getmodel_cmd, item_output=''), binary_cmd)
         self.assertTrue(self._build(getmodel_cmd, stderr_guard=True).endswith(') 2>> log/gul_stderror.err'))

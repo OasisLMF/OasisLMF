@@ -352,17 +352,22 @@ def test_alloc_rule_value(test_model: Tuple[str, str],
         file_out.unlink()
 
 
+@pytest.mark.parametrize("settings_dir", ["input", "."], ids=["settings-in-input", "settings-in-run-dir"])
 @pytest.mark.parametrize("test_model", [("test_adjustments_1", TESTS_ASSETS_DIR.joinpath("test_adjustments_1"))], ids=lambda x: x[0])
-def test_adjustments(test_model: Tuple[str, str]):
+def test_adjustments(test_model: Tuple[str, str], settings_dir):
     """Test gulmc to check that the adjustments are applied correctly.
+
+    A run directory keeps its analysis settings in input/, older ones kept them in the run directory itself.
     """
     _, test_model_dir_str = test_model
     test_model_dir = Path(test_model_dir_str)
     with TemporaryDirectory() as tmp_result_dir_str:
         tmp_result_dir = Path(tmp_result_dir_str).joinpath("assets")
 
-        # link to test model data and expected results (copy would be too slow)
-        os.symlink(test_model_dir, tmp_result_dir, target_is_directory=True)
+        # the model is small: copy it so the analysis settings can be moved
+        shutil.copytree(test_model_dir, tmp_result_dir)
+        shutil.move(tmp_result_dir.joinpath('analysis_settings.json'),
+                    tmp_result_dir.joinpath(settings_dir, 'analysis_settings.json'))
 
         # run gulmc
         file_out = tmp_result_dir.joinpath('tmp.bin')

@@ -11,6 +11,7 @@ from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
 from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
+                   custom_gulcalc_analysis_settings_fp,
                    create_bash_outputs, genbash, has_platform_progress)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
@@ -242,7 +243,7 @@ def run(analysis_settings,
                     custom_gulcalc_cmd,
                     process_id,
                     max_process_id,
-                    os.path.abspath("analysis_settings.json"),
+                    custom_gulcalc_analysis_settings_fp(),
                     "input")
                 cmd = '{}{}'.format(cmd, item_output)
                 if stderr_guard:
