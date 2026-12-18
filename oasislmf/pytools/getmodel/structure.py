@@ -85,22 +85,22 @@ def build_structures(run_dir, ignore_file_type, peril_filter,
     if os.path.exists(os.path.join(input_path, 'keys.csv')):
         keys_df = pd.read_csv(os.path.join(input_path, 'keys.csv'), dtype=Keys)
         if peril_filter:
-            valid_area_peril_id = unique_sorted(
+            valid_areaperil_id = unique_sorted(
                 keys_df.loc[keys_df['PerilID'].isin(peril_filter), 'AreaPerilID'])
             logger.debug(
                 f'Peril specific run: ({peril_filter}), '
-                f'{len(valid_area_peril_id)} AreaPerilID included out of {len(keys_df)}')
+                f'{len(valid_areaperil_id)} AreaPerilID included out of {len(keys_df)}')
         else:
-            valid_area_peril_id = keys_df['AreaPerilID']
+            valid_areaperil_id = keys_df['AreaPerilID']
     else:
-        valid_area_peril_id = None
+        valid_areaperil_id = None
 
     # --- items -----------------------------------------------------------------
     logger.debug('import items')
     vuln_map, vuln_map_keys, areaperil_id_ind, areaperil_to_vulns_idx_array, \
         areaperil_to_vulns, unique_areaperil_ids, blended_cdfs = get_items(
             input_path, ignore_file_type,
-            valid_area_peril_id if peril_filter else None, model_storage)
+            valid_areaperil_id if peril_filter else None, model_storage)
 
     # --- footprint (temporary open to get num_intensity_bins) ------------------
     logger.debug('import footprint (header only)')

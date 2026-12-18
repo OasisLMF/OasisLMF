@@ -205,7 +205,7 @@ def convert_bin_to_parquet_chunk(static_path, chunk_size, **kwargs) -> None:
 
         with open(f'{static_path}/footprint_parquet_meta.json', 'w') as outfile:
             json.dump(meta_data, outfile)
-    print(f"event area_peril_id density is {density[0]}")
+    print(f"event areaperil_id density is {density[0]}")
 
 
 default_chunk_size = 1024 * 1024 * 8

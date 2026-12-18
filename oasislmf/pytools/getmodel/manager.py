@@ -178,13 +178,13 @@ def load_items(items):
     return vuln_table, vuln_map_keys, unique_areaperil_ids, areaperil_to_vulns_idx_array, areaperil_to_vulns
 
 
-def get_items(input_path, ignore_file_type=set(), valid_area_peril_id=None, model_storage=None):
+def get_items(input_path, ignore_file_type=set(), valid_areaperil_id=None, model_storage=None):
     """Loads the items from the items file.
 
     Args:
         input_path (str): the path pointing to the file
         ignore_file_type (set(str)): file extension to ignore when loading
-        valid_area_peril_id (np.ndarray): array of area_peril_id to include (if None, all are included)
+        valid_areaperil_id (np.ndarray): array of areaperil_id to include (if None, all are included)
         model_storage (BaseStorage, optional): the model data, to read the rows of the blended areaperil
             table these items read. None reads no blend table.
 
@@ -204,8 +204,8 @@ def get_items(input_path, ignore_file_type=set(), valid_area_peril_id=None, mode
     else:
         raise FileNotFoundError(f'items file not found at {input_path}')
 
-    if valid_area_peril_id is not None:
-        items = items[isin_sorted(items['areaperil_id'], valid_area_peril_id)]
+    if valid_areaperil_id is not None:
+        items = items[isin_sorted(items['areaperil_id'], valid_areaperil_id)]
 
     # a blended item gets the mixture of its areaperils' cdfs, so their pairs are computed too
     blend = None if model_storage is None else read_blended_areaperil(

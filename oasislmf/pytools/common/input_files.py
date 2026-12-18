@@ -48,7 +48,7 @@ KEYS_DTYPE = np.dtype([('LocID', np.int32), ('PerilID', 'U3'), ('CoverageTypeID'
                        ('AreaPerilID', areaperil_int), ('VulnerabilityID', np.int32)])
 
 
-def filter_area_peril_id(keys_tb, peril_filter):
+def filter_areaperil_id(keys_tb, peril_filter):
     """Select the area perils a peril specific run covers.
 
     Args:

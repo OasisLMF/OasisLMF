@@ -13,7 +13,7 @@ import os
 import numpy as np
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.data import building_count_dtype, correlations_dtype, isin_sorted, load_as_ndarray, oasis_float, unique_sorted
-from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverage_buildings, read_coverages, read_correlations
+from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_areaperil_id, read_coverage_buildings, read_coverages, read_correlations
 from oasislmf.pytools.getmodel.manager import get_damage_bins
 from oasislmf.pytools.gul.common import coverage_type
 from oasislmf.utils.exceptions import OasisException
@@ -152,17 +152,17 @@ def build_structures(run_dir, ignore_file_type, peril_filter):
     logger.debug('import items')
     if peril_filter:
         keys_tb = load_as_ndarray(input_path, 'keys', KEYS_DTYPE)
-        valid_area_peril_id = filter_area_peril_id(keys_tb, peril_filter)
+        valid_areaperil_id = filter_areaperil_id(keys_tb, peril_filter)
         logger.debug(
             f'Peril specific run: ({peril_filter}), '
-            f'{len(valid_area_peril_id)} AreaPerilID included out of {len(keys_tb)}')
+            f'{len(valid_areaperil_id)} AreaPerilID included out of {len(keys_tb)}')
     else:
-        valid_area_peril_id = None
+        valid_areaperil_id = None
 
     items = gul_get_items(input_path, ignore_file_type)
     items = np.sort(items, order=['areaperil_id', 'vulnerability_id'])
-    if valid_area_peril_id is not None:
-        items = items[isin_sorted(items['areaperil_id'], valid_area_peril_id)]
+    if valid_areaperil_id is not None:
+        items = items[isin_sorted(items['areaperil_id'], valid_areaperil_id)]
 
     # --- item map (hashmap + jagged array) -------------------------------------
     logger.debug('generate item map')

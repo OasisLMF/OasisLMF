@@ -26,7 +26,7 @@ from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import build as id_index_build
 from oasislmf.pytools.common.blended_areaperil import build_blended_areaperils, read_blended_areaperil
 from oasislmf.pytools.common.damage_cdf import build_cdf_table, check_zero_loss_bin
-from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_area_peril_id, read_coverages, read_correlations
+from oasislmf.pytools.common.input_files import KEYS_DTYPE, filter_areaperil_id, read_coverages, read_correlations
 from oasislmf.pytools.gul.structure import coverage_building_counts
 from oasislmf.pytools.getmodel.footprint import Footprint, FootprintParquetDynamic
 from oasislmf.pytools.getmodel.manager import (
@@ -601,7 +601,7 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
     if os.path.exists(os.path.join(input_path, 'keys.csv')) or os.path.exists(os.path.join(input_path, 'keys.bin')):
         keys_tb = load_as_ndarray(input_path, 'keys', KEYS_DTYPE)
         if peril_filter:
-            valid_areaperil_id = filter_area_peril_id(keys_tb, peril_filter)
+            valid_areaperil_id = filter_areaperil_id(keys_tb, peril_filter)
             logger.debug(
                 f'Peril specific run: ({peril_filter}), {len(valid_areaperil_id)} AreaPerilID included out of {len(keys_tb)}')
         else:

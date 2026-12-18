@@ -304,7 +304,7 @@ def _gul_inputs_for_keys(keys_rows):
     loc 2: both insured. loc 3: both insured (used to test per-location ap_id activation).
 
     Args:
-        keys_rows (list[dict]): keys with loc_id, coverage_type_id, area_peril_id.
+        keys_rows (list[dict]): keys with loc_id, coverage_type_id, areaperil_id.
 
     Returns:
         pd.DataFrame: gul_inputs_df with a coverage_dependency_settings of {source 1 -> dep 3}.
