@@ -121,7 +121,7 @@ Each peril samples its own hazard and damage, as for any location. What blending
 
 ### 1. The blended areaperil file
 
-`blended_areaperil_id.csv` (or `.bin`), beside the footprint. One row per position of a blended
+`blended_areaperils.csv` (or `.bin`), beside the footprint. One row per position of a blended
 areaperil:
 
 ```text
@@ -154,8 +154,8 @@ With integer or equal weights, write the part of the area that is not at risk as
 To convert:
 
 ```bash
-csvtobin blended_areaperil -i blended_areaperil_id.csv -o blended_areaperil_id.bin
-bintocsv blended_areaperil -i blended_areaperil_id.bin -o blended_areaperil_id.csv
+csvtobin blended_areaperil -i blended_areaperils.csv -o blended_areaperils.bin
+bintocsv blended_areaperil -i blended_areaperils.bin -o blended_areaperils.csv
 ```
 
 The run stops with the ids at fault if a scheme's blended areaperils list different positions or

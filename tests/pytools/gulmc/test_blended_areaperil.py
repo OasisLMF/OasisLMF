@@ -92,7 +92,7 @@ def write_model(dst, items, blend=None, dependent_to_source=None, location_ids=N
     write_correlations(run_dir / 'input', items['item_id'].to_numpy(), 0.,
                        source_item_id=[dependent_to_source.get(i, 0) for i in items['item_id']])
     if blend is not None:
-        pd.concat(blend if isinstance(blend, list) else [blend]).to_csv(run_dir / 'static' / 'blended_areaperil_id.csv', index=False)
+        pd.concat(blend if isinstance(blend, list) else [blend]).to_csv(run_dir / 'static' / 'blended_areaperils.csv', index=False)
     return run_dir
 
 
@@ -556,8 +556,8 @@ def test_binary_and_csv_tables_give_the_same_losses(tmp_path):
     from_csv = write_model(tmp_path / 'csv', THREE_LOCATIONS, blend)
     from_bin = write_model(tmp_path / 'bin', THREE_LOCATIONS, blend)
     static = from_bin / 'static'
-    csvtobin(static / 'blended_areaperil_id.csv', static / 'blended_areaperil_id.bin', 'blended_areaperil')
-    (static / 'blended_areaperil_id.csv').unlink()
+    csvtobin(static / 'blended_areaperils.csv', static / 'blended_areaperils.bin', 'blended_areaperil')
+    (static / 'blended_areaperils.csv').unlink()
     pd.testing.assert_series_equal(gul_losses(from_csv), gul_losses(from_bin))
 
 
@@ -851,7 +851,7 @@ def test_gulpy_is_unchanged_for_a_model_without_blending(tmp_path):
 
 def check_table(text):
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / 'blended_areaperil_id.csv'
+        path = Path(tmp) / 'blended_areaperils.csv'
         path.write_text(text)
         with open(path) as f:
             return validate(read_csv(f))

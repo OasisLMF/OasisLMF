@@ -6,7 +6,7 @@ for each position, the real cell that covers it for this peril. Every blended id
 names the same scheme, so a position chosen once per building and sample is read consistently by
 all its perils and coverage types.
 
-The table is model data, ``blended_areaperil_id.bin`` or ``.csv`` beside the footprint, with one
+The table is model data, ``blended_areaperils.bin`` or ``.csv`` beside the footprint, with one
 row per (blended id, position)::
 
     blended_areaperil_id, placement_scheme_id, placement_id, [weight], areaperil_id
@@ -71,7 +71,7 @@ from oasislmf.utils.exceptions import OasisException
 
 logger = logging.getLogger(__name__)
 
-BLENDED_AREAPERIL_FILE = 'blended_areaperil_id'
+BLENDED_AREAPERIL_FILE = 'blended_areaperils'
 
 WEIGHT_EQUAL = 0
 WEIGHT_COUNT = 1
