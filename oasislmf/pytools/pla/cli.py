@@ -49,12 +49,10 @@ def main():
     logger.setLevel(logging_level)
 
     if kwargs['secondary_factor'] < 0.0 or kwargs['secondary_factor'] > 1.0:
-        logger.error(f'Secondary factor {kwargs["secondary_factor"]} must lie within range [0, 1]')
-        SystemExit(1)
+        parser.error(f'Secondary factor {kwargs["secondary_factor"]} must lie within range [0, 1]')
 
     if kwargs['uniform_factor'] < 0.0:
-        logger.error(f'Uniform factor {kwargs["uniform_factor"]} must be positive value')
-        SystemExit(1)
+        parser.error(f'Uniform factor {kwargs["uniform_factor"]} must be positive value')
 
     if kwargs['secondary_factor'] < 1.0 and kwargs['uniform_factor'] > 0.0:
         logger.warning('Relative secondary and uniform factors are incompatible')
