@@ -287,17 +287,20 @@ def process_group_id_cols(group_id_cols, exposure_df_columns, has_correlation_gr
         has_correlation_groups: (bool) if set to True means that we are hashing with correlations in mind therefore the
                              "peril_correlation_group" column is added
 
-    Returns: (List[str]) the filtered columns
+    Returns: (List[str]) the filtered columns, as a new list; ``group_id_cols`` is not modified
     """
+    valid_cols = list(exposure_df_columns) + VALID_OASIS_GROUP_COLS
+    filtered_cols = []
     for col in group_id_cols:
-        if col not in list(exposure_df_columns) + VALID_OASIS_GROUP_COLS:
+        if col in valid_cols:
+            filtered_cols.append(col)
+        else:
             warnings.warn('Column {} not found in loc file, or a valid internal oasis column'.format(col))
-            group_id_cols.remove(col)
 
-    if PERIL_CORRELATION_GROUP_COL not in group_id_cols and has_correlation_groups is True:
-        group_id_cols.append(PERIL_CORRELATION_GROUP_COL)
+    if PERIL_CORRELATION_GROUP_COL not in filtered_cols and has_correlation_groups is True:
+        filtered_cols.append(PERIL_CORRELATION_GROUP_COL)
 
-    return group_id_cols
+    return filtered_cols
 
 
 BUILDING_LEVEL_GROUP_COLS = ('building_id', 'risk_id')
