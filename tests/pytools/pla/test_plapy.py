@@ -19,6 +19,7 @@ from oasislmf.pytools.common.event_stream import (stream_info_to_bytes, FM_STREA
                                                   mv_write_item_header, mv_write_sidx_loss,
                                                   CHANCE_OF_LOSS_IDX, decode_building, decode_local_sidx)
 
+from oasislmf.pytools.pla.cli import main
 from oasislmf.pytools.pla.manager import run
 from tests.pytools.utils import packed_gul_stream, read_gul_stream
 
@@ -333,3 +334,30 @@ def test_a_packed_item_is_amplified_whole(tmp_path, uniform_factor):
     assert sum(chance_of_loss) > 0 and decode_building(before['sidx'].min(), sample_size) == n_buildings
     factor = np.where(chance_of_loss, 1.0, uniform_factor or 1 + before['event_id'] / 100)
     np.testing.assert_allclose(after['loss'], before['loss'] * factor, rtol=1e-5)
+
+
+@pytest.mark.parametrize('flags, secondary_factor, uniform_factor', [
+    ([], 1.0, 0.0),
+    (['-f', '0'], 0.0, 0.0),
+    (['-f', '0.5'], 0.5, 0.0),
+    (['-F', '1.25'], 1.0, 1.25),
+], ids=['defaults', 'secondary_factor_0', 'secondary_factor_0.5', 'uniform_factor'])
+def test_command_line_runs_with_valid_factors(monkeypatch, flags, secondary_factor, uniform_factor):
+    """Factors in their valid ranges are passed on to the run."""
+    monkeypatch.setattr('sys.argv', ['plapy', *flags])
+    with patch('oasislmf.pytools.pla.cli.manager.run') as run_pla:
+        main()
+    run_pla.assert_called_once()
+    assert run_pla.call_args.kwargs['secondary_factor'] == secondary_factor
+    assert run_pla.call_args.kwargs['uniform_factor'] == uniform_factor
+
+
+@pytest.mark.parametrize('flags', [['-f', '-0.5'], ['-f', '1.5'], ['-F', '-1']],
+                         ids=['secondary_factor_below_0', 'secondary_factor_above_1', 'negative_uniform_factor'])
+def test_command_line_exits_on_invalid_factor(monkeypatch, flags):
+    """An invalid factor stops plapy with a non-zero exit before anything is run."""
+    monkeypatch.setattr('sys.argv', ['plapy', *flags])
+    with patch('oasislmf.pytools.pla.cli.manager.run') as run_pla, pytest.raises(SystemExit) as e:
+        main()
+    assert e.value.code not in (0, None)
+    run_pla.assert_not_called()
