@@ -158,7 +158,7 @@ def redirect_logging(exec_name, log_dir='./log'):
     return inner
 
 
-def assert_allclose(x, y, rtol=1e-10, atol=1e-8, x_name="x", y_name="y"):
+def assert_allclose(x, y, rtol=1e-10, atol=1e-8, x_name="x", y_name="y", equal_nan=False):
     """Drop in replacement for `numpy.testing.assert_allclose` that also shows
     the nonmatching elements in a nice human-readable format.
 
@@ -169,6 +169,7 @@ def assert_allclose(x, y, rtol=1e-10, atol=1e-8, x_name="x", y_name="y"):
         atol (float, optional): absolute tolerance. Defaults to 1e-8.
         x_name (str, optional): header to print for x if x and y do not match. Defaults to "x".
         y_name (str, optional): header to print for y if x and y do not match. Defaults to "y".
+        equal_nan (bool, optional): treat NaNs in the same position of non-scalar inputs as equal. Defaults to False.
 
     Raises:
         AssertionError: if x and y shapes do not match.
@@ -180,7 +181,7 @@ def assert_allclose(x, y, rtol=1e-10, atol=1e-8, x_name="x", y_name="y"):
     if x.shape != y.shape:
         raise AssertionError("Shape mismatch: %s vs %s" % (str(x.shape), str(y.shape)))
 
-    d = ~np.isclose(x, y, rtol, atol)
+    d = ~np.isclose(x, y, rtol, atol, equal_nan=equal_nan)
 
     if np.any(d):
         miss = np.where(d)[0]
