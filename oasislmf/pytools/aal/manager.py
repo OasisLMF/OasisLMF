@@ -15,7 +15,7 @@ from oasislmf.pytools.common.data import (MEAN_TYPE_ANALYTICAL, MEAN_TYPE_SAMPLE
 from oasislmf.pytools.common.event_stream import (MEAN_IDX, MAX_LOSS_IDX, NUMBER_OF_AFFECTED_RISK_IDX, SUMMARY_STREAM_ID,
                                                   init_streams_in, mv_read)
 from oasislmf.pytools.common.input_files import occ_get, read_occurrence, read_periods
-from oasislmf.pytools.common.parquet import BufferedParquetWriter
+from oasislmf.pytools.common.output_files import open_output_files
 from oasislmf.pytools.common.utils.nb_heapq import heap_pop, heap_push, init_heap
 from oasislmf.pytools.utils import redirect_logging
 
@@ -1005,8 +1005,12 @@ def run(
             file_data["occ_csr"],
             stack
         )
+        open_output_files(outmap, stack, output_binary, output_parquet, noheader)
+
         if max_summary_id == 0:
+            # No losses: leave the requested files empty (csv header only), so later steps can read them
             return
+
         # aal vec are Indexed on summary_id - 1
         num_subsets = get_num_subsets(outmap["alct"]["compute"], sample_size, max_summary_id)
         vecs_sample_aal = np.zeros(num_subsets * max_summary_id, dtype=_AAL_REC_PERIOD_DTYPE)
@@ -1025,29 +1029,6 @@ def run(
             vecs_sample_aal,
             vec_used_summary_id,
         )
-
-        # Initialise output files AAL
-        if output_binary:
-            for out_type in outmap:
-                if not outmap[out_type]["compute"]:
-                    continue
-                out_file = stack.enter_context(open(outmap[out_type]["file_path"], 'wb'))
-                outmap[out_type]["file"] = out_file
-        elif output_parquet:
-            for out_type in outmap:
-                if not outmap[out_type]["compute"]:
-                    continue
-                dtype = outmap[out_type]["dtype"]
-                outmap[out_type]["file"] = stack.enter_context(BufferedParquetWriter(outmap[out_type]["file_path"], dtype))
-        else:
-            for out_type in outmap:
-                if not outmap[out_type]["compute"]:
-                    continue
-                out_file = stack.enter_context(open(outmap[out_type]["file_path"], 'w'))
-                if not noheader:
-                    csv_headers = ','.join(outmap[out_type]["headers"])
-                    out_file.write(csv_headers + '\n')
-                outmap[out_type]["file"] = out_file
 
         def write_output(data, out_type):
             if output_binary:

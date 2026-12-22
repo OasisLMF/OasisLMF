@@ -175,3 +175,15 @@ def read_summary_stream(path):
             pos += 2
         pos += 2
     return pd.DataFrame(rows, columns=['event_id', 'summary_id', 'exposure_value', 'sidx', 'loss'])
+
+
+def assert_empty_output(path, out_ext, dtype):
+    """Assert an output file has no rows: csv with the header only, empty bin, or parquet with the columns only"""
+    if out_ext == "csv":
+        assert Path(path).read_text() == ",".join(dtype.names) + "\n"
+    elif out_ext == "bin":
+        assert Path(path).stat().st_size == 0
+    else:
+        df = pd.read_parquet(path)
+        assert df.empty
+        assert list(df.columns) == list(dtype.names)
