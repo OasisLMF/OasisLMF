@@ -69,7 +69,8 @@ from ..utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES,
                               KERNEL_N_FM_PER_LB, KERNEL_N_GUL_PER_LB,
                               KERNEL_ALLOC_GUL_DEFAULT,
                               KERNEL_ALLOC_IL_DEFAULT, KERNEL_ALLOC_RI_DEFAULT,
-                              SERVER_DEFAULT_IP, SERVER_DEFAULT_PORT)
+                              RUN_ANALYSIS_SETTINGS_FP, SERVER_DEFAULT_IP,
+                              SERVER_DEFAULT_PORT)
 from ..utils.exceptions import OasisException
 from ..pytools.getmodel.common import SECTION_MERGE_DEFAULT
 from ..utils.ping import platform_progress_configured
@@ -1952,7 +1953,7 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
                 custom_gulcalc_cmd,
                 process_id,
                 max_process_id,
-                os.path.abspath("analysis_settings.json"),
+                os.path.abspath(RUN_ANALYSIS_SETTINGS_FP),
                 "input")
             cmd = '{}{}'.format(cmd, item_output)
             if stderr_guard:

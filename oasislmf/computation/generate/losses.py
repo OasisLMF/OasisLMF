@@ -714,14 +714,14 @@ class GenerateLosses(GenerateLossesDir):
 
     The script creates a time-stamped folder in the model run directory and
     sets that as the new model run directory, copies the analysis settings
-    JSON file into the run directory and creates the following folder
+    JSON file into its ``input`` subfolder and creates the following folder
     structure
     ::
 
-        |-- analysis_settings.json
         |-- fifo
         |-- input
             |-- RI_1
+            |-- analysis_settings.json
         |-- output
         |-- ri_layers.json
         |-- run_kernel.sh

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from oasis_data_manager.filestore.backends.base import BaseStorage
 from oasislmf.utils.data import analysis_settings_loader
+from oasislmf.utils.defaults import RUN_ANALYSIS_SETTINGS_FP
 from oasislmf.pytools.common.data import (
     areaperil_int, nb_areaperil_int, nb_oasis_int, nb_oasis_float, oasis_float, oasis_int,
     aggregatevulnerability_dtype, vulnerability_weight_dtype,
@@ -203,7 +204,7 @@ def process_vulnerability_weights(areaperil_agg_vuln_idx_ja_areaperil_ids, areap
 
 
 def get_vuln_rngadj(run_dir, vuln_map, vuln_map_keys):
-    """Loads vulnerability adjustments from the analysis settings file.
+    """Loads vulnerability adjustments from the run's analysis settings (``input/analysis_settings.json``).
 
     Args:
         run_dir (str): path to the run directory (used to load the analysis settings)
@@ -214,10 +215,10 @@ def get_vuln_rngadj(run_dir, vuln_map, vuln_map_keys):
         Vulnerability adjustments array (``np.ndarray[oasis_float]``), indexed by dense
         vuln index.
     """
-    settings_path = os.path.join(run_dir, "analysis_settings.json")
+    settings_path = os.path.join(run_dir, RUN_ANALYSIS_SETTINGS_FP)
     vuln_adj = np.ones(len(vuln_map_keys), dtype=oasis_float)
     if not os.path.exists(settings_path):
-        logger.debug(f"analysis_settings.json not found in {run_dir}.")
+        logger.debug(f"{settings_path} not found.")
         return vuln_adj
     vulnerability_adjustments_field = analysis_settings_loader(settings_path).get('vulnerability_adjustments', None)
     if vulnerability_adjustments_field is not None:

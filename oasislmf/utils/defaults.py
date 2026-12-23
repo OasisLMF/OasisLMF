@@ -111,6 +111,11 @@ SUMMARY_TOP_LEVEL_COLS = ['layer_id', SOURCE_IDX['acc'], 'PolNumber']
 # Path for storing static data/metadata files used in the package
 STATIC_DATA_FP = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)), '_data')
 
+# The user's analysis settings as given, relative to a run directory: copied in by
+# prepare_run_directory, passed to a custom gulcalc with -a, and read by gulmc and getmodel for
+# vulnerability_adjustments. output/analysis_settings.json is the processed copy.
+RUN_ANALYSIS_SETTINGS_FP = os.path.join('input', 'analysis_settings.json')
+
 
 # Default profiles that describe the financial terms in the OED acc. and loc.
 # (exposure) files, as well as how aggregation of FM input items is performed
