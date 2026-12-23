@@ -18,6 +18,7 @@ from oasislmf.pytools.converters.data import TOOL_INFO
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
 from oasislmf.computation.run.check import CheckModel
 from oasislmf.lookup.builtin import write_sorted_lookup
+from oasislmf.pytools.common.input_files import KEYS_DTYPE
 from oasislmf.pytools.common.data import damagebin_dtype, items_dtype, occurrence_dtype, oasis_float, vulnerability_dtype
 from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype, FootprintHeader
 from oasislmf.pytools.getmodel.manager import VulnerabilityIndex_dtype
@@ -1193,6 +1194,18 @@ def test_peril_filter_the_run_ignores_keeps_every_item(tmp_path, run):
         report = check_written_run_dir(tmp_path, peril_filter=['WTC'], custom_gulcalc='supplier_model_gulcalc')
         finding = next(f for f in report.findings if f.check == 'items.peril_filter')
         assert finding.level == 'INFO' and 'every item is checked' in finding.message
+
+
+def test_peril_filter_with_binary_keys_is_applied_as_gulmc_applies_it(tmp_path):
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'ORF', 1, 30, 9)]
+    write_run_dir(tmp_path, model)
+    np.array(model['keys'], dtype=KEYS_DTYPE).tofile(tmp_path / 'input' / 'keys.bin')
+    os.remove(tmp_path / 'input' / 'keys.csv')
+    report = check_written_run_dir(tmp_path, peril_filter=['WTC'])
+    assert not report.errors, report.format()  # item 3, on ORF, is not run, so its missing vulnerability is not checked
+    assert 'keeps 2 of 3 items' in next(f for f in report.findings if f.check == 'items.peril_filter').message
 
 
 @pytest.mark.parametrize('supported, errors', [('WW1', set()), ('WTC', set()), ('ORF', {'settings.peril_filter'})])

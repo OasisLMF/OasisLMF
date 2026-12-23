@@ -21,7 +21,7 @@ except ImportError:
 
 from ...lookup.builtin import Lookup, load_sorted_lookup
 from ...pytools.common.data import areaperil_int, vulnerability_dtype
-from ...pytools.common.input_files import read_amplifications, read_coverages
+from ...pytools.common.input_files import KEYS_DTYPE, read_amplifications, read_coverages
 from ...pytools.gulmc.items import read_items
 from ...utils.status import OASIS_KEYS_STATUS
 from .report import INFO, WARNING
@@ -34,8 +34,13 @@ MERGE_STEP_PARAMS = {name: param.default for name, param in inspect.signature(Lo
 EXPECTED_KEYS_STATUSES = (OASIS_KEYS_STATUS['notmodelled']['id'], OASIS_KEYS_STATUS['notatrisk']['id'])
 
 
+def _read_keys_bin(path):
+    return pd.DataFrame(np.fromfile(path, dtype=KEYS_DTYPE))
+
+
 def _read_keys_file(input_dir, name):
-    for ext, reader in (('parquet', pd.read_parquet), ('csv', pd.read_csv)):
+    """Read a keys file written as parquet, csv or, as gulmc reads it, ``KEYS_DTYPE`` binary rows; None if there is none."""
+    for ext, reader in (('parquet', pd.read_parquet), ('csv', pd.read_csv), ('bin', _read_keys_bin)):
         path = os.path.join(input_dir, f'{name}.{ext}')
         if os.path.exists(path):
             return reader(path)
