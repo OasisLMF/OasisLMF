@@ -667,8 +667,9 @@ class TestGetVulns(TestCase):
                 get_vulns(LocalStorage(root_dir=run_dir, cache_dir=None), run_dir, self.vuln_map, self.vuln_map_keys,
                           self.num_intensity_bins)
 
-        with self.assertRaisesRegex(Exception, "no vulnerability rows found"):
-            vulnerability_to_parquet(os.path.join(self.temp_dir, 'empty_True'))
+        for zip_files in (False, True):
+            with self.assertRaisesRegex(Exception, "no vulnerability rows found"):
+                vulnerability_to_parquet(os.path.join(self.temp_dir, f'empty_{zip_files}'))
 
     def test_incomplete_zipped_vuln_pair(self):
         """Only one of vulnerability.bin.z / vulnerability.idx.z present names the missing file."""
@@ -684,6 +685,150 @@ class TestGetVulns(TestCase):
                           self.num_intensity_bins)
             with self.assertRaisesRegex(FileNotFoundError, msg):
                 vulnerability_to_parquet(run_dir)
+
+    def _write_indexed_vuln_pair(self, run_dir, zip_files=False):
+        """Write the setUp mock data as an indexed pair under the uncompressed names
+        vulnerability.bin + vulnerability.idx (as `csvtobin vulnerability -x` does). With
+        zip_files=True the blocks are zlib compressed but still saved under those names."""
+        os.makedirs(run_dir)
+        suffix = '.z' if zip_files else ''
+        csvtobin(
+            file_in=os.path.join(self.temp_dir, 'vulnerability.csv'),
+            file_out=os.path.join(run_dir, 'vulnerability.bin' + suffix),
+            idx_file_out=os.path.join(run_dir, 'vulnerability.idx' + suffix),
+            file_type='vulnerability',
+            max_damage_bin_idx=3,
+            no_validation=False,
+            suppress_int_bin_checks=False,
+            zip_files=zip_files
+        )
+        if zip_files:
+            os.rename(os.path.join(run_dir, 'vulnerability.bin.z'), os.path.join(run_dir, 'vulnerability.bin'))
+            os.rename(os.path.join(run_dir, 'vulnerability.idx.z'), os.path.join(run_dir, 'vulnerability.idx'))
+
+    def _assert_parquet_matches_flat_bin(self, run_dir):
+        """The parquet dataset and meta written in run_dir match those setUp converted from the
+        flat vulnerability.bin holding the same data."""
+        import json
+        actual, expected = self._read_parquet_vulns(run_dir), self._read_parquet_vulns(self.temp_dir)
+        self.assertEqual(list(actual['vulnerability_id']), list(expected['vulnerability_id']))
+        for actual_array, expected_array in zip(actual['vuln_array'], expected['vuln_array']):
+            np.testing.assert_allclose(actual_array, expected_array)
+        with open(os.path.join(run_dir, 'vulnerability_parquet_meta.json')) as f:
+            actual_meta = json.load(f)
+        with open(os.path.join(self.temp_dir, 'vulnerability_parquet_meta.json')) as f:
+            expected_meta = json.load(f)
+        self.assertEqual(actual_meta, expected_meta)
+
+    def test_vulnerability_to_parquet_reads_indexed_pair(self):
+        """An uncompressed vulnerability.bin + vulnerability.idx (csvtobin -x) holds rows without a
+        vulnerability_id, which lives in the idx. vulnerability_to_parquet ignored the idx and read
+        the bin as flat rows, misaligning every row (#2363)."""
+        run_dir = os.path.join(self.temp_dir, 'indexed')
+        self._write_indexed_vuln_pair(run_dir)
+
+        vulnerability_to_parquet(run_dir)
+
+        self._assert_parquet_matches_flat_bin(run_dir)
+
+    def test_vulnerability_to_parquet_reads_zipped_pair_under_uncompressed_names(self):
+        """get_vulns reads a compressed pair saved as vulnerability.bin + vulnerability.idx (detected
+        by a non-zero original_size in the idx); vulnerability_to_parquet must too."""
+        run_dir = os.path.join(self.temp_dir, 'zipped_plain_names')
+        self._write_indexed_vuln_pair(run_dir, zip_files=True)
+
+        vulnerability_to_parquet(run_dir)
+
+        self._assert_parquet_matches_flat_bin(run_dir)
+
+    def test_vulnerability_to_parquet_follows_idx_offsets(self):
+        """Each idx entry's rows are read from its own offset and size, not in file order: here
+        the blocks are stored in the reverse of the idx order, and are of different lengths."""
+        from oasislmf.pytools.getmodel.common import VulnerabilityIndex_dtype, VulnerabilityRow_dtype
+
+        run_dir = os.path.join(self.temp_dir, 'indexed_reversed')
+        os.makedirs(run_dir)
+        block_2 = np.array([(1, 1, 0.5), (1, 2, 0.5), (2, 1, 1.0)], dtype=VulnerabilityRow_dtype)
+        block_1 = np.array([(1, 1, 0.3), (1, 2, 0.7)], dtype=VulnerabilityRow_dtype)
+        with open(os.path.join(run_dir, 'vulnerability.bin'), 'wb') as f:
+            f.write(np.array([2], dtype='i4').tobytes())  # header: max_damage_bin_idx=2
+            f.write(block_2.tobytes())
+            f.write(block_1.tobytes())
+        np.array([
+            (1, 4 + block_2.nbytes, block_1.nbytes, 0),
+            (2, 4, block_2.nbytes, 0),
+        ], dtype=VulnerabilityIndex_dtype).tofile(os.path.join(run_dir, 'vulnerability.idx'))
+
+        vulnerability_to_parquet(run_dir)
+
+        table = self._read_parquet_vulns(run_dir)
+        self.assertEqual(list(table['vulnerability_id']), [1, 2])
+        np.testing.assert_allclose(table['vuln_array'][0], [0.3, 0.0, 0.7, 0.0])
+        np.testing.assert_allclose(table['vuln_array'][1], [0.5, 1.0, 0.5, 0.0])
+
+    def test_get_vulns_parquet_from_indexed_pair_matches_bin_idx(self):
+        """Round trip: get_vulns on the parquet converted from an indexed pair returns what
+        get_vulns returns reading that bin + idx directly."""
+        run_dir = os.path.join(self.temp_dir, 'indexed_round_trip')
+        self._write_indexed_vuln_pair(run_dir)
+        vulnerability_to_parquet(run_dir)
+
+        model_storage = LocalStorage(root_dir=run_dir, cache_dir=None)
+        results = {}
+        for file_type in ('parquet', 'bin'):
+            results[file_type] = get_vulns(model_storage, run_dir, self.vuln_map, self.vuln_map_keys,
+                                           self.num_intensity_bins, ignore_file_type={'parquet', 'bin'} - {file_type})
+
+        for vuln_array, vulns_id, num_damage_bins in results.values():
+            self.assertEqual(num_damage_bins, self.expected_outputs['num_damage_bins'])
+            for vuln_id in vulns_id:
+                actual_index = np.where(vulns_id == vuln_id)[0][0]
+                np.testing.assert_allclose(vuln_array[actual_index],
+                                           self.expected_outputs['vuln_array'][self.vuln_dict_base[vuln_id]])
+        np.testing.assert_array_equal(results['parquet'][1], results['bin'][1])
+        np.testing.assert_array_equal(results['parquet'][0], results['bin'][0])
+
+    def test_vulnerability_to_parquet_failure_leaves_no_parquet_output(self):
+        """get_vulns prefers vulnerability_dataset.parquet over the bin files, so a conversion that
+        fails part way must not leave a meta file or dataset folder behind: they would break every
+        later run on the model until deleted by hand (#2363)."""
+        bad_data = np.array([
+            (1, 1, 1, 0.5),
+            (1, 1, 4, 0.5),  # damage_bin_id=4 exceeds the header's max_damage_bin_idx=2 below
+            (2, 1, 1, 1.0),
+        ], dtype=self.mock_vuln_data.dtype)
+        run_dir = os.path.join(self.temp_dir, 'failed_conversion')
+        os.makedirs(run_dir)
+        with open(os.path.join(run_dir, 'vulnerability.bin'), 'wb') as f:
+            f.write(np.array([2], dtype='i4').tobytes())  # header: max_damage_bin_idx=2
+            f.write(bad_data.tobytes())
+
+        with self.assertRaisesRegex(Exception, "bigger that expected maximum"):
+            vulnerability_to_parquet(run_dir)
+
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
+
+    def _write_flat_vuln_bin(self, run_dir, data, max_damage_bin_idx):
+        with open(os.path.join(run_dir, 'vulnerability.bin'), 'wb') as f:
+            f.write(np.array([max_damage_bin_idx], dtype='i4').tobytes())
+            f.write(np.array(data, dtype=self.mock_vuln_data.dtype).tobytes())
+
+    def test_vulnerability_to_parquet_failure_removes_earlier_dataset(self):
+        """A conversion that fails part way removes the dataset and meta file, including those from an
+        earlier, successful conversion, so get_vulns falls back to the bin files."""
+        run_dir = os.path.join(self.temp_dir, 'failed_reconversion')
+        os.makedirs(run_dir)
+        self._write_flat_vuln_bin(run_dir, self.mock_vuln_data, max_damage_bin_idx=3)
+        vulnerability_to_parquet(run_dir)
+        self.assertTrue(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
+
+        self._write_flat_vuln_bin(run_dir, [(1, 1, 1, 0.5), (1, 1, 4, 0.5), (2, 1, 1, 1.0)], max_damage_bin_idx=2)
+        with self.assertRaisesRegex(Exception, "bigger that expected maximum"):
+            vulnerability_to_parquet(run_dir)
+
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_parquet_meta.json')))
+        self.assertFalse(os.path.exists(os.path.join(run_dir, 'vulnerability_dataset.parquet')))
 
     def tearDown(self):
         # numba leaks the arguments of a jitted function when an exception propagates into it from a jitted callee
