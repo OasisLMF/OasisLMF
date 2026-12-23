@@ -274,30 +274,46 @@ files_write_info = {
 }
 
 
-def process_group_id_cols(group_id_cols, exposure_df_columns, has_correlation_groups):
+def process_group_id_cols(group_id_cols, exposure_df_columns, has_correlation_groups, default_group_id_cols=DAMAGE_GROUP_ID_COLS):
     """Cleans out columns that are not valid oasis group columns.
 
     Valid group id columns can be either
     1. exist in the location file
     2. be listed as a useful internal col
 
+    When no column is left, because every requested column is missing or none was requested,
+    ``default_group_id_cols`` is used instead, with a warning if columns were requested. Without
+    this, correlations would leave ``peril_correlation_group`` as the only column, and every
+    location in the portfolio would share one group per peril correlation group.
+
     Args:
         group_id_cols: (List[str]) the ID columns that are going to be filtered
         exposure_df_columns: (List[str]) the columns in the exposure dataframe
         has_correlation_groups: (bool) if set to True means that we are hashing with correlations in mind therefore the
                              "peril_correlation_group" column is added
+        default_group_id_cols: (List[str]) the columns used when no requested column is valid,
+                               ``DAMAGE_GROUP_ID_COLS`` or ``HAZARD_GROUP_ID_COLS``
 
-    Returns: (List[str]) the filtered columns
+    Returns: (List[str]) the filtered columns, as a new list; ``group_id_cols`` is not modified
     """
+    valid_cols = list(exposure_df_columns) + VALID_OASIS_GROUP_COLS
+    filtered_cols = []
     for col in group_id_cols:
-        if col not in list(exposure_df_columns) + VALID_OASIS_GROUP_COLS:
+        if col in valid_cols:
+            filtered_cols.append(col)
+        else:
             warnings.warn('Column {} not found in loc file, or a valid internal oasis column'.format(col))
-            group_id_cols.remove(col)
 
-    if PERIL_CORRELATION_GROUP_COL not in group_id_cols and has_correlation_groups is True:
-        group_id_cols.append(PERIL_CORRELATION_GROUP_COL)
+    if not filtered_cols:
+        if group_id_cols:
+            warnings.warn('None of the group id columns {} is in the loc file or a valid internal oasis column, '
+                          'using the default group id columns {} instead'.format(list(group_id_cols), list(default_group_id_cols)))
+        filtered_cols = list(default_group_id_cols)
 
-    return group_id_cols
+    if PERIL_CORRELATION_GROUP_COL not in filtered_cols and has_correlation_groups is True:
+        filtered_cols.append(PERIL_CORRELATION_GROUP_COL)
+
+    return filtered_cols
 
 
 BUILDING_LEVEL_GROUP_COLS = ('building_id', 'risk_id')
