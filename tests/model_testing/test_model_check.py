@@ -151,6 +151,17 @@ def checks(report, level=None):
     return {f.check for f in report.findings if level is None or f.level == level}
 
 
+def test_report_more_counts_the_example_values_left_out():
+    report = CheckReport()
+    report.warning('items', 'items on two areaperils', [30, 40], count=18, examples_total=2)
+    report.warning('rows', 'rows', list(range(15)))
+    items, rows = report.findings
+    assert (items.count, items.more, rows.count, rows.more) == (18, 0, 15, 5)
+    text = report.format()
+    assert '    e.g. 30, 40\n' in text
+    assert text.count('+5 more') == 1 and text.count('more') == 1
+
+
 def test_clean_model_passes(tmp_path):
     report = run_check(tmp_path)
     assert not report.errors and not report.warnings, report.format()
@@ -240,6 +251,16 @@ def test_items_not_hit_by_any_event(tmp_path):
     finding = next(f for f in run_check(tmp_path, model).warnings if f.check == 'items.hit_by_events')
     assert finding.examples == [20]
     assert '66.7% of item TIV' in finding.message
+
+
+def test_items_not_hit_list_their_areaperils(tmp_path):
+    model = default_model()
+    model['items'] = model['items'] + [(3, 3, 30, 1, 3), (4, 4, 30, 1, 4)]
+    model['coverages'] = [100., 200., 300., 400.]
+    report = run_check(tmp_path, model)
+    finding = next(f for f in report.warnings if f.check == 'items.hit_by_events')
+    assert (finding.count, finding.examples, finding.more) == (2, [30], 0)
+    assert '... +' not in report.format()
 
 
 def test_keys_peril_not_supported(tmp_path):
@@ -630,6 +651,26 @@ def test_portfolio_input_problems(tmp_path):
     assert {'coverages.tiv', 'keys.lookup_failures'} <= checks(report, 'WARNING')
     lookup_failures = next(f for f in report.findings if f.check == 'keys.lookup_failures')
     assert lookup_failures.count == 2 and '"no areaperil": 2' in lookup_failures.examples
+
+
+def test_keys_not_modelled_rows_are_not_lookup_failures(tmp_path):
+    model = default_model()
+    model['keys_errors'] = [(3, None, 1, 'notmodelled', 'QEQ;WSS not modelled'), (4, None, 1, 'notmodelled', 'QEQ;WSS not modelled'),
+                            (5, 'WTC', 1, 'notatrisk', 'outside the model domain'), (6, 'WTC', 1, 'fail', 'no areaperil')]
+    report = run_check(tmp_path, model)
+    failures = next(f for f in report.warnings if f.check == 'keys.lookup_failures')
+    assert (failures.count, failures.examples, failures.more) == (1, ['WTC fail: 1', '"no areaperil": 1'], 0)
+    not_modelled = next(f for f in report.findings if f.check == 'keys.not_modelled')
+    assert (not_modelled.level, not_modelled.count, not_modelled.more) == ('INFO', 3, 0)
+    assert {'no peril notmodelled: 2', 'WTC notatrisk: 1', '"QEQ;WSS not modelled": 2'} <= set(not_modelled.examples)
+
+
+def test_keys_only_not_modelled_rows_pass_the_lookup_failures_check(tmp_path):
+    model = default_model()
+    model['keys_errors'] = [(3, None, 1, 'notmodelled', 'QEQ;WSS not modelled')]
+    report = run_check(tmp_path, model)
+    assert 'keys.lookup_failures' in report.passed
+    assert not report.errors and not report.warnings
 
 
 def test_items_file_missing(tmp_path):

@@ -20,10 +20,12 @@ except ImportError:
 from ...pytools.common.data import areaperil_int, vulnerability_dtype
 from ...pytools.common.input_files import read_amplifications, read_coverages
 from ...pytools.gulmc.items import read_items
-from .report import WARNING
+from ...utils.status import OASIS_KEYS_STATUS
+from .report import INFO, WARNING
 
 ID_COLUMN_CHECKS = ('vulnerability_id', 'area_peril_id', 'areaperil_id', 'amplification_id')
 LOOKUP_FILE_PARAMS = ('file_path', 'file_type', 'id_columns')
+EXPECTED_KEYS_STATUSES = (OASIS_KEYS_STATUS['notmodelled']['id'], OASIS_KEYS_STATUS['notatrisk']['id'])
 
 
 def _read_keys_file(input_dir, name):
@@ -62,11 +64,27 @@ def load_portfolio(report, input_dir):
     return portfolio
 
 
+def _report_keys_errors(report, check, level, keys_errors, message):
+    """Report keys errors rows grouped by peril and status, with their most common messages."""
+    if not len(keys_errors):
+        report.ok(check)
+        return
+    examples = []
+    if {'PerilID', 'Status'}.issubset(keys_errors.columns):
+        status = keys_errors.groupby(['PerilID', 'Status'], dropna=False).size()
+        examples += [f'{"no peril" if pd.isna(p) else p} {s}: {n}' for (p, s), n in status.items()]
+    if 'Message' in keys_errors:
+        examples += [f'"{m}": {n}' for m, n in keys_errors['Message'].value_counts().head(5).items()]
+    report.add(level, check, f'{len(keys_errors)} {message}', examples, count=len(keys_errors), examples_total=len(examples))
+
+
 def check_keys(report, keys, keys_errors, model_settings):
     """Check the generated keys and keys errors.
 
     Reports:
         ``keys.lookup_failures``: rows that failed the lookup and are excluded from the run, grouped by peril and status (warning).
+        ``keys.not_modelled``: rows the lookup marked ``notmodelled`` or ``notatrisk``, such as perils in LocPerilsCovered the
+        model does not cover; expected exclusions rather than failures (info).
         ``keys.areaperil_range``: ``AreaPerilID`` outside the ``OASIS_AREAPERIL_TYPE`` range (error).
         ``keys.vulnerability_range``: ``VulnerabilityID`` < 1 (error).
         ``keys.supported_perils``: perils not in ``lookup_settings.supported_perils``; error with correlation settings
@@ -78,14 +96,14 @@ def check_keys(report, keys, keys_errors, model_settings):
         keys_errors (pd.DataFrame | None): the generated keys errors.
         model_settings (dict): the model settings file contents.
     """
-    if keys_errors is not None and len(keys_errors):
-        status = keys_errors.groupby(['PerilID', 'Status']).size()
-        top_messages = keys_errors['Message'].value_counts().head(5)
-        report.warning('keys.lookup_failures', f'{len(keys_errors)} location/peril/coverage rows failed the lookup; they are excluded from the run',
-                       [f'{p} {s}: {n}' for (p, s), n in status.items()] + [f'"{m}": {n}' for m, n in top_messages.items()],
-                       count=len(keys_errors))
-    else:
-        report.ok('keys.lookup_failures')
+    if keys_errors is None:
+        keys_errors = pd.DataFrame(columns=['PerilID', 'Status', 'Message'])
+    expected = keys_errors['Status'].isin(EXPECTED_KEYS_STATUSES) if 'Status' in keys_errors else np.zeros(len(keys_errors), dtype=bool)
+    _report_keys_errors(report, 'keys.lookup_failures', WARNING, keys_errors[~expected],
+                        'location/peril/coverage rows failed the lookup; they are excluded from the run')
+    _report_keys_errors(report, 'keys.not_modelled', INFO, keys_errors[expected],
+                        'rows the lookup marked not modelled or not at risk, e.g. perils in LocPerilsCovered the model does not cover; '
+                        'these are expected exclusions, not failures')
     if keys is None or not len(keys) or not {'AreaPerilID', 'VulnerabilityID'}.issubset(keys.columns):
         return
 
@@ -151,10 +169,12 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
             valid_cov = (items['coverage_id'] >= 1) & (items['coverage_id'] <= len(coverages))
             tiv = coverages[items['coverage_id'][valid_cov] - 1]
             unhit_tiv = coverages[items['coverage_id'][valid_cov & not_hit] - 1].sum()
+            unhit_areaperils = np.unique(items['areaperil_id'][not_hit]).tolist()
             report.warning('items.hit_by_events',
                            f'{int(not_hit.sum())} of {len(items)} items ({unhit_tiv / max(tiv.sum(), 1e-12):.1%} of item TIV) '
-                           f'are not hit by any of the {footprint.events_checked} checked events',
-                           np.unique(items['areaperil_id'][not_hit]).tolist(), count=int(not_hit.sum()))
+                           f'are not hit by any of the {footprint.events_checked} checked events; '
+                           f'they are on these {len(unhit_areaperils)} areaperil ids',
+                           unhit_areaperils, count=int(not_hit.sum()), examples_total=len(unhit_areaperils))
         else:
             report.ok('items.hit_by_events')
 
