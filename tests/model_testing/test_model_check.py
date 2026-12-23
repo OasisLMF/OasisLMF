@@ -15,6 +15,7 @@ from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.converters.data import TOOL_INFO
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
 from oasislmf.computation.run.check import CheckModel
+from oasislmf.lookup.builtin import write_sorted_lookup
 from oasislmf.pytools.common.data import damagebin_dtype, items_dtype, occurrence_dtype, oasis_float, vulnerability_dtype
 from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, FootprintHeader
 from oasislmf.pytools.getmodel.manager import VulnerabilityIndex_dtype
@@ -710,7 +711,7 @@ def test_keys_parquet_is_read(tmp_path):
 def test_lookup_dict_problems(tmp_path):
     keys_dir = tmp_path / 'keys_data'
     keys_dir.mkdir()
-    pd.DataFrame({'AREA_PERIL_ID': [1, 0], 'LAT': [0., 1.]}).to_csv(keys_dir / 'areaperil_dict.csv', index=False)
+    pd.DataFrame({'AREA_PERIL_ID': [1, 2 ** 32], 'LAT': [0., 1.]}).to_csv(keys_dir / 'areaperil_dict.csv', index=False)
     pd.DataFrame({'PERIL_ID': ['WTC'], 'CLASS': [1]}).to_csv(keys_dir / 'no_id.csv', index=False)
     pd.DataFrame({'PERIL_ID': ['WTC', 'WTC'], 'AMPLIFICATION_ID': [1, 7]}).to_parquet(keys_dir / 'amplification_dict.parquet')
     lookup = {'keys_data_path': './', 'step_definition': {
@@ -747,7 +748,7 @@ def run_lookup_check(tmp_path, step_definition, model=None, model_settings=None,
 def test_lookup_files_read_like_their_step(tmp_path):
     keys_dir = tmp_path / 'keys_data'
     keys_dir.mkdir()
-    gpd.GeoDataFrame({'area_peril_id': [1, 0]}, geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs='EPSG:4326').to_file(keys_dir / 'ap.gpkg')
+    gpd.GeoDataFrame({'area_peril_id': [1, 2 ** 32]}, geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs='EPSG:4326').to_file(keys_dir / 'ap.gpkg')
     (keys_dir / 'vuln.csv').write_text('peril_id;vulnerability_id\nWTC;1\nWTC;7\n')
     (keys_dir / 'not_parquet.parquet').write_text('a,b\n1,2\n')
     report = run_lookup_check(tmp_path, {
@@ -758,6 +759,40 @@ def test_lookup_files_read_like_their_step(tmp_path):
     })
     assert {'lookup.peril.areaperil_range', 'lookup.broken.read'} <= checks(report, 'ERROR')
     assert next(f for f in report.warnings if f.check == 'lookup.vulnerability.vulnerability_id').examples == [7]
+
+
+def test_lookup_merge_step_parameters_are_not_passed_to_the_reader(tmp_path):
+    keys_dir = tmp_path / 'keys_data'
+    keys_dir.mkdir()
+    pd.DataFrame({'postcode': ['A1', 'B2', 'C3'], 'area_peril_id': [10, 2 ** 32, 0]}).to_parquet(keys_dir / 'postcodes.parquet')
+    report = run_lookup_check(tmp_path, {
+        'postcode': {'type': 'merge', 'parameters': {'file_path': 'postcodes.parquet', 'file_type': 'parquet',
+                                                     'id_columns': ['area_peril_id'], 'join_columns': ['postcode']}},
+        'no_file_type': {'type': 'merge', 'parameters': {'file_path': 'postcodes.parquet', 'id_columns': ['area_peril_id']}},
+    })
+    assert 'lookup.postcode.read' not in checks(report), report.format()
+    assert next(f for f in report.errors if f.check == 'lookup.postcode.areaperil_range').examples == [2 ** 32]
+    # build_merge reads a file without file_type as csv, so this step fails at run time
+    assert 'lookup.no_file_type.read' in checks(report, 'ERROR')
+
+
+def test_lookup_sorted_lookup_step_is_read_from_its_directory(tmp_path):
+    keys_dir = tmp_path / 'keys_data'
+    keys_dir.mkdir()
+    write_sorted_lookup(pd.DataFrame({'cell_id': [1, 2, 3], 'area_peril_id': [10, 2 ** 32, 0]}), str(keys_dir / 'cells'), 'cell_id')
+    report = run_lookup_check(tmp_path, {'cells': {'type': 'sorted_lookup', 'parameters': {
+        'file_path': 'cells', 'id_columns': 'area_peril_id'}}})
+    assert 'lookup.cells.read' not in checks(report), report.format()
+    assert next(f for f in report.errors if f.check == 'lookup.cells.areaperil_range').examples == [2 ** 32]
+
+
+def test_lookup_ids_the_lookup_fails_are_not_checked(tmp_path):
+    keys_dir = tmp_path / 'keys_data'
+    keys_dir.mkdir()
+    (keys_dir / 'dict.csv').write_text('peril_id,area_peril_id,vulnerability_id\nWTC,10,1\nWTC,0,0\nWTC,-1,-1\n')
+    report = run_lookup_check(tmp_path, {'dict': {'type': 'merge', 'parameters': {
+        'file_path': 'dict.csv', 'id_columns': ['area_peril_id', 'vulnerability_id']}}})
+    assert not report.errors and not report.warnings, report.format()
 
 
 def test_lookup_relative_file_path_uses_keys_data_path(tmp_path):
@@ -799,6 +834,23 @@ def test_lookup_split_loc_perils_covered_vs_supported_perils(tmp_path):
     found = {f.check: f.examples for f in report.warnings}
     assert found['lookup.split.supported_perils'] == ['ORF']
     assert found['lookup.split.perils_covered'] == ['WSS']
+
+
+@pytest.mark.parametrize('supported, covered, not_supported, dropped', [
+    (['WSS', 'WTC', 'WW1', 'WW2'], ['WTC', 'WSS'], [], []),
+    (['WW1'], ['WTC', 'WSS'], [], []),
+    (['WW1', 'OO1'], ['WTC'], [], ['OO1']),
+    (['WW2'], ['WTC', 'WSS'], ['WSS'], []),
+], ids=['piwind', 'perils_of_a_group', 'group_with_no_peril_covered', 'peril_outside_the_group'])
+def test_lookup_split_loc_perils_covered_expands_supported_peril_groups(tmp_path, supported, covered, not_supported, dropped):
+    """The step expands a location's peril groups into their perils, so supported_perils may list groups (PiWind: WW1, WW2)."""
+    (tmp_path / 'keys_data').mkdir()
+    model_settings = {**MODEL_SETTINGS, 'lookup_settings': {'supported_perils': [{'id': p} for p in supported]}}
+    report = run_lookup_check(tmp_path, {'split': {'type': 'split_loc_perils_covered', 'parameters': {'model_perils_covered': covered}}},
+                              model_settings=model_settings)
+    found = {f.check: sorted(f.examples) for f in report.warnings}
+    assert found.get('lookup.split.supported_perils', []) == not_supported
+    assert found.get('lookup.split.perils_covered', []) == dropped
 
 
 def test_no_analysis_settings(tmp_path):

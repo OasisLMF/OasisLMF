@@ -6,6 +6,7 @@ __all__ = [
     'check_lookup_dicts',
 ]
 
+import inspect
 import json
 import os
 
@@ -17,14 +18,18 @@ try:
 except ImportError:
     gpd = None
 
+from ...lookup.builtin import Lookup, load_sorted_lookup
 from ...pytools.common.data import areaperil_int, vulnerability_dtype
 from ...pytools.common.input_files import read_amplifications, read_coverages
 from ...pytools.gulmc.items import read_items
+from ...utils.peril import get_peril_groups_df
 from ...utils.status import OASIS_KEYS_STATUS
 from .report import INFO, WARNING
 
 ID_COLUMN_CHECKS = ('vulnerability_id', 'area_peril_id', 'areaperil_id', 'amplification_id')
-LOOKUP_FILE_PARAMS = ('file_path', 'file_type', 'id_columns')
+# the parameters build_merge takes itself, with their defaults; it passes any others on to the pandas reader
+MERGE_STEP_PARAMS = {name: param.default for name, param in inspect.signature(Lookup.build_merge).parameters.items()
+                     if name != 'self' and param.kind is param.POSITIONAL_OR_KEYWORD}
 EXPECTED_KEYS_STATUSES = (OASIS_KEYS_STATUS['notmodelled']['id'], OASIS_KEYS_STATUS['notatrisk']['id'])
 
 
@@ -227,25 +232,37 @@ def _lookup_dict_files(lookup_config, config_dir):
         params = step.get('parameters', {})
         if 'file_path' not in params:
             continue
-        id_columns = [c.lower() for c in params.get('id_columns', [])]
+        id_columns = params.get('id_columns', [])
+        id_columns = [c.lower() for c in ([id_columns] if isinstance(id_columns, str) else id_columns)]
         if not any(c in ID_COLUMN_CHECKS for c in id_columns):
             continue
         yield step_name, step.get('type'), params, _resolve_lookup_path(lookup_config, config_dir, params['file_path']), id_columns
 
 
-def _read_lookup_file(step_type, params, path):
-    """Read a lookup step's file with the reader and options the step itself uses.
+def _read_lookup_id_columns(step_type, params, path, id_columns):
+    """Read a lookup step's id columns with the reader and options the step itself uses.
 
-    ``rtree`` reads with ``geopandas.read_<file_type>`` and ``file_read_params``; other steps (``merge``) read with
-    ``pandas.read_<file_type>`` and their remaining parameters, falling back to ``read_csv``.
+    ``rtree`` reads with ``geopandas.read_<file_type>`` and ``file_read_params``. ``sorted_lookup`` loads its directory of
+    arrays as the step does. Other steps (``merge``) read with ``pandas.read_<file_type>``, ``read_csv`` when the step
+    gives no ``file_type`` or pandas has no such reader, passing on the parameters ``build_merge`` does not take itself.
+
+    Returns:
+        dict: lower-cased id column -> its non-null values, for each of ``id_columns`` the file has.
     """
-    file_type = params.get('file_type', os.path.splitext(path)[1].lstrip('.'))
-    if step_type == 'rtree' and gpd is not None and hasattr(gpd, f'read_{file_type}'):
+    if step_type == 'sorted_lookup':
+        _, values, _ = load_sorted_lookup(path, params.get('value_columns'))
+        columns = {name.lower(): array for name, array in values.items()}
+        return {col: pd.Series(pd.unique(columns[col])).dropna() for col in id_columns if col in columns}
+    if step_type == 'rtree' and gpd is not None and hasattr(gpd, f'read_{params.get("file_type")}'):
         read_params = params.get('file_read_params') or params.get('area_peril_read_params') or {}
-        return getattr(gpd, f'read_{file_type}')(path, **read_params)
-    read_params = {} if step_type == 'rtree' else {k: v for k, v in params.items() if k not in LOOKUP_FILE_PARAMS}
-    reader = getattr(pd, f'read_{file_type}', None)
-    return (reader if callable(reader) else pd.read_csv)(path, **read_params)
+        df = getattr(gpd, f'read_{params["file_type"]}')(path, **read_params)
+    else:
+        file_type = params.get('file_type', MERGE_STEP_PARAMS['file_type'])
+        read_params = {} if step_type == 'rtree' else {k: v for k, v in params.items() if k not in MERGE_STEP_PARAMS}
+        reader = getattr(pd, f'read_{file_type}', None)
+        df = (reader if callable(reader) else pd.read_csv)(path, **read_params)
+    df.columns = df.columns.str.lower()
+    return {col: df[col].dropna() for col in id_columns if col in df.columns}
 
 
 def _check_interval_to_index(report, step_name, params, lookup_config, config_dir):
@@ -272,23 +289,35 @@ def _check_interval_to_index(report, step_name, params, lookup_config, config_di
 
 
 def _check_split_loc_perils_covered(report, step_name, params, model_settings):
+    """Compare ``model_perils_covered`` with ``supported_perils``, which may list peril groups.
+
+    The step expands each location's peril groups into their perils before keeping those in ``model_perils_covered``, so a
+    supported group is dropped only when none of its perils is covered, and a covered peril is supported through any
+    supported group that contains it.
+    """
     covered = params.get('model_perils_covered')
     supported = {p['id'] for p in (model_settings or {}).get('lookup_settings', {}).get('supported_perils', [])}
     if not covered or not supported:
         return
+    covered = {covered} if isinstance(covered, str) else set(covered)
+    peril_groups = get_peril_groups_df()
+    members = peril_groups.groupby('peril_group_id')['peril_id'].agg(set).to_dict()
+    supported_perils = supported.union(*(members.get(code, set()) for code in supported))
     report.missing(f'lookup.{step_name}.supported_perils',
-                   'model_perils_covered keeps perils that are not in lookup_settings.supported_perils', set(covered) - supported, level=WARNING)
+                   'model_perils_covered keeps perils that are not in lookup_settings.supported_perils', covered - supported_perils, level=WARNING)
     report.missing(f'lookup.{step_name}.perils_covered',
-                   'supported_perils that model_perils_covered drops; locations never get keys for them', supported - set(covered), level=WARNING)
+                   'supported_perils that model_perils_covered drops; locations never get keys for them',
+                   {code for code in supported if not members.get(code, {code}) & covered}, level=WARNING)
 
 
 def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, lossfactor_amp_ids, cond_ids=(), model_settings=None):
     """Check the built-in lookup steps against the model data.
 
     Id files are checked for steps with a ``file_path`` and an ``id_columns`` entry the model data can be checked
-    against, which in practice means ``merge`` and ``rtree``. ``h3`` has no ``id_columns`` and the grid steps compute
-    their ids, so their output is covered only by ``check_keys``. ``interval_to_index`` and ``split_loc_perils_covered``
-    steps have their parameters checked.
+    against, which in practice means ``merge``, ``rtree`` and ``sorted_lookup``. ``h3`` has no ``id_columns`` and the grid steps compute
+    their ids, so their output is covered only by ``check_keys``. Ids <= 0 are not checked: the lookup fails the locations
+    that get them, which ``check_keys`` reports. ``interval_to_index`` and ``split_loc_perils_covered`` steps have their
+    parameters checked.
 
     Reports:
         ``lookup.dicts``: no built-in lookup config, so nothing is checked (info).
@@ -296,7 +325,7 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
         ``lookup.<step>.read``: the step's file cannot be read with the step's reader and options (error).
         ``lookup.<step>.<column>``: the file lacks a declared id column (error).
         ``lookup.<step>.vulnerability_id``: vulnerability ids missing from the model (warning).
-        ``lookup.<step>.areaperil_range``: area peril ids outside the ``OASIS_AREAPERIL_TYPE`` range (error).
+        ``lookup.<step>.areaperil_range``: area peril ids above the ``OASIS_AREAPERIL_TYPE`` range (error).
         ``lookup.<step>.amplification_id``: amplification ids missing from ``lossfactors.bin`` (warning).
         ``lookup.<step>.sorted_array``: an ``interval_to_index`` ``sorted_array`` is not ascending (error).
         ``lookup.<step>.supported_perils``: ``split_loc_perils_covered`` keeps perils the model does not support (warning).
@@ -324,16 +353,16 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
             report.error(f'{check}.exists', f'lookup file not found: {path}')
             continue
         try:
-            df = _read_lookup_file(step_type, params, path)
+            columns = _read_lookup_id_columns(step_type, params, path, id_columns)
         except Exception as e:
             report.error(f'{check}.read', f'{os.path.basename(path)} could not be read as the {step_type} step reads it: {type(e).__name__}: {e}')
             continue
-        df.columns = df.columns.str.lower()
         for col in id_columns:
-            if col not in df.columns:
+            if col not in columns:
                 report.error(f'{check}.{col}', f'{os.path.basename(path)} has no {col} column')
                 continue
-            ids = df[col].dropna()
+            # the lookup turns ids <= 0 into OASIS_UNKNOWN_ID and fails those locations (Lookup.set_id_columns)
+            ids = columns[col][columns[col] > 0]
             if col == 'vulnerability_id' and vuln_available_ids is not None:
                 agg_id_array = np.asarray(sorted(agg_ids), dtype=vulnerability_dtype['vulnerability_id'])
                 known = np.union1d(np.union1d(vuln_available_ids, agg_id_array), cond_ids)
@@ -342,8 +371,8 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
                                'any location that hits them fails the loss run', np.setdiff1d(ids.unique(), known).tolist(), level=WARNING)
             elif col in ('area_peril_id', 'areaperil_id'):
                 max_ap = np.iinfo(areaperil_int).max
-                report.missing(f'{check}.areaperil_range', f'{os.path.basename(path)} has area peril ids outside 1..{max_ap}',
-                               ids[(ids < 1) | (ids > max_ap)].unique().tolist())
+                report.missing(f'{check}.areaperil_range', f'{os.path.basename(path)} has area peril ids above {max_ap}; items.bin truncates them',
+                               ids[ids > max_ap].unique().tolist())
             elif col == 'amplification_id' and lossfactor_amp_ids is not None:
                 report.missing(f'{check}.amplification_id',
                                f'{os.path.basename(path)} has amplification ids that never appear in lossfactors.bin (factor 1.0)',
