@@ -272,6 +272,16 @@ def test_keys_peril_not_supported(tmp_path):
     assert 'keys.supported_perils' in checks(run_check(tmp_path, model), 'WARNING')
 
 
+@pytest.mark.parametrize('listed, errors', [('WW1', {'keys.supported_perils'}), ('WTC', set())])
+def test_keys_perils_only_a_peril_group_covers_are_dropped_with_correlation_settings(tmp_path, listed, errors):
+    """With correlation settings, get_gul_input_items keeps the items whose peril is a supported_perils id, without expanding groups."""
+    model_settings = {**MODEL_SETTINGS, 'lookup_settings': {'supported_perils': [{'id': listed, 'desc': listed, 'peril_correlation_group': 1}]},
+                      'model_settings': {**MODEL_SETTINGS['model_settings'], 'correlation_settings': [
+                          {'peril_correlation_group': 1, 'damage_correlation_value': .5, 'hazard_correlation_value': 0.}]}}
+    report = run_check(tmp_path, model_settings=model_settings)
+    assert checks(report, 'ERROR') == errors, report.format()
+
+
 def test_lookup_dict_vulnerability_missing(tmp_path):
     keys_dir = tmp_path / 'keys_data'
     keys_dir.mkdir()

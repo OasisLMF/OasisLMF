@@ -93,8 +93,9 @@ def check_keys(report, keys, keys_errors, model_settings):
         model does not cover; expected exclusions rather than failures (info).
         ``keys.areaperil_range``: ``AreaPerilID`` outside the ``OASIS_AREAPERIL_TYPE`` range (error).
         ``keys.vulnerability_range``: ``VulnerabilityID`` < 1 (error).
-        ``keys.supported_perils``: perils not in ``lookup_settings.supported_perils``, directly or through a peril group;
-        error with correlation settings (items are dropped), warning otherwise.
+        ``keys.supported_perils``: perils not in ``lookup_settings.supported_perils``. With correlation settings, an error
+        for any peril not listed by its own code, as the run drops its items; otherwise a warning for any peril not listed
+        directly or through a peril group.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -119,14 +120,18 @@ def check_keys(report, keys, keys_errors, model_settings):
     report.missing('keys.vulnerability_range', 'VulnerabilityID must be positive',
                    keys.loc[keys['VulnerabilityID'] < 1, 'VulnerabilityID'].unique().tolist())
 
-    supported = supported_perils(model_settings)
-    if supported:
-        unknown = set(keys['PerilID'].unique()) - supported
-        if model_settings.get('model_settings', {}).get('correlation_settings') or model_settings.get('correlation_settings'):
-            report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils; '
-                           'with correlation_settings these items are silently dropped from the run', unknown)
-        else:
-            report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils', unknown, level=WARNING)
+    listed = {p['id'] for p in model_settings.get('lookup_settings', {}).get('supported_perils', [])}
+    if not listed:
+        return
+    key_perils = set(keys['PerilID'].unique())
+    if model_settings.get('model_settings', {}).get('correlation_settings') or model_settings.get('correlation_settings'):
+        # get_gul_input_items joins the items to supported_perils on the peril code as listed, without expanding peril groups
+        report.missing('keys.supported_perils', 'keys contain perils not listed by their own code in lookup_settings.supported_perils; '
+                       'with correlation_settings the run keeps only the items of a listed peril (a peril group does not cover its '
+                       'perils), so these items are silently dropped', key_perils - listed)
+    else:
+        report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils',
+                       key_perils - supported_perils(model_settings), level=WARNING)
 
 
 def check_items(report, items, coverages):
