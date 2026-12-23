@@ -48,13 +48,35 @@ def _intensity_bins_hit_by_function(items, footprint, model_storage):
     return {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
 
 
-def _filter_items_by_peril(report, items, keys, peril_filter):
-    """Keep the items a peril specific run keeps: those on an areaperil of a keys row whose peril is in ``peril_filter``."""
-    if items is None or not peril_filter or keys is None or not {'PerilID', 'AreaPerilID'}.issubset(keys.columns):
+def _filter_items_by_peril(report, items, keys, peril_filter, input_dir, custom_gulcalc=None):
+    """Keep the items a peril specific run computes: those on an areaperil of a keys row whose peril is in ``peril_filter``.
+
+    gulmc applies the filter only when the keys are written as ``keys.csv`` or ``keys.bin`` (issue #2393), and the run
+    does not pass it to a custom gulcalc, so in those cases every item is kept.
+
+    Reports:
+        ``items.peril_filter``: how many items the filter keeps (info), none of them (error), or that the run computes every
+        item regardless: with parquet keys (warning) or a custom gulcalc (info).
+    """
+    if items is None or not peril_filter:
+        return items
+    if custom_gulcalc:
+        report.info('items.peril_filter', f'the run does not pass peril_filter {peril_filter} to the custom ground-up binary '
+                    f'{custom_gulcalc}, which computes every item unless it reads peril_filter from the analysis settings itself; '
+                    'every item is checked')
+        return items
+    if not any(os.path.exists(os.path.join(input_dir, f'keys.{ext}')) for ext in ('csv', 'bin')):
+        report.warning('items.peril_filter', f'the run ignores peril_filter {peril_filter}: gulmc only applies it when the keys are '
+                       'written as keys.csv or keys.bin, not parquet (issue #2393), so it computes every item, and every item is checked')
+        return items
+    if keys is None or not {'PerilID', 'AreaPerilID'}.issubset(keys.columns):
         return items
     kept = np.isin(items['areaperil_id'], keys.loc[keys['PerilID'].isin(peril_filter), 'AreaPerilID'].to_numpy())
-    report.info('items.peril_filter', f'peril_filter {peril_filter} keeps {int(kept.sum())} of {len(items)} items; '
-                'the other items are not run, so they are not checked against the model data')
+    if not kept.any():
+        report.error('items.peril_filter', f'peril_filter {peril_filter} keeps none of the {len(items)} items: every loss will be zero')
+    else:
+        report.info('items.peril_filter', f'peril_filter {peril_filter} keeps {int(kept.sum())} of {len(items)} items; '
+                    'the other items are not run, so they are not checked against the model data')
     return items[kept]
 
 
@@ -99,7 +121,7 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
     if check_portfolio:
         portfolio = load_portfolio(report, input_dir)
         check_keys(report, portfolio['keys'], portfolio['keys_errors'], merged_settings)
-    items = _filter_items_by_peril(report, portfolio['items'], portfolio.get('keys'), peril_filter)
+    items = _filter_items_by_peril(report, portfolio['items'], portfolio.get('keys'), peril_filter, input_dir, custom_gulcalc)
 
     event_ids = check_event_files(report, run_files)
     if custom_gulcalc:

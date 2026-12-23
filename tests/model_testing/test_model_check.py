@@ -12,6 +12,7 @@ from ods_tools.oed.settings import Settings
 from shapely.geometry import box
 
 import oasislmf.computation.run.model as model_run
+from oasislmf.cli.root import RootCmd
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.converters.data import TOOL_INFO
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
@@ -1075,6 +1076,32 @@ def test_items_outside_no_peril_filter_are_checked(tmp_path):
     assert 'items.vulnerability_exists' in checks(run_check(tmp_path, model), 'ERROR')
 
 
+def test_peril_filter_that_keeps_no_item_is_an_error(tmp_path):
+    model_settings = json.loads(json.dumps(MODEL_SETTINGS))
+    model_settings['lookup_settings']['supported_perils'].append({'id': 'ORF', 'desc': 'Flood'})
+    report = run_check(tmp_path, model_settings=model_settings, peril_filter=['ORF'])
+    assert checks(report, 'ERROR') == {'items.peril_filter'}, report.format()
+
+
+@pytest.mark.parametrize('run', ['parquet_keys', 'custom_gulcalc'])
+def test_peril_filter_the_run_ignores_keeps_every_item(tmp_path, run):
+    """gulmc ignores the filter with parquet keys (issue #2393), and the run does not pass it to a custom gulcalc."""
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'ORF', 1, 30, 9)]
+    write_run_dir(tmp_path, model)
+    if run == 'parquet_keys':
+        pd.read_csv(tmp_path / 'input' / 'keys.csv').to_parquet(tmp_path / 'input' / 'keys.parquet')
+        os.remove(tmp_path / 'input' / 'keys.csv')
+        report = check_written_run_dir(tmp_path, peril_filter=['WTC'])
+        assert 'items.peril_filter' in checks(report, 'WARNING')
+        assert 'items.vulnerability_exists' in checks(report, 'ERROR')  # item 3, on ORF, is run
+    else:
+        report = check_written_run_dir(tmp_path, peril_filter=['WTC'], custom_gulcalc='supplier_model_gulcalc')
+        finding = next(f for f in report.findings if f.check == 'items.peril_filter')
+        assert finding.level == 'INFO' and 'every item is checked' in finding.message
+
+
 @pytest.mark.parametrize('supported, errors', [('WW1', set()), ('WTC', set()), ('ORF', {'settings.peril_filter'})])
 def test_supported_peril_groups_cover_their_perils(tmp_path, supported, errors):
     """PiWind lists the groups WW1 and WW2 as supported perils, while keys and peril_filter name single perils such as WTC."""
@@ -1197,6 +1224,20 @@ def test_check_model_warnings_as_errors(tmp_path, monkeypatch):
     step = check_model_step(tmp_path, monkeypatch, True, model=model, check_warnings_as_errors=True)
     with pytest.raises(OasisException, match='0 errors, 1 warnings'):
         step.run()
+
+
+def test_check_model_takes_the_peril_filter_option(tmp_path):
+    """`oasislmf model check --peril-filter` and a peril_filter in oasislmf.json reach the check, as for `model run`."""
+    args = RootCmd().arg_parser.parse_args(['model', 'check', '--peril-filter', 'wtc'])
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'ORF', 1, 30, 9)]
+    write_run_dir(tmp_path, model)
+    analysis_fp, model_fp = write_settings(tmp_path)
+    report = CheckModel(model_data_dir=str(tmp_path / 'static'), check_inputs_dir=str(tmp_path / 'input'), analysis_settings_json=analysis_fp,
+                        model_settings_json=model_fp, peril_filter=args.peril_filter).run()
+    assert not report.errors, report.format()
+    assert 'items.peril_filter' in checks(report, 'INFO')
 
 
 def test_check_model_rejects_used_check_dir(tmp_path, monkeypatch):

@@ -49,6 +49,8 @@ class CheckModel(ComputationStep):
          'help': 'Check every vulnerability function and footprint row, not just those the portfolio uses'},
         {'name': 'dynamic_footprint', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'The run sets dynamic_footprint, which a dynamic footprint in the model data needs (intensity bins are computed at run time)'},
+        {'name': 'peril_filter', 'default': [], 'nargs': '+',
+         'help': 'The run is peril specific: check only the items it computes (the analysis settings peril_filter takes precedence)'},
         {'name': 'check_warnings_as_errors', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'Fail on WARNING level findings as well as ERROR'},
     ]
@@ -152,7 +154,7 @@ class CheckModel(ComputationStep):
             run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, self.settings,
                             lookup_config_json=self.lookup_config_json, dynamic_footprint=self.dynamic_footprint,
                             max_events=self.check_max_events, full_model=self.full_model_check, check_portfolio=inputs_generated,
-                            peril_filter=self.kwargs.get('peril_filter'), custom_gulcalc=self._custom_gulcalc(report))
+                            peril_filter=self.peril_filter, custom_gulcalc=self._custom_gulcalc(report))
         finally:
             if not self.check_dir:
                 shutil.rmtree(run_dir, ignore_errors=True)
