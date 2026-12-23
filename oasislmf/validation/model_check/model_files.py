@@ -8,6 +8,7 @@ __all__ = [
     'check_event_files',
     'check_aggregate_vulnerability',
     'read_lossfactor_amplification_ids',
+    'has_gulmc_model_data',
 ]
 
 import json
@@ -20,16 +21,20 @@ import pyarrow.parquet as pq
 from ...pytools.aal.manager import event_id_dtype
 from ...pytools.common.data import areaperil_int, vulnerability_bin_header_type, vulnerability_dtype
 from ...pytools.common.input_files import read_occurrence_bin, read_periods, read_returnperiods
-from ...pytools.getmodel.common import EventIndexBin_dtype, footprint_index_filename
-from ...pytools.getmodel.footprint import Footprint
-from ...pytools.getmodel.manager import VulnerabilityIndex_dtype, VulnerabilityRow_dtype, get_damage_bins
+from ...pytools.getmodel.common import (footprint_index_filename, incomplete_zvuln_pair_msg, zfootprint_index_filename,
+                                        zvulnerability_filename, zvulnerability_index_filename)
+from ...pytools.getmodel.footprint import (Footprint, FootprintBin, FootprintBinZ, FootprintParquet, FootprintParquetChunk,
+                                           FootprintParquetDynamic)
+from ...pytools.getmodel.manager import VulnerabilityIndex_dtype, VulnerabilityRow_dtype, decompress_vulns_bin_idx, get_damage_bins
 from ...pytools.getmodel.vulnerability import parquetvulnerability_meta_filename, vulnerability_dataset
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability, read_vulnerability_weights
-from ...pytools.gulmc.common import VALID_DAMAGE_TYPE
+from ...pytools.gulmc.common import DAMAGE_TYPE_DEFAULT, VALID_DAMAGE_TYPE
 from ...pytools.pla.structure import read_lossfactors
 from .report import ERROR, INFO, WARNING
 
 PROB_TOLERANCE = 1e-4
+# given the areaperils to read, these keep only their rows; the binary and csv footprints only skip events that have none
+ROW_FILTERING_FOOTPRINTS = (FootprintParquet, FootprintParquetChunk)
 
 
 class _Collector:
@@ -60,7 +65,6 @@ class VulnerabilityData:
     available_ids: np.ndarray
     num_damage_bins: int = None
     rows: np.ndarray = None
-    num_intensity_bins: int = None
 
 
 @dataclass
@@ -70,6 +74,9 @@ class FootprintSummary:
     sampled: bool = False
     missing_events: list = field(default_factory=list)
     hit_areaperils: np.ndarray = None
+    hit_intensity_bins: np.ndarray = None
+    areaperil_ids: np.ndarray = None
+    areaperil_hit_bins: np.ndarray = None
 
 
 def check_damage_bins(report, storage):
@@ -81,9 +88,13 @@ def check_damage_bins(report, storage):
         ``damage_bin_dict.from_to``: ``bin_from`` > ``bin_to`` (error).
         ``damage_bin_dict.interpolation``: interpolation outside ``[bin_from, bin_to]`` (error).
         ``damage_bin_dict.overlap``: a bin starts below the previous bin of the same ``damage_type`` (warning).
-        ``damage_bin_dict.damage_type``: unknown ``damage_type`` (warning).
-        ``damage_bin_dict.zero_bin``: bin 1 is not the point bin ``[0, 0]``, so undefined vulnerability columns give inf/nan (warning).
+        ``damage_bin_dict.damage_type``: unknown ``damage_type``, which the run reads as 0 (warning).
+        ``damage_bin_dict.zero_bin``: bin 1 is not the point bin ``[0, 0]``, so intensities a function leaves undefined give inf or
+        zeroed losses (warning).
         ``damage_bin_dict.zero_bin_per_type``: a later ``damage_type`` block does not start with ``[0, 0]`` (info).
+
+    The two block checks read an unknown ``damage_type`` as 0, as the run does; such values are often the legacy ktools
+    ``interval_type`` codes (1200 to 1203).
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -109,24 +120,30 @@ def check_damage_bins(report, storage):
     outside = (bins['interpolation'] < bins['bin_from'] - PROB_TOLERANCE) | (bins['interpolation'] > bins['bin_to'] + PROB_TOLERANCE)
     report.missing('damage_bin_dict.interpolation', 'interpolation lies outside [bin_from, bin_to]',
                    bins['bin_index'][outside].tolist())
-    by_type = bins[np.argsort(bins['damage_type'], kind='stable')]
-    same_type = by_type['damage_type'][1:] == by_type['damage_type'][:-1]
+    known_type = np.isin(bins['damage_type'], list(VALID_DAMAGE_TYPE))
+    damage_type = np.where(known_type, bins['damage_type'], DAMAGE_TYPE_DEFAULT)
+    type_order = np.argsort(damage_type, kind='stable')
+    by_type, sorted_type = bins[type_order], damage_type[type_order]
+    same_type = sorted_type[1:] == sorted_type[:-1]
     overlap = same_type & (by_type['bin_from'][1:] < by_type['bin_to'][:-1] - PROB_TOLERANCE)
     report.missing('damage_bin_dict.overlap', 'bin_from is below the previous bin_to of the same damage_type (bins overlap)',
                    by_type['bin_index'][1:][overlap].tolist(), level=WARNING)
-    report.missing('damage_bin_dict.damage_type', f'damage_type is not one of {sorted(VALID_DAMAGE_TYPE)}',
-                   bins['bin_index'][~np.isin(bins['damage_type'], list(VALID_DAMAGE_TYPE))].tolist(), level=WARNING)
+    report.missing('damage_bin_dict.damage_type',
+                   f'damage_type is not one of {sorted(VALID_DAMAGE_TYPE)}; the run reads it as {DAMAGE_TYPE_DEFAULT}, so losses are a '
+                   'fraction of TIV when the last damage bin a function reaches has bin_to <= 1, and absolute otherwise',
+                   bins['bin_index'][~known_type].tolist(), level=WARNING)
     if n and not (bins['bin_from'][0] == 0 and bins['bin_to'][0] == 0):
         report.warning('damage_bin_dict.zero_bin',
-                       'first damage bin is not the point bin [0, 0]; an all-zero vulnerability column then gives inf/nan instead of zero loss')
+                       'first damage bin is not the point bin [0, 0]; an intensity a vulnerability function leaves undefined then gives inf '
+                       'losses (gul alloc rule 0) or zeroes the losses of its coverage (rules 1 and 2) instead of zero loss')
     else:
         report.ok('damage_bin_dict.zero_bin')
-    _, first_of_type = np.unique(bins['damage_type'], return_index=True)
+    _, first_of_type = np.unique(damage_type, return_index=True)
     first_of_type = first_of_type[first_of_type > 0]
     not_point = (bins['bin_from'][first_of_type] != 0) | (bins['bin_to'][first_of_type] != 0)
     report.missing('damage_bin_dict.zero_bin_per_type',
                    'first bin of a damage_type block is not the point bin [0, 0]; functions on that block cannot give exactly zero loss',
-                   [f'damage_type {t}: bin {b}' for t, b in zip(bins['damage_type'][first_of_type][not_point],
+                   [f'damage_type {t}: bin {b}' for t, b in zip(damage_type[first_of_type][not_point],
                                                                 bins['bin_index'][first_of_type][not_point])], level=INFO)
     return bins
 
@@ -166,11 +183,13 @@ def _rows_from_parquet(df, num_damage_bins, num_intensity_bins):
 def load_vulnerability(report, model_storage, vuln_ids=None):
     """Load vulnerability rows for ``vuln_ids`` (all rows if None) from whichever format a run would pick.
 
-    Formats are tried in run order: parquet dataset, ``vulnerability.bin`` with or without ``vulnerability.idx``, then csv.
+    Formats are tried in run order: parquet dataset, the zipped ``vulnerability.bin.z`` and ``vulnerability.idx.z`` pair,
+    ``vulnerability.bin`` with or without ``vulnerability.idx``, then csv. Compressed rows are decompressed as the run does.
 
     Reports:
         ``vulnerability.exists``: no vulnerability file in any format (error).
-        ``vulnerability.format``: compressed idx rows, or a bin size that is not a whole number of rows (error).
+        ``vulnerability.zipped_pair``: only one of ``vulnerability.bin.z`` / ``vulnerability.idx.z``, which the run ignores (warning).
+        ``vulnerability.format``: compressed rows that do not decompress, or a bin size that is not a whole number of rows (error).
         ``vulnerability.idx_range``: idx entries pointing outside ``vulnerability.bin``, e.g. a stale idx (error).
 
     Args:
@@ -194,30 +213,43 @@ def load_vulnerability(report, model_storage, vuln_ids=None):
         df = pq.read_table(vulnerability_dataset, filesystem=model_storage.fs, columns=['vulnerability_id', 'vuln_array'],
                            filters=filters).to_pandas()
         rows = _rows_from_parquet(df, meta['num_damage_bins'], meta['num_intensity_bins'])
-        return VulnerabilityData(vulnerability_dataset, available, meta['num_damage_bins'], rows, meta['num_intensity_bins'])
+        return VulnerabilityData(vulnerability_dataset, available, meta['num_damage_bins'], rows)
 
-    if 'vulnerability.bin' in files:
-        bin_size = model_storage.fs.size('vulnerability.bin')
-        with model_storage.open('vulnerability.bin', 'rb') as f:
+    # zipped files use the ktools names and take priority; a lone half of the pair is ignored, as by get_vulns
+    has_zvuln = zvulnerability_filename in files and zvulnerability_index_filename in files
+    incomplete_zvuln = incomplete_zvuln_pair_msg(zvulnerability_filename in files, zvulnerability_index_filename in files)
+    if incomplete_zvuln:
+        report.warning('vulnerability.zipped_pair', f'{incomplete_zvuln}; the run ignores the zipped vulnerability files')
+    if has_zvuln or 'vulnerability.bin' in files:
+        bin_name, idx_name = ((zvulnerability_filename, zvulnerability_index_filename) if has_zvuln
+                              else ('vulnerability.bin', 'vulnerability.idx'))
+        source = f'{bin_name}+{idx_name}'
+        bin_size = model_storage.fs.size(bin_name)
+        with model_storage.open(bin_name, 'rb') as f:
             num_damage_bins = int(np.frombuffer(f.read(header_size), dtype=vulnerability_bin_header_type)['max_damage_bin_idx'][0])
-        if 'vulnerability.idx' in files:
-            with model_storage.open('vulnerability.idx', 'rb') as f:
+        if has_zvuln or idx_name in files:
+            with model_storage.open(idx_name, 'rb') as f:
                 vulns_idx = np.frombuffer(f.read(), dtype=VulnerabilityIndex_dtype)
             available = np.unique(vulns_idx['vulnerability_id'])
-            if ((vulns_idx['original_size'] > 0) & (vulns_idx['original_size'] != vulns_idx['size'])).any():
-                report.error('vulnerability.format',
-                             'vulnerability.idx describes compressed rows, which the loss kernels do not support')
-                return VulnerabilityData('vulnerability.bin+idx', available, num_damage_bins)
+            # original_size is only set on compressed entries, whatever the file names (see get_vulns)
+            if len(vulns_idx) and (vulns_idx['original_size'] > 0).any():
+                needed = available if wanted is None else np.intersect1d(available, wanted)
+                try:
+                    vulns_bin, vulns_idx = decompress_vulns_bin_idx(model_storage, bin_name, vulns_idx, set(needed.tolist()))
+                except Exception as e:
+                    report.error('vulnerability.format', f'{bin_name} could not be decompressed as the run does: {e}')
+                    return VulnerabilityData(source, available, num_damage_bins)
+                return VulnerabilityData(source, available, num_damage_bins, _rows_from_idx(report, vulns_bin, vulns_idx, header_size))
             if wanted is not None:
                 vulns_idx = vulns_idx[np.isin(vulns_idx['vulnerability_id'], wanted)]
             if (bin_size - header_size) % VulnerabilityRow_dtype.itemsize:
-                report.error('vulnerability.format', 'vulnerability.bin size is not a whole number of 12-byte rows but a '
-                             'vulnerability.idx is present; is the idx stale next to a flat 16-byte-row file?')
-                return VulnerabilityData('vulnerability.bin+idx', available, num_damage_bins)
-            with model_storage.with_fileno('vulnerability.bin') as f:
+                report.error('vulnerability.format', f'{bin_name} size is not a whole number of 12-byte rows but {idx_name} is '
+                             'present; is the idx stale next to a flat 16-byte-row file?')
+                return VulnerabilityData(source, available, num_damage_bins)
+            with model_storage.with_fileno(bin_name) as f:
                 vulns_bin = np.memmap(f, dtype=VulnerabilityRow_dtype, offset=header_size, mode='r')
                 rows = _rows_from_idx(report, vulns_bin, vulns_idx, header_size)
-            return VulnerabilityData('vulnerability.bin+idx', available, num_damage_bins, rows)
+            return VulnerabilityData(source, available, num_damage_bins, rows)
 
         if (bin_size - header_size) % vulnerability_dtype.itemsize:
             report.error('vulnerability.format', f'vulnerability.bin size is not a whole number of {vulnerability_dtype.itemsize}-byte rows')
@@ -240,11 +272,11 @@ def load_vulnerability(report, model_storage, vuln_ids=None):
     return None
 
 
-def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_is_point=True):
+def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_is_point=True, hit_intensity_bins=None, sampled=False):
     """Check vulnerability rows against the damage bins and the footprint intensity bins.
 
     Reports:
-        ``vulnerability.damage_bin_min`` / ``vulnerability.intensity_bin_min``: ids below 1, which wrap to the last bin (error).
+        ``vulnerability.damage_bin_min`` / ``vulnerability.intensity_bin_min``: ids below 1, which the run rejects (error).
         ``vulnerability.damage_bin_header``: ``damage_bin_id`` above the count in the vulnerability header (error).
         ``vulnerability.damage_bin_dict``: ``damage_bin_id`` beyond the damage_bin_dict rows (error).
         ``vulnerability.intensity_bin_max``: ``intensity_bin_id`` above the footprint's intensity bins; ignored at run time (warning).
@@ -252,7 +284,9 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         ``vulnerability.duplicates``: repeated ``(vulnerability_id, intensity_bin_id, damage_bin_id)`` rows (error).
         ``vulnerability.probability_sum``: probabilities per ``(vulnerability_id, intensity_bin_id)`` do not sum to 1 (error).
         ``vulnerability.intensity_coverage``: functions that leave some intensity bins undefined; info when damage bin 1 is
-        ``[0, 0]`` (zero loss), error otherwise (inf/nan loss).
+        ``[0, 0]`` (zero loss) or no event hits an item using the function on an undefined bin, warning when only a sample of
+        events was checked and none of them does, error otherwise (inf losses, or zeroed coverage losses, depending on the
+        gul allocation rule).
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -260,6 +294,10 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         damage_bins (np.ndarray | None): the damage bin dictionary.
         num_intensity_bins (int | None): intensity bins in the footprint.
         zero_bin_is_point (bool): whether damage bin 1 is the point bin ``[0, 0]``.
+        hit_intensity_bins (dict | np.ndarray, optional): the intensity bins the checked footprint rows hit for each vulnerability
+            id, through the items that use it (an id missing from it is hit on none, an id mapped to None on every bin), or one
+            array of bins for every function; None takes every bin as hit.
+        sampled (bool): whether the footprint was checked for a sample of the events only, so others may hit what these miss.
     """
     rows = vuln.rows
     if rows is None or len(rows) == 0:
@@ -274,10 +312,10 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         else:
             report.ok(check)
 
-    flag(d < 1, 'vulnerability.damage_bin_min', 'damage_bin_id < 1 (index wraps to the last damage bin)')
+    flag(d < 1, 'vulnerability.damage_bin_min', 'damage_bin_id < 1 (the run raises)')
     flag(d > vuln.num_damage_bins, 'vulnerability.damage_bin_header',
          f'damage_bin_id above the {vuln.num_damage_bins} damage bins declared in the vulnerability header (run raises)')
-    flag(i < 1, 'vulnerability.intensity_bin_min', 'intensity_bin_id < 1 (index wraps to the highest intensity bin)')
+    flag(i < 1, 'vulnerability.intensity_bin_min', 'intensity_bin_id < 1 (the run raises)')
     flag((p < 0) | (p > 1), 'vulnerability.probability_range', 'probability outside [0, 1]')
     if damage_bins is not None:
         flag(d > len(damage_bins), 'vulnerability.damage_bin_dict',
@@ -306,37 +344,111 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         msg = f'vulnerability functions do not define all {num_intensity_bins} intensity bins; '
         if zero_bin_is_point:
             report.missing('vulnerability.intensity_coverage', msg + 'undefined intensities give zero loss', incomplete.tolist(), level=INFO)
-        else:
-            report.missing('vulnerability.intensity_coverage', msg + 'undefined intensities give inf/nan loss because damage bin 1 is not [0, 0]',
-                           incomplete.tolist())
+            return
+        # an undefined bin gives an all-zero damage cdf, from which gulmc samples damage bin 1 and divides by its zero height
+        all_bins = np.arange(1, num_intensity_bins + 1)
+        defined_ids, defined_bins = sv[starts][in_range], si[starts][in_range]
+        unsafe = [vid for vid, first, last in zip(incomplete.tolist(), np.searchsorted(defined_ids, incomplete),
+                                                  np.searchsorted(defined_ids, incomplete, side='right'))
+                  if len(np.setdiff1d(_hit_bins(hit_intensity_bins, vid, all_bins), defined_bins[first:last]))]
+        not_hit = np.setdiff1d(incomplete, unsafe)
+        if len(unsafe):
+            report.error('vulnerability.intensity_coverage', msg + 'the checked events hit items using them on undefined intensities, where '
+                         'gulmc samples damage bin 1, which is not [0, 0], from an empty distribution: each sample is inf under gul alloc '
+                         'rule 0, and under rules 1 and 2 zeroes the losses of every item on its coverage', unsafe)
+        if len(not_hit) and sampled:
+            report.warning('vulnerability.intensity_coverage', msg + 'none of the sampled events hits an item using them on an undefined '
+                           'intensity, but an unchecked event may, which gives inf or zeroed losses because damage bin 1 is not [0, 0] '
+                           '(--check-max-events 0 checks every event)', not_hit.tolist())
+        elif len(not_hit):
+            report.info('vulnerability.intensity_coverage', msg + 'no event hits an item using them on an undefined intensity, which '
+                        'would give inf or zeroed losses because damage bin 1 is not [0, 0]', not_hit.tolist())
+        if not len(incomplete):
+            report.ok('vulnerability.intensity_coverage')
 
 
-def _check_footprint_index(report, model_storage):
-    if not model_storage.exists(footprint_index_filename):
+def _hit_bins(hit_intensity_bins, vulnerability_id, all_bins):
+    """The intensity bins of ``all_bins`` that ``check_vulnerability``'s ``hit_intensity_bins`` gives as hit for a function."""
+    if isinstance(hit_intensity_bins, dict):
+        hit_intensity_bins = hit_intensity_bins.get(vulnerability_id, ())
+    if hit_intensity_bins is None:
+        return all_bins
+    return np.intersect1d(hit_intensity_bins, all_bins)
+
+
+def _footprint_class(model_storage):
+    """The footprint class ``Footprint.load`` picks for the model data, without opening it, or None if there is none."""
+    for footprint_class in Footprint.get_footprint_fmt_priorities():
+        if all(model_storage.exists(filename) for filename in footprint_class.footprint_filenames):
+            return footprint_class
+    return None
+
+
+def has_gulmc_model_data(model_storage):
+    """Whether the model data has a damage bin dictionary, footprint or vulnerability file in a format gulmc reads."""
+    gulmc_files = {'damage_bin_dict.bin', 'damage_bin_dict.csv', vulnerability_dataset, zvulnerability_filename, 'vulnerability.bin',
+                   'vulnerability.csv'}
+    return bool(gulmc_files & set(model_storage.listdir())) or _footprint_class(model_storage) is not None
+
+
+def _check_footprint_index(report, footprint):
+    """Check the event index a binary footprint was opened with, which its ``get_event`` searches with ``np.searchsorted``."""
+    if isinstance(footprint, FootprintBinZ):
+        index_filename = zfootprint_index_filename
+    elif isinstance(footprint, FootprintBin):
+        index_filename = footprint_index_filename
+    else:
         return
-    with model_storage.open(footprint_index_filename, 'rb') as f:
-        idx = np.frombuffer(f.read(), dtype=EventIndexBin_dtype)
-    unsorted = np.flatnonzero(idx['event_id'][1:] < idx['event_id'][:-1])
-    report.missing('footprint.index_sorted', 'footprint.idx is not sorted by event_id; events after the break are never found (silent zero loss)',
-                   idx['event_id'][unsorted + 1].tolist())
-    report.missing('footprint.index_unique', 'footprint.idx has duplicate event_ids',
-                   np.unique(idx['event_id'][1:][idx['event_id'][1:] == idx['event_id'][:-1]]).tolist())
+    idx_event_ids = footprint.footprint_index['event_id']
+    unsorted = np.flatnonzero(idx_event_ids[1:] < idx_event_ids[:-1])
+    report.missing('footprint.index_sorted',
+                   f'{index_filename} is not sorted by event_id; events after the break are never found (silent zero loss)',
+                   idx_event_ids[unsorted + 1].tolist())
+    report.missing('footprint.index_unique', f'{index_filename} has duplicate event_ids',
+                   np.unique(idx_event_ids[1:][idx_event_ids[1:] == idx_event_ids[:-1]]).tolist())
 
 
-def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None):
+def _check_index_without_events(report, model_storage, footprint_class):
+    """Check a binary footprint's event index when no events file resolved, so the events are not read."""
+    if footprint_class not in (FootprintBin, FootprintBinZ):
+        return
+    try:
+        with Footprint.load(model_storage) as footprint:
+            _check_footprint_index(report, footprint)
+    except Exception as e:
+        report.error('footprint.load', f'{type(e).__name__}: {e}')
+
+
+def _mark_hit_bins(hit_bins, rows, intensity_bins):
+    """Set the bit of each ``intensity_bins`` entry in the ``rows`` of ``hit_bins``, one ``np.packbits`` row per areaperil."""
+    np.bitwise_or.at(hit_bins, (rows, intensity_bins >> 3), (0x80 >> (intensity_bins & 7)).astype(np.uint8))
+
+
+def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None, full_model=False):
     """Read the footprint for each selected event and check its rows, as the run would read them.
 
+    Only the rows of ``portfolio_areaperils`` are checked, as the run reads no others, unless ``full_model`` is set or no
+    portfolio is given. A parquet footprint, which the run opens with the portfolio's areaperils, has the other rows dropped
+    before any check, as the run drops them.
+
     Reports:
-        ``footprint.index_sorted`` / ``footprint.index_unique``: ``footprint.idx`` unsorted or with duplicate events (error).
+        ``footprint.index_sorted`` / ``footprint.index_unique``: the event index of a binary footprint (``footprint.idx`` or
+        ``footprint.idx.z``, whichever the run reads) is unsorted or has duplicate events (error). Checked even when no
+        events file resolved.
         ``footprint.events``: no events file resolved, so contents are not checked (warning).
         ``footprint.sample``: only ``max_events`` evenly spaced events were checked (info).
         ``footprint.load``: the footprint could not be opened or read (error).
+        ``footprint.dynamic_option``: the model data has a dynamic footprint but ``dynamic`` is off (error).
         ``footprint.areaperil_contiguous``: an areaperil's rows are split within an event (error).
-        ``footprint.areaperil_zero``: events contain areaperil 0, which the kernels skip (warning).
-        ``footprint.intensity_range``: ``intensity_bin_id`` outside the footprint's bins; skipped for dynamic footprints (error).
+        ``footprint.areaperil_zero``: events contain areaperil 0, which the kernels skip; only when every row is checked (warning).
         ``footprint.probability_sum``: probabilities per ``(event, areaperil)`` do not sum to 1 (error).
+        ``footprint.intensity_range``: ``intensity_bin_id`` outside the footprint's bins (error).
         ``footprint.duplicates``: repeated ``(areaperil_id, intensity_bin_id)`` rows within an event (error).
         ``footprint.events_present``: selected events with no footprint (warning).
+        ``footprint.events_outside_portfolio``: for a dynamic footprint, checked events that affect none of the portfolio's
+        sections, in place of the three checks above: its rows all have ``intensity_bin_id`` 0, binned at run time, and it
+        builds an event only for the sections it affects. Info when some events do affect the portfolio; when none does,
+        every loss is zero: an error if every event was checked, a warning if only a sample was.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -344,17 +456,22 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         run_dir (str): run directory; the dynamic footprint reads ``input/`` files relative to it.
         event_ids (np.ndarray | None): events in the selected event set.
         portfolio_areaperils (np.ndarray, optional): areaperils used by the items, to record which are hit.
-        dynamic (bool): whether the footprint is dynamic.
+        dynamic (bool): whether the run sets ``dynamic_footprint``. Whether the footprint is dynamic is read from the model data.
         max_events (int, optional): check at most this many events.
+        full_model (bool): check the rows of every areaperil, not just ``portfolio_areaperils``.
 
     Returns:
-        FootprintSummary: intensity bin count, events checked and hit areaperils.
+        FootprintSummary: intensity bin count, events checked, the areaperils and intensity bins the checked rows hit, and,
+        for a static footprint and a portfolio, which intensity bins they hit on each of ``portfolio_areaperils``
+        (``areaperil_hit_bins``: per ``areaperil_ids`` entry, a row of ``num_intensity_bins + 1`` bit flags packed with
+        ``np.packbits``, bit ``b`` for intensity bin ``b``).
     """
     summary = FootprintSummary()
-    _check_footprint_index(report, model_storage)
+    footprint_class = _footprint_class(model_storage)
 
     if event_ids is None:
         report.warning('footprint.events', 'no events file resolved, footprint contents not checked')
+        _check_index_without_events(report, model_storage, footprint_class)
         return summary
     event_ids = np.asarray(event_ids)
     if max_events and len(event_ids) > max_events:
@@ -363,59 +480,108 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         report.info('footprint.sample', f'checked a sample of {max_events} events')
 
     noncontiguous, ap_zero, bad_intensity, bad_sum, dups = (_Collector() for _ in range(5))
+    portfolio_aps = None if portfolio_areaperils is None else np.unique(portfolio_areaperils)
+    scope = None if full_model else portfolio_aps
+    drop_out_of_scope = scope is not None and footprint_class in ROW_FILTERING_FOOTPRINTS
     hits = []
+    intensity_bins_hit = []
+    outside_portfolio = []
+    dynamic_data = False
     cwd = os.getcwd()
     try:
-        # the dynamic footprint reads input/sections.csv and input/keys.csv relative to the run directory
+        # the dynamic footprint reads input/sections.csv relative to the run directory. It is given the areaperils, as gulmc
+        # gives them; without them it reads input/keys.csv, which is not there when the keys are written as parquet
         os.chdir(run_dir)
-        with Footprint.load(model_storage) as footprint:
+        dynamic_areaperils = portfolio_aps if footprint_class is FootprintParquetDynamic else None
+        with Footprint.load(model_storage, areaperil_ids=dynamic_areaperils) as footprint:
             nib = summary.num_intensity_bins = int(footprint.num_intensity_bins)
+            # a dynamic footprint gives every row intensity_bin_id 0 and bins the intensity at run time
+            dynamic_data = isinstance(footprint, FootprintParquetDynamic)
+            _check_footprint_index(report, footprint)
+            if portfolio_aps is not None and not dynamic_data:
+                summary.areaperil_ids = portfolio_aps
+                summary.areaperil_hit_bins = np.zeros((len(portfolio_aps), nib // 8 + 1), dtype=np.uint8)
             for event_id in event_ids:
                 event = footprint.get_event(event_id)
                 if event is None or len(event) == 0:
-                    summary.missing_events.append(int(event_id))
+                    # a dynamic footprint only builds an event for the portfolio's sections it affects
+                    (outside_portfolio if dynamic_data else summary.missing_events).append(int(event_id))
                     continue
                 summary.events_checked += 1
+                if drop_out_of_scope:
+                    event = event[np.isin(event['areaperil_id'], scope)]
+                    if not len(event):
+                        continue
                 ap, ib, pr = event['areaperil_id'], event['intensity_bin_id'], event['probability']
                 starts = np.r_[0, np.flatnonzero(ap[1:] != ap[:-1]) + 1]
                 unique_ap = np.unique(ap)
-                if len(starts) != len(unique_ap):
+                in_scope = np.ones(len(ap), dtype=bool) if scope is None else np.isin(ap, scope)
+                # gulmc stores an areaperil's rows once per run of them, so a split is corrupt even when the rows
+                # between are for areaperils the portfolio does not use
+                run_aps = np.sort(ap[starts])
+                split = run_aps[1:][run_aps[1:] == run_aps[:-1]]
+                if len(split if scope is None else np.intersect1d(split, scope)):
                     noncontiguous.add([int(event_id)])
-                if unique_ap[0] == 0:
+                if scope is None and unique_ap[0] == 0:
                     ap_zero.add([int(event_id)])
-                if not dynamic:
-                    bad = (ib < 1) | (ib > nib)
+                if not dynamic_data:
+                    bad = ((ib < 1) | (ib > nib)) & in_scope
                     if bad.any():
                         bad_intensity.add([f'event {event_id} areaperil {a} intensity {b}' for a, b in zip(ap[bad][:3], ib[bad][:3])], int(bad.sum()))
                 sums = np.add.reduceat(pr.astype(np.float64), starts)
-                bad = np.abs(sums - 1) > PROB_TOLERANCE
+                bad = (np.abs(sums - 1) > PROB_TOLERANCE) & in_scope[starts]
                 if bad.any():
                     bad_sum.add([f'event {event_id} areaperil {a}: {s:.6f}' for a, s in zip(ap[starts][bad][:3], sums[bad][:3])], int(bad.sum()))
-                order = np.lexsort((ib, ap))
-                dup = (ap[order][1:] == ap[order][:-1]) & (ib[order][1:] == ib[order][:-1])
-                if dup.any():
-                    dups.add([f'event {event_id} areaperil {a}' for a in ap[order][1:][dup][:3]], int(dup.sum()))
-                if portfolio_areaperils is not None:
-                    hits.append(np.intersect1d(unique_ap, portfolio_areaperils, assume_unique=True))
+                if not dynamic_data:
+                    order = np.lexsort((ib, ap))
+                    dup = (ap[order][1:] == ap[order][:-1]) & (ib[order][1:] == ib[order][:-1]) & in_scope[order][1:]
+                    if dup.any():
+                        dups.add([f'event {event_id} areaperil {a}' for a in ap[order][1:][dup][:3]], int(dup.sum()))
+                if portfolio_aps is not None:
+                    hits.append(np.intersect1d(unique_ap, portfolio_aps, assume_unique=True))
+                intensity_bins_hit.append(np.unique(ib[in_scope & (pr > 0)]))
+                if summary.areaperil_hit_bins is not None:
+                    hit = (pr > 0) & (ib >= 1) & (ib <= nib) & (in_scope if scope is not None else np.isin(ap, portfolio_aps))
+                    _mark_hit_bins(summary.areaperil_hit_bins, np.searchsorted(portfolio_aps, ap[hit]), ib[hit])
     except Exception as e:
         report.error('footprint.load', f'{type(e).__name__}: {e}')
         return summary
     finally:
         os.chdir(cwd)
 
+    if dynamic_data and not dynamic:
+        report.error('footprint.dynamic_option',
+                     'the model data has a dynamic footprint but dynamic_footprint is off, so the run reads every row as '
+                     'intensity_bin_id 0, which wraps to the last intensity bin (wrong losses); set dynamic_footprint for the run, '
+                     'and for the check if it was not given it')
     noncontiguous.report(report, ERROR, 'footprint.areaperil_contiguous',
                          'rows for an areaperil are not contiguous within an event (corrupts gulmc item buffers)')
-    ap_zero.report(report, WARNING, 'footprint.areaperil_zero', 'events contain areaperil_id 0, which the kernels skip')
-    if not dynamic:
-        bad_intensity.report(report, ERROR, 'footprint.intensity_range',
-                             f'intensity_bin_id outside 1..{summary.num_intensity_bins} (out-of-bounds read at run time)')
+    if scope is None:
+        ap_zero.report(report, WARNING, 'footprint.areaperil_zero', 'events contain areaperil_id 0, which the kernels skip')
     bad_sum.report(report, ERROR, 'footprint.probability_sum',
                    f'probabilities per (event, areaperil) do not sum to 1 (tol {PROB_TOLERANCE})')
-    dups.report(report, ERROR, 'footprint.duplicates', 'duplicate (areaperil_id, intensity_bin_id) rows within an event')
-    report.missing('footprint.events_present', 'events in the selected event set have no footprint (they produce no loss)',
-                   summary.missing_events, level=WARNING)
-    if portfolio_areaperils is not None:
+    if dynamic_data:
+        if outside_portfolio and not summary.events_checked and portfolio_aps is not None and len(portfolio_aps):
+            if summary.sampled:
+                report.warning('footprint.events_outside_portfolio', f'none of the {len(event_ids)} sampled events affects the portfolio\'s '
+                               'sections (--check-max-events 0 checks every event)', outside_portfolio)
+            else:
+                report.error('footprint.events_outside_portfolio', 'no event affects the portfolio\'s sections: every loss will be zero',
+                             outside_portfolio)
+        elif outside_portfolio:
+            report.info('footprint.events_outside_portfolio',
+                        'checked events that affect none of the portfolio\'s sections, so give it no loss', outside_portfolio)
+    else:
+        bad_intensity.report(report, ERROR, 'footprint.intensity_range',
+                             f'intensity_bin_id outside 1..{summary.num_intensity_bins} (out-of-bounds read at run time)')
+        dups.report(report, ERROR, 'footprint.duplicates', 'duplicate (areaperil_id, intensity_bin_id) rows within an event')
+        report.missing('footprint.events_present', f'{len(summary.missing_events)} of the {len(event_ids)} checked events in the '
+                       'selected event set have no footprint (they produce no loss)', summary.missing_events, level=WARNING)
+    if portfolio_aps is not None:
         summary.hit_areaperils = np.unique(np.concatenate(hits)) if hits else np.empty(0, dtype=areaperil_int)
+    # a dynamic footprint's bins are only known at run time
+    if intensity_bins_hit and not dynamic_data:
+        summary.hit_intensity_bins = np.unique(np.concatenate(intensity_bins_hit))
     return summary
 
 
