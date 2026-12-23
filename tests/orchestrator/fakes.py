@@ -509,3 +509,25 @@ class BlockedSecondChunkGul(FakeGul):
             while not os.path.exists(marker) and time.monotonic() < deadline:
                 time.sleep(0.05)
         super().process_event(event_id, out)
+
+
+HELD_FILE_PREFIX = 'held_'
+RELEASE_FILE = 'release'
+
+
+class HeldGul(FakeGul):
+    """FakeGul whose worker, on its first event, writes ``held_<pid>`` in the run directory and waits there, inside its
+    chunk, until ``release`` exists. The wait is bounded only so that a broken test cannot leave a worker behind."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.held = False
+
+    def process_event(self, event_id, out):
+        if not self.held:
+            self.held = True
+            Path(self.run_dir, f'{HELD_FILE_PREFIX}{os.getpid()}').touch()
+            deadline = time.monotonic() + MARKER_TIMEOUT
+            while not os.path.exists(os.path.join(self.run_dir, RELEASE_FILE)) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        super().process_event(event_id, out)

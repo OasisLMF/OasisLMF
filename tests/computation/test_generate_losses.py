@@ -1,4 +1,5 @@
 
+import functools
 import io
 import pathlib
 import os
@@ -16,7 +17,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from oasislmf.utils.exceptions import OasisException
-from oasislmf.computation.generate.losses import GenerateLosses
+from oasislmf.computation.generate.losses import GenerateLosses, GenerateLossesBase, runner_takes_orchestrator
+from oasislmf.execution import runner as builtin_runner
+from oasislmf.execution.bash import genbash
 from oasislmf.manager import OasisManager
 from oasislmf.pytools.common.input_files import read_coverage_buildings
 from oasislmf.utils.log import LoggingContext
@@ -721,39 +724,210 @@ class TestGenLosses(ComputationChecker):
         self.assertTrue(mock_run_func.call_args.kwargs['orchestrator'])
         self.assertFalse(any("doesn't accept new runner arguments" in str(w.message) for w in caught))
 
-    def _run_with_supplier_runner(self, run):
-        """generate_losses with the orchestrator on and ``run`` as the supplier model runner's ``run``."""
-        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
-        self.manager.generate_files(**self.args_gen_files_gul)
-        module = types.SimpleNamespace(run=run)
+    SUPPLIER_RUNNER_WARNING = "supplier.supplier_model_runner.{} does not take an 'orchestrator' argument"
+    OLD_RUNNER_WARNING = "supplier.supplier_model_runner doesn't accept new runner arguments"
+
+    def _run_supplier_runner(self, module, orchestrator):
+        """generate_losses with ``module`` as the model's supplier_model_runner.
+
+        Returns:
+            types.SimpleNamespace: ``warnings``, the messages of the warnings raised; ``logs``, the step's log lines;
+            ``script``, whether run_kernel.sh was written.
+        """
         with self.tmp_dir() as model_run_dir, warnings.catch_warnings(record=True) as caught, \
+                self.assertLogs('oasislmf.computation.base', level='INFO') as logs, \
                 patch.object(GenerateLosses, '_get_model_runner', return_value=(module, 'supplier')):
             warnings.simplefilter('always')
-            self.manager.generate_losses(**{**self.min_args, 'model_run_dir': model_run_dir, 'orchestrator': True})
-        return [str(w.message) for w in caught]
+            self.manager.generate_losses(**{**self.min_args, 'model_run_dir': model_run_dir, 'orchestrator': orchestrator})
+            script = os.path.isfile(os.path.join(model_run_dir, 'run_kernel.sh'))
+        return types.SimpleNamespace(warnings=[str(w.message) for w in caught], logs='\n'.join(logs.output), script=script)
 
-    def test_losses__orchestrator__passes_through_a_supplier_runner_with_kwargs(self):
+    def _run_supplier_runner_with_and_without_orchestrator(self, run):
+        """Run ``run`` as a supplier runner's ``run``, with the orchestrator off then on.
+
+        Returns:
+            tuple: the keyword arguments of each call of ``run``, and the ``_run_supplier_runner`` result of each run.
+        """
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
         calls = []
 
-        def run(analysis_settings, **params):
-            calls.append(params)
+        @functools.wraps(run)
+        def recorded(analysis_settings, **kwargs):
+            calls.append(kwargs)
+            return run(analysis_settings, **kwargs)
 
-        messages = self._run_with_supplier_runner(run)
-        self.assertEqual(1, len(calls))
-        self.assertTrue(calls[0]['orchestrator'])
-        self.assertFalse(any("doesn't accept new runner arguments" in m for m in messages))
+        module = types.SimpleNamespace(run=recorded)
+        results = [self._run_supplier_runner(module, orchestrator) for orchestrator in (False, True)]
+        return calls, results
+
+    def _assert_runner_args_as_without_orchestrator(self, run, script_written):
+        """With the orchestrator on, a supplier runner that does not name it gets the arguments it gets with it off
+        (those of main), and a warning says that the bash script runs."""
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(2, len(calls))
+        self.assertNotIn('orchestrator', calls[1])
+        self.assertEqual(sorted(calls[0]), sorted(calls[1]))
+        run_dependent = {'filename', 'socket_server_port'}
+        self.assertEqual({k: v for k, v in calls[0].items() if k not in run_dependent},
+                         {k: v for k, v in calls[1].items() if k not in run_dependent})
+        for result in (off, on):
+            self.assertEqual(script_written, result.script)
+            self.assertFalse(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+        self.assertNotIn(self.SUPPLIER_RUNNER_WARNING.format('run'), off.logs)
+        self.assertIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
+
+    def test_losses__orchestrator__supplier_runner_shaped_like_the_builtin_one__runs_bash(self):
+        """Named parameters and **kwargs passed on to genbash, as oasislmf's own runner.run up to 2.5.10."""
+        def run(analysis_settings, number_of_processes=-1, set_alloc_rule_gul=None, set_alloc_rule_il=None, set_alloc_rule_ri=None,
+                run_debug=False, custom_gulcalc_cmd=None, custom_gulcalc_log_start=None, custom_gulcalc_log_finish=None,
+                custom_get_getmodel_cmd=None, custom_gulcalc_supports_packing=False, filename='run_kernel.sh',
+                df_engine='oasis_data_manager.df_reader.reader.OasisPandasReader', model_df_engine=None, dynamic_footprint=False,
+                resource_monitor_interval=1, disable_resource_report=False, log_level=None, **kwargs):
+            genbash(number_of_processes, analysis_settings, gul_alloc_rule=set_alloc_rule_gul, il_alloc_rule=set_alloc_rule_il,
+                    ri_alloc_rule=set_alloc_rule_ri, bash_trace=run_debug, filename=filename, _get_getmodel_cmd=custom_get_getmodel_cmd,
+                    custom_gulcalc_log_start=custom_gulcalc_log_start, custom_gulcalc_log_finish=custom_gulcalc_log_finish,
+                    model_df_engine=model_df_engine or df_engine, dynamic_footprint=dynamic_footprint, log_level=log_level, **kwargs)
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=True)
+
+    def test_losses__orchestrator__supplier_runner_with_every_argument_and_no_kwargs__keeps_them(self):
+        """Not downgraded to the old argument set because it has no ``orchestrator`` parameter."""
+        def run(analysis_settings, number_of_processes, filename, num_reinsurance_iterations, set_alloc_rule_gul, set_alloc_rule_il,
+                set_alloc_rule_ri, num_gul_per_lb, num_fm_per_lb, run_debug, stderr_guard, fifo_tmp_dir, custom_gulcalc_cmd,
+                custom_gulcalc_log_start, custom_gulcalc_log_finish, custom_gulcalc_supports_packing, gulmc, gul_random_generator,
+                gulmc_effective_damageability, gulmc_vuln_cache_size, section_merge, fmpy_low_memory, fmpy_sort_output,
+                summarypy_low_memory, event_shuffle, peril_filter, join_summary_info, model_df_engine, dynamic_footprint, analysis_pk,
+                socket_server_size, socket_server_port, resource_monitor_interval, disable_resource_report, log_level,
+                model_py_server=False):
+            pass
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=False)
+
+    def test_losses__orchestrator__supplier_runner_calling_genbash_with_its_own_arguments__says_bash_runs(self):
+        def run(analysis_settings, number_of_processes=-1, filename='run_kernel.sh', **kwargs):
+            genbash(number_of_processes, analysis_settings, filename=filename)
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=True)
+
+    def test_losses__orchestrator__supplier_runner_naming_orchestrator__receives_it(self):
+        def run(analysis_settings, orchestrator=False, **kwargs):
+            pass
+
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual([False, True], [call.get('orchestrator', False) for call in calls])
+        self.assertEqual(sorted(calls[0]), sorted(set(calls[1]) - {'orchestrator'}))
+        self.assertNotIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
 
     def test_losses__orchestrator__old_supplier_runner_falls_back_to_the_old_arguments(self):
-        calls = []
-
         def run(analysis_settings, number_of_processes, filename, num_reinsurance_iterations, run_debug, stderr_guard,
                 gul_legacy_stream, set_alloc_rule_gul=None, set_alloc_rule_il=None, set_alloc_rule_ri=None, fifo_tmp_dir=True,
                 custom_gulcalc_cmd=None):
-            calls.append(filename)
+            pass
 
-        messages = self._run_with_supplier_runner(run)
-        self.assertEqual(1, len(calls))
-        self.assertTrue(any("supplier.supplier_model_runner doesn't accept new runner arguments" in m for m in messages))
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(4, len(calls))
+        self.assertEqual(calls[1], {**calls[3], 'filename': calls[1]['filename']})
+        self.assertFalse(calls[3]['gul_legacy_stream'])
+        for result in (off, on):
+            self.assertTrue(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+        self.assertIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
+
+    def test_losses__supplier_runner__type_error_while_running__retried_with_the_old_arguments_as_on_main(self):
+        """Without the orchestrator in its arguments, any TypeError of a supplier runner is taken for an old signature."""
+        def run(analysis_settings, **kwargs):
+            if 'log_level' in kwargs:
+                raise TypeError("old_genbash() got an unexpected keyword argument 'log_level'")
+
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(4, len(calls))
+        self.assertEqual(sorted(calls[0]), sorted(calls[2]))
+        self.assertEqual(sorted(calls[1]), sorted(calls[3]))
+        self.assertIn('gul_legacy_stream', calls[3])
+        for result in (off, on):
+            self.assertTrue(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+
+    def test_losses__orchestrator__chunk_and_output_steps_of_a_supplier_runner(self):
+        """run_analysis and run_outputs get the option only when they name it; else a warning says bash runs."""
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        received = []
+
+        def run_analysis(**params):
+            received.append(params)
+
+        def run_outputs(**params):
+            received.append(params)
+
+        def run_analysis_with_orchestrator(orchestrator=False, **params):
+            received.append({**params, 'orchestrator': orchestrator})
+
+        def run_outputs_with_orchestrator(orchestrator=False, **params):
+            received.append({**params, 'orchestrator': orchestrator})
+
+        for module, takes_it in ((types.SimpleNamespace(run_analysis=run_analysis, run_outputs=run_outputs), False),
+                                 (types.SimpleNamespace(run_analysis=run_analysis_with_orchestrator,
+                                                        run_outputs=run_outputs_with_orchestrator), True)):
+            with self.subTest(takes_it=takes_it), self.tmp_dir() as model_run_dir, \
+                    self.assertLogs('oasislmf.computation.base', level='INFO') as logs, \
+                    patch.object(GenerateLossesBase, '_get_model_runner', return_value=(module, 'supplier')):
+                received.clear()
+                call_args = {**self.min_args, 'model_run_dir': model_run_dir, 'max_process_id': 2, 'orchestrator': True}
+                self.manager.generate_losses_dir(**call_args)
+                self.manager.generate_losses_partial(**{**call_args, 'process_number': 2})
+                self.manager.generate_losses_output(**call_args)
+                self.assertEqual([takes_it, takes_it], [params.get('orchestrator', False) for params in received])
+                for function_name in ('run_analysis', 'run_outputs'):
+                    self.assertEqual(not takes_it, self.SUPPLIER_RUNNER_WARNING.format(function_name) in '\n'.join(logs.output))
+
+    @patch('oasislmf.execution.runner.run_outputs')
+    @patch('oasislmf.execution.runner.run_analysis')
+    def test_losses__orchestrator__supplier_runner_reexporting_the_builtin_chunk_and_output_functions(self, mock_run_analysis,
+                                                                                                    mock_run_outputs):
+        """A supplier_model_runner.py that imports everything from oasislmf's runner and overrides only ``run`` gets the
+        option in the chunk and output steps, whose functions are oasislmf's own."""
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        with self.tmp_dir() as tmp, self.tmp_dir() as model_run_dir, \
+                self.assertLogs('oasislmf.computation.base', level='INFO') as logs:
+            package_dir = os.path.join(tmp, 'runner_reexporting_the_builtin_one')
+            os.makedirs(package_dir)
+            with open(os.path.join(package_dir, 'supplier_model_runner.py'), 'w') as f:
+                f.write("from oasislmf.execution.runner import *  # noqa: F401,F403\n\n\n"
+                        "def run(analysis_settings, **kwargs):\n"
+                        "    pass\n")
+            call_args = {**self.min_args, 'model_run_dir': model_run_dir, 'max_process_id': 2, 'orchestrator': True,
+                         'model_package_dir': package_dir}
+            self.manager.generate_losses_dir(**call_args)
+            self.manager.generate_losses_partial(**{**call_args, 'process_number': 2})
+            self.manager.generate_losses_output(**call_args)
+        self.assertTrue(mock_run_analysis.call_args.kwargs['orchestrator'])
+        self.assertTrue(mock_run_outputs.call_args.kwargs['orchestrator'])
+        self.assertNotIn("does not take an 'orchestrator' argument", '\n'.join(logs.output))
+
+    def test_runner_takes_orchestrator__by_name_or_unchanged_from_the_builtin_runner(self):
+        def by_name(analysis_settings, orchestrator=False, **kwargs):
+            pass
+
+        def keyword_only(*, orchestrator=False, **params):
+            pass
+
+        def through_kwargs(analysis_settings, **kwargs):
+            pass
+
+        cases = [
+            (builtin_runner, 'run_analysis', True),
+            (types.SimpleNamespace(run_analysis=builtin_runner.run_analysis), 'run_analysis', True),
+            (types.SimpleNamespace(run_outputs=builtin_runner.run_outputs), 'run_outputs', True),
+            (types.SimpleNamespace(run=by_name), 'run', True),
+            (types.SimpleNamespace(run_analysis=keyword_only), 'run_analysis', True),
+            (types.SimpleNamespace(run=through_kwargs), 'run', False),
+            (types.SimpleNamespace(run_analysis=functools.partial(builtin_runner.run_analysis)), 'run_analysis', False),
+            (types.SimpleNamespace(), 'run_outputs', False),
+        ]
+        for module, function_name, expected in cases:
+            with self.subTest(function=getattr(module, function_name, None), name=function_name):
+                self.assertEqual(expected, runner_takes_orchestrator(module, function_name))
 
     @patch('oasislmf.execution.runner.run_outputs')
     @patch('oasislmf.execution.runner.run_analysis')

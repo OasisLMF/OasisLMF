@@ -3,17 +3,18 @@ import copy
 import json
 import logging
 import os
+import random
 import shutil
 
 import numpy as np
 import pytest
 
 from oasislmf.execution import bash
-from oasislmf.execution.orchestrator import cli, inline, pool
+from oasislmf.execution.orchestrator import cli, inline, outputs, pool
 from oasislmf.execution.orchestrator.chunks import make_chunks, read_events
 from oasislmf.execution.orchestrator.outputs import (JobError, check_independent, isolated_logging, job_inputs, job_label,
                                                      job_outputs, jobs_for_chunks, run_job, run_jobs)
-from oasislmf.execution.orchestrator.plan import OutputJob, plan_from_bash_params
+from oasislmf.execution.orchestrator.plan import OUTPUT_KWARGS, OutputJob, plan_from_bash_params
 from oasislmf.pytools.elt.data import SELT_headers
 from oasislmf.pytools.utils import redirect_logging
 from tests.orchestrator.tools.compare_outputs import compare_trees_bytes, list_files
@@ -112,6 +113,139 @@ def test_plan_jobs_are_independent_and_conflicts_are_detected(tmp_path):
     with pytest.raises(ValueError, match='share a work sub-directory'):
         check_independent([OutputJob('aalpy', {'subfolder': 's', 'aal': 'output/a.csv'}),
                            OutputJob('lecpy', {'subfolder': 's', 'ept': 'output/e.csv'})])
+
+
+def _pairwise_overlaps(path, other):
+    path, other = os.path.normpath(path), os.path.normpath(other)
+    return path == other or path.startswith(other + os.sep) or other.startswith(path + os.sep)
+
+
+def pairwise_check_independent(jobs):
+    """check_independent as it was before its path indexes: every pair of jobs compared path by path."""
+    jobs = [OutputJob.from_dict(j) if isinstance(j, dict) else j for j in jobs]
+    for i, a in enumerate(jobs):
+        for b in jobs[i + 1:]:
+            reason = None
+            if any(_pairwise_overlaps(x, y) for x in job_outputs(a) for y in job_outputs(b)):
+                reason = 'write the same file'
+            elif any(_pairwise_overlaps(x, y) for x in job_inputs(a) for y in job_outputs(b)) or \
+                    any(_pairwise_overlaps(x, y) for x in job_inputs(b) for y in job_outputs(a)):
+                reason = "read each other's output"
+            elif a.tool != 'katpy' and b.tool != 'katpy' and any(_pairwise_overlaps(x, y) for x in job_inputs(a) for y in job_inputs(b)):
+                reason = 'share a work sub-directory'
+            if reason:
+                raise ValueError(f'output jobs [{job_label(a)}] and [{job_label(b)}] {reason}; they cannot run in any order')
+
+
+def independence_error(check, jobs):
+    """The message ``check`` raises for ``jobs``, or None when it finds them independent."""
+    try:
+        check(jobs)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def aal_job(subfolder, aal, alct=None):
+    return OutputJob('aalpy', {'subfolder': subfolder, 'aal': aal, 'alct': alct})
+
+
+def lec_job(subfolder, ept, psept=None):
+    return OutputJob('lecpy', {'subfolder': subfolder, 'ept': ept, 'psept': psept})
+
+
+LAYOUTS = {
+    'independent': [selt_job('output/a.csv', 'work/kat/a_P1', 'work/kat/a_P2'), selt_job('output/b.csv', 'work/kat/b_P1'),
+                    aal_job('s_aal', 'output/s_palt.csv', 'output/s_alct.csv'), lec_job('s_lec', 'output/s_ept.csv')],
+    'prefix of a name, not a directory': [selt_job('output/a.csv', 'work/kat/a_P1'), selt_job('output/a.csv.bak', 'work/kat/a_P10'),
+                                          aal_job('s', 'output/s1.csv'), lec_job('s2', 'output/s2.csv')],
+    'katpy jobs read the same files': [selt_job('output/a.csv', 'work/kat/a_P1'), selt_job('output/b.csv', 'work/kat/a_P1')],
+    'same output': [selt_job('output/x.csv', 'work/a.csv'), selt_job('output/x.csv', 'work/b.csv')],
+    'same output once normalised': [selt_job('output/x.csv', 'work/a.csv'), aal_job('s', './output/../output/x.csv')],
+    'output inside an output': [aal_job('s', 'output/x'), lec_job('t', 'output/x/ept.csv')],
+    'reads an output': [selt_job('output/x.csv', 'work/a.csv'), selt_job('output/y.csv', 'output/x.csv')],
+    'earlier job reads a later one': [selt_job('output/y.csv', 'output/x.csv'), selt_job('output/x.csv', 'work/a.csv')],
+    'reads a directory holding an output': [OutputJob('katpy', {'out': 'output/y.csv', 'dir_in': 'work/kat'}),
+                                            aal_job('s', 'work/kat/stray.csv')],
+    'writes into a work sub-directory': [aal_job('s', 'output/s.csv'), lec_job('t', 'work/s/ept.csv')],
+    'share a work sub-directory': [aal_job('s', 'output/a.csv'), lec_job('s', 'output/e.csv')],
+    'nested work sub-directories': [aal_job('s', 'output/a.csv'), lec_job('s/lec_files', 'output/e.csv')],
+    'several conflicts, first pair wins': [selt_job('output/a.csv', 'work/kat/a_P1'), aal_job('s', 'output/b.csv'),
+                                           lec_job('s', 'output/c.csv'), selt_job('output/b.csv', 'work/kat/b_P1'),
+                                           selt_job('output/a.csv', 'work/kat/c_P1')],
+    'two reasons for one pair, first reason wins': [aal_job('s', 'output/x.csv', 'work/t/alct.csv'),
+                                                    lec_job('t', 'output/x.csv')],
+    'job in the list twice': [selt_job('output/a.csv', 'work/kat/a_P1')] * 2,
+}
+
+
+@pytest.mark.parametrize('layout', sorted(LAYOUTS))
+def test_check_independent_finds_the_conflicts_comparing_every_pair_finds(layout):
+    jobs = LAYOUTS[layout]
+    expected = independence_error(pairwise_check_independent, jobs)
+    assert independence_error(check_independent, jobs) == expected
+    assert independence_error(check_independent, [job.to_dict() for job in jobs]) == expected
+    assert (expected is None) == layout.startswith(('independent', 'prefix of', 'katpy jobs read'))
+
+
+def random_job(rng, paths, folders):
+    """A job of a random tool whose paths are drawn from small sets, so that some overlap."""
+    tool = rng.choice(['katpy', 'katpy', 'aalpy', 'lecpy'])
+    if tool == 'katpy':
+        kwargs = {'out': rng.choice(paths), 'files_in': rng.sample(paths, rng.randint(0, 3))}
+        if rng.random() < 0.2:
+            kwargs['dir_in'] = rng.choice(paths)
+        return OutputJob('katpy', kwargs)
+    first, second = OUTPUT_KWARGS[tool]
+    return OutputJob(tool, {'subfolder': rng.choice(folders), first: rng.choice(paths),
+                            second: rng.choice(paths + [None])})
+
+
+def test_check_independent_agrees_with_comparing_every_pair_on_random_layouts():
+    rng = random.Random(2304)
+    paths = ['output/a.csv', 'output/b.csv', 'output/a', 'output/a/x.csv', 'output', 'outputs/a.csv', './output/b.csv',
+             'work/kat/a_P1', 'work/kat/a_P2', 'work/kat/a_P10', 'work/kat', 'work/s', 'work/s/aal_files/0.bin',
+             'work/s2/x', 'work/t/../s', 'work']
+    folders = ['s', 's2', 't', 's/aal_files', 'kat', '../output', 'u']
+    outcomes = set()
+    for _ in range(3000):
+        jobs = [random_job(rng, paths, folders) for _ in range(rng.randint(1, 6))]
+        expected = independence_error(pairwise_check_independent, jobs)
+        assert independence_error(check_independent, jobs) == expected, jobs
+        outcomes.add(expected.split('] ')[-1] if expected else None)
+    assert outcomes == {None, "write the same file; they cannot run in any order",
+                        "read each other's output; they cannot run in any order",
+                        "share a work sub-directory; they cannot run in any order"}
+
+
+def test_check_independent_normalises_each_path_once_and_compares_no_pair(monkeypatch):
+    """288 output jobs over 200 chunks: about 8 million path comparisons pair by pair, none with the indexes."""
+    n_chunks, n_sets = 200, 72
+    jobs = []
+    for s in range(1, n_sets + 1):
+        jobs.append(OutputJob('katpy', {'out': f'output/gul_S{s}_selt.csv', 'selt': True,
+                                        'files_in': [f'work/kat/gul_S{s}_selt_P{k}' for k in range(1, n_chunks + 1)]}))
+        jobs.append(OutputJob('katpy', {'out': f'output/gul_S{s}_splt.csv', 'splt': True,
+                                        'files_in': [f'work/kat/gul_S{s}_splt_P{k}' for k in range(1, n_chunks + 1)]}))
+        jobs.append(aal_job(f'gul_S{s}_summary_palt', f'output/gul_S{s}_palt.csv', f'output/gul_S{s}_alct.csv'))
+        jobs.append(lec_job(f'gul_S{s}_summaryleccalc', f'output/gul_S{s}_ept.csv', f'output/gul_S{s}_psept.csv'))
+    n_paths = sum(len(job_outputs(job)) + len(job_inputs(job)) for job in jobs)
+    normpath = os.path.normpath
+    calls = []
+
+    def counting_normpath(path):
+        calls.append(path)
+        return normpath(path)
+
+    def no_pairwise_comparison(path, other):
+        raise AssertionError('independent jobs compared pair by pair')
+
+    monkeypatch.setattr(outputs, '_overlaps', no_pairwise_comparison)
+    monkeypatch.setattr(os.path, 'normpath', counting_normpath)
+    check_independent(jobs)
+    monkeypatch.undo()
+    assert len(jobs) == 288 and n_paths > 2 * n_sets * n_chunks
+    assert len(calls) == n_paths
 
 
 @redirect_logging(exec_name='fakepy')

@@ -21,9 +21,10 @@ from oasislmf.execution.resource_monitor import ORCHESTRATOR_TOOL, ORCHESTRATOR_
 
 from tests.bash_support import bash_available
 
-from .fakes import (CRASH_EVENT, FAKE_FACTORIES, FAKES, FM_RAISE_EVENT, HANG_EVENT, RAISE_EVENT, TAPS, TIMEOUT, TREE_FACTORY_STRINGS,
-                    FakeFm, FakeGul, check_fake_outputs, deadline, descendants, expected_tree_files, fake_headers, make_spec,
-                    make_tree_spec, read_tree_files, run_pool)
+from tests.orchestrator.conftest import REPO_ROOT
+from .fakes import (CRASH_EVENT, FAKE_FACTORIES, FAKES, FM_RAISE_EVENT, HANG_EVENT, HELD_FILE_PREFIX, RAISE_EVENT, RELEASE_FILE, TAPS,
+                    TIMEOUT, TREE_FACTORY_STRINGS, FakeFm, FakeGul, check_fake_outputs, deadline, descendants, expected_tree_files,
+                    fake_headers, make_spec, make_tree_spec, read_tree_files, run_pool)
 from .tools.compare_streams import compare_dirs_bytes
 from .tools.reference_streams import DEFAULT_GUL_ARGS
 
@@ -385,6 +386,81 @@ def test_pool_failure_terminates_hanging_workers_and_their_children(tmp_path, ru
         time.sleep(0.05)
     assert not psutil.pid_exists(grandchild) or psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
     assert descendants() == []
+
+
+POOL_PROCESS = """
+import sys
+import numpy as np
+from oasislmf.execution.orchestrator import pool
+from tests.orchestrator.fakes import FAKE_FACTORIES, FAKES, TAPS, make_spec
+run_dir, out_dir = sys.argv[1:3]
+chunks = [np.arange(1, 6, dtype=np.int32), np.arange(6, 11, dtype=np.int32)]
+pool.run_chunks(make_spec(run_dir), chunks, out_dir, TAPS, 2, factories={**FAKE_FACTORIES, 'gul': FAKES + ':HeldGul'})
+"""
+
+
+def running(processes):
+    """The processes still running, a zombie (exited, not yet reaped) counting as exited."""
+    alive = []
+    for proc in processes:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                alive.append(proc)
+        except psutil.NoSuchProcess:
+            pass
+    return alive
+
+
+def add_descendants(processes, popen):
+    """Add the live descendants of the process ``popen`` started to ``processes`` (pid -> psutil.Process)."""
+    with contextlib.suppress(psutil.NoSuchProcess):
+        for proc in psutil.Process(popen.pid).children(recursive=True):
+            processes.setdefault(proc.pid, proc)
+
+
+def wait_until_exited(processes):
+    """Poll until none of ``processes`` is running, for at most TIMEOUT seconds; return those still running."""
+    wait_until = time.monotonic() + TIMEOUT
+    while running(processes) and time.monotonic() < wait_until:
+        time.sleep(0.1)
+    return running(processes)
+
+
+def test_workers_exit_when_the_pool_process_is_killed_mid_chunk(tmp_path, run_dir):
+    """The workers of a pool whose process is killed (no stop, no terminate) exit once their chunk is done: the
+    connection to the pool is closed, and reporting the chunk fails.
+
+    Whatever fails, every process the pool started is released and killed before the test ends.
+    """
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join(p for p in (str(REPO_ROOT), os.environ.get('PYTHONPATH')) if p)}
+    parent = subprocess.Popen([sys.executable, '-c', POOL_PROCESS, str(run_dir), str(tmp_path / 'out')], cwd=tmp_path, env=env)
+    spawned = {}
+    try:
+        held = []
+        wait_until = time.monotonic() + TIMEOUT
+        while len(held) < 2 and parent.poll() is None and time.monotonic() < wait_until:
+            time.sleep(0.1)
+            add_descendants(spawned, parent)
+            held = sorted(run_dir.glob(f'{HELD_FILE_PREFIX}*'))
+        assert len(held) == 2, f'the pool process exited with {parent.poll()} before both workers held a chunk'
+        add_descendants(spawned, parent)
+        pids = [int(path.name[len(HELD_FILE_PREFIX):]) for path in held]
+        workers = [spawned.setdefault(pid, psutil.Process(pid)) for pid in pids]
+        parent.kill()
+        parent.wait(TIMEOUT)
+        assert running(workers) == workers
+        (run_dir / RELEASE_FILE).touch()
+        assert wait_until_exited(workers) == []
+    finally:
+        (run_dir / RELEASE_FILE).touch()
+        if parent.poll() is None:
+            add_descendants(spawned, parent)
+            parent.kill()
+            parent.wait(TIMEOUT)
+        for proc in running(spawned.values()):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                proc.kill()
+        wait_until_exited(spawned.values())
 
 
 def kernel_spec(kernel_run):

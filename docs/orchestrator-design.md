@@ -660,7 +660,9 @@ pool answers `ready` with `job` messages (index, tool, kwargs), and a worker clo
 before its first job to free the chain's memory. `outputs.run_job` calls the tool's `main()`
 in-process with the run directory as cwd and logging isolated per job. `check_independent`
 rejects jobs that share outputs, read each other's outputs or share a `work/` subfolder,
-before any chunk runs. Stats gain `jobs`, `output_seconds` and per-worker `job_seconds`.
+before any chunk runs; it looks each normalised path up in indexes of the paths written and
+read, so its cost grows with the number of paths, not with the square of the number of jobs.
+Stats gain `jobs`, `output_seconds` and per-worker `job_seconds`.
 PiWind K4 through the pool, 4 workers: `work/` and `output/` byte-identical to the K4_S10
 reference (288 files); 54 output jobs take 1.3 s.
 
@@ -700,7 +702,12 @@ manifest.
   `GenerateLosses` (so `oasislmf model run` and `model generate-losses`), `GenerateLossesPartial`
   (`generate-losses-chunk`) and `GenerateLossesOutput` (`generate-losses-output`). It reaches
   `runner.run(orchestrator=True)`, or `bash_params['orchestrator']` for `run_analysis` and
-  `run_outputs`, only when set, so supplier runners see nothing new.
+  `run_outputs`, only when set. A model's own `supplier_model_runner` gets it only for a
+  function that names an `orchestrator` parameter, or that it takes unchanged from
+  `execution.runner` (`losses.runner_takes_orchestrator`): through `**kwargs` it could reach
+  `genbash`, which does not take it, or be dropped without a word. Any other supplier runner gets
+  exactly the arguments it gets without the option (including the old `except TypeError` retry
+  with the legacy arguments), and a warning says the bash script runs and how to opt in.
 - **Same parameters as bash.** `bash.genbash_params` returns the dict `genbash` writes its script
   from (`genbash` calls it). `runner.run` builds it with exactly the arguments it gives
   `genbash`; `run_analysis` and `run_outputs` already receive bash_params. The planner runs on
@@ -862,7 +869,12 @@ manifest.
   worker calls `lock_cache_saves()` (`pytools/common/numba_cache.py`), which holds a lock file
   next to the function's index while Numba saves. `oasislmf warmup` uses the same lock: its pool
   workers take it, and it sets `OASIS_NUMBA_CACHE_LOCK=1` so that the pytools it starts as
-  commands take it too (`pytool_logging` checks the variable).
+  commands take it too (`pytool_logging` checks the variable). When the lock cannot be taken
+  (`ENOLCK` on an NFS mount without lock support, a lock file that cannot be opened, or on
+  Windows a lock another process holds for over `WINDOWS_LOCK_TIMEOUT`), the save is made
+  without it, as before the lock, with a warning logged once per process. Windows polls with
+  `LK_NBLCK`: `LK_LOCK` reports every failure as `EDEADLOCK`, so it cannot tell a busy lock from
+  a file system that cannot lock.
 
 ### 10.4 Known limitations and open items
 

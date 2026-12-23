@@ -67,6 +67,7 @@ and `log/` holds the script's logs only.
 | `model_py_server` | Ignored: each worker reads the footprint itself. |
 | Legacy non-ORD outputs (`eltcalc`, `summarycalc`, `aalcalc`, `leccalc`...) | Not produced, as with the script, which emits nothing for them. |
 | A custom gulcalc (`model_custom_gulcalc`, or a `<supplier>_<model>_gulcalc` on the path) | Falls back to the script: an external program computes the ground-up loss. |
+| A model's own `supplier_model_runner.py` whose `run`, `run_analysis` or `run_outputs` has no `orchestrator` parameter | Runs the script, with a warning: the model's runner decides how the kernel runs, and is called as without the option. To use the orchestrator, give the function an `orchestrator` parameter and pass it on to the same function of `oasislmf.execution.runner`. Functions the model takes unchanged from `oasislmf.execution.runner` (for example by `from oasislmf.execution.runner import *`) get the option. |
 | Custom getmodel arguments (`custom_args`) | Falls back to the script. |
 | `full_correlation` | Falls back to the script. The script itself does not complete with it (issue #2311). |
 | The reinsurer's loss (`rl_output`, `rl_inuring_priorities`) | Falls back to the script, which combines it across inuring priorities with `rlcombine`. |

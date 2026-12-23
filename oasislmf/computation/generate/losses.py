@@ -73,6 +73,11 @@ ORCHESTRATOR_PARAM = {'name': 'orchestrator', 'default': False, 'type': str2bool
                               'bash script. Runs it does not support fall back to the bash script with a warning'}
 """The ``orchestrator`` step parameter of the generate-losses steps that run the kernel."""
 
+SUPPLIER_RUNNER_ORCHESTRATOR_WARNING = (
+    "%(package)s.supplier_model_runner.%(function)s does not take an 'orchestrator' argument, so the orchestrator is not "
+    "used: running the kernel with the bash script instead. To use it, give %(function)s an 'orchestrator' parameter "
+    "and pass it on to oasislmf.execution.runner.%(function)s")
+
 
 # outputs whose processes (pltpy, aalpy, lecpy) read the occurrence file
 OCCURRENCE_OUTPUT_SWITCHES = {
@@ -137,6 +142,28 @@ class GenerateLossesBase(ComputationStep):
             return importlib.import_module('{}.supplier_model_runner'.format(package_name)), package_name
         else:
             return runner, package_name
+
+    def _runner_orchestrator(self, model_runner_module, package_name, function_name):
+        """Whether to give the ``orchestrator`` option to the model runner's ``function_name``.
+
+        True when the option is on and the runner takes it (``runner_takes_orchestrator``). When it is on and a model's
+        own runner does not take it, a warning says that the bash script runs instead, and the runner is called with
+        the arguments it gets without the option.
+
+        Args:
+            model_runner_module (module): the model runner, from ``_get_model_runner``.
+            package_name (str | None): the model package of a supplier runner, for the warning.
+            function_name (str): ``run``, ``run_analysis`` or ``run_outputs``.
+
+        Returns:
+            bool: pass ``orchestrator=True`` to the runner.
+        """
+        if not self.orchestrator:
+            return False
+        if runner_takes_orchestrator(model_runner_module, function_name):
+            return True
+        self.logger.warning(SUPPLIER_RUNNER_ORCHESTRATOR_WARNING, {'package': package_name, 'function': function_name})
+        return False
 
     def _check_ktool_rules(self):
         """Check the given ktool allocation rules are within valid ranges
@@ -262,21 +289,27 @@ class GenerateLossesBase(ComputationStep):
         )
 
 
-def accepts_arguments(func, *args, **kwargs):
-    """True when the signature of ``func`` accepts these arguments; also True when it has no signature to check.
+def runner_takes_orchestrator(model_runner_module, function_name):
+    """True when the model runner's ``function_name`` can be given the ``orchestrator`` option.
 
-    Only the binding is checked, ``func`` is not called, so a TypeError raised while it runs is never taken for a
-    signature mismatch.
+    The built-in runner (``oasislmf.execution.runner``) always can, and so can a model's own ``supplier_model_runner``
+    for a function it takes unchanged from the built-in runner (``from oasislmf.execution.runner import *``). Any other
+    function of a supplier runner can only when it names an ``orchestrator`` parameter. Taken through ``**kwargs``,
+    the option could reach a function that does not accept it (``genbash`` raises TypeError), or be dropped without a
+    word.
+
+    Args:
+        model_runner_module (module): the model runner, from ``_get_model_runner``.
+        function_name (str): ``run``, ``run_analysis`` or ``run_outputs``.
     """
-    try:
-        signature = inspect.signature(func)
-    except (TypeError, ValueError):
+    function = getattr(model_runner_module, function_name, None)
+    if model_runner_module is runner or function is getattr(runner, function_name):
         return True
     try:
-        signature.bind(*args, **kwargs)
-    except TypeError:
+        parameter = inspect.signature(function).parameters.get('orchestrator')
+    except (TypeError, ValueError):
         return False
-    return True
+    return parameter is not None and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 
 class GenerateLossesDir(GenerateLossesBase):
@@ -600,7 +633,7 @@ class GenerateLossesPartial(GenerateLossesDir):
         self._load_stored_run_settings(model_run_fp)
 
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
-        model_runner_module, _ = self._get_model_runner()
+        model_runner_module, package_name = self._get_model_runner()
         if not self.script_fp:
             script_name = 'run_analysis.sh' if not self.process_number else f'{self.process_number}.run_analysis.sh'
             self.script_fp = os.path.join(os.path.abspath(model_run_fp), script_name)
@@ -646,7 +679,7 @@ class GenerateLossesPartial(GenerateLossesDir):
         bash_params['analysis_pk'] = self.kwargs.get('analysis_pk', None)
         bash_params['resource_monitor_interval'] = self.resource_monitor_interval
         bash_params['disable_resource_report'] = self.disable_resource_report
-        if self.orchestrator:
+        if self._runner_orchestrator(model_runner_module, package_name, 'run_analysis'):
             bash_params['orchestrator'] = True
 
         with setcwd(model_run_fp):
@@ -696,7 +729,7 @@ class GenerateLossesOutput(GenerateLossesDir):
         model_run_fp = GenerateLossesDir._get_output_dir(self)
         self._load_stored_run_settings(model_run_fp)
 
-        model_runner_module, _ = self._get_model_runner()
+        model_runner_module, package_name = self._get_model_runner()
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
 
         if not self.script_fp:
@@ -720,7 +753,7 @@ class GenerateLossesOutput(GenerateLossesDir):
         bash_params['resource_monitor_interval'] = self.resource_monitor_interval
         bash_params['analysis_pk'] = self.kwargs.get('analysis_pk', None)
         bash_params['disable_resource_report'] = self.disable_resource_report
-        if self.orchestrator:
+        if self._runner_orchestrator(model_runner_module, package_name, 'run_outputs'):
             bash_params['orchestrator'] = True
         with setcwd(model_run_fp):
             try:
@@ -821,6 +854,7 @@ class GenerateLosses(GenerateLossesDir):
         script_fp = os.path.join(os.path.abspath(model_run_fp), 'run_kernel.sh')
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
         model_runner_module, package_name = self._get_model_runner()
+        orchestrator = self._runner_orchestrator(model_runner_module, package_name, 'run')
         if self.kwargs.get("socket_server_ip"):
             os.environ['OASIS_SOCKET_SERVER_IP'] = self.kwargs['socket_server_ip']
         if self.kwargs.get("socket_server_port"):
@@ -842,47 +876,51 @@ class GenerateLosses(GenerateLossesDir):
                 socket_preferred_port = int(os.environ.get('OASIS_SOCKET_SERVER_PORT', SERVER_DEFAULT_PORT))
                 socket_server_port = self._find_available_port(socket_host, socket_preferred_port)
             try:
-                run_args = dict(
-                    number_of_processes=self.kernel_num_processes,
-                    filename=script_fp,
-                    num_reinsurance_iterations=ri_layers,
-                    set_alloc_rule_gul=self.kernel_alloc_rule_gul,
-                    set_alloc_rule_il=self.kernel_alloc_rule_il,
-                    set_alloc_rule_ri=self.kernel_alloc_rule_ri,
-                    num_gul_per_lb=self.kernel_num_gul_per_lb,
-                    num_fm_per_lb=self.kernel_num_fm_per_lb,
-                    run_debug=self.verbose,
-                    stderr_guard=not self.kernel_disable_guard,
-                    fifo_tmp_dir=not self.kernel_fifo_relative,
-                    custom_gulcalc_cmd=self.model_custom_gulcalc,
-                    custom_gulcalc_log_start=self.model_custom_gulcalc_log_start,
-                    custom_gulcalc_log_finish=self.model_custom_gulcalc_log_finish,
-                    custom_gulcalc_supports_packing=self.custom_gulcalc_supports_packing,
-                    gulmc=(self.gulmc and not self.model_custom_gulcalc),
-                    gul_random_generator=self.gul_random_generator,
-                    gulmc_effective_damageability=self.gulmc_effective_damageability,
-                    gulmc_vuln_cache_size=self.gulmc_vuln_cache_size,
-                    section_merge=self.dynamic_footprint_section_merge,
-                    fmpy_low_memory=self.fmpy_low_memory,
-                    fmpy_sort_output=self.fmpy_sort_output,
-                    summarypy_low_memory=self.summarypy_low_memory,
-                    event_shuffle=self.kernel_event_shuffle,
-                    model_py_server=self.model_py_server,
-                    peril_filter=self._get_peril_filter(self.settings),
-                    join_summary_info=self.join_summary_info,
-                    model_df_engine=self.model_df_engine or self.base_df_engine,
-                    dynamic_footprint=self.dynamic_footprint,
-                    analysis_pk=self.kwargs.get('analysis_pk', None),
-                    socket_server_size=socket_server_size,
-                    socket_server_port=socket_server_port,
-                    resource_monitor_interval=self.resource_monitor_interval,
-                    disable_resource_report=self.disable_resource_report,
-                    log_level=self.logger.getEffectiveLevel(),
-                )
-                # Only when on: a supplier runner without **kwargs then never receives an argument it does not take.
-                if self.orchestrator:
-                    run_args['orchestrator'] = True
-                if not accepts_arguments(model_runner_module.run, self.settings, **run_args):
+                try:
+                    run_args = dict(
+                        number_of_processes=self.kernel_num_processes,
+                        filename=script_fp,
+                        num_reinsurance_iterations=ri_layers,
+                        set_alloc_rule_gul=self.kernel_alloc_rule_gul,
+                        set_alloc_rule_il=self.kernel_alloc_rule_il,
+                        set_alloc_rule_ri=self.kernel_alloc_rule_ri,
+                        num_gul_per_lb=self.kernel_num_gul_per_lb,
+                        num_fm_per_lb=self.kernel_num_fm_per_lb,
+                        run_debug=self.verbose,
+                        stderr_guard=not self.kernel_disable_guard,
+                        fifo_tmp_dir=not self.kernel_fifo_relative,
+                        custom_gulcalc_cmd=self.model_custom_gulcalc,
+                        custom_gulcalc_log_start=self.model_custom_gulcalc_log_start,
+                        custom_gulcalc_log_finish=self.model_custom_gulcalc_log_finish,
+                        custom_gulcalc_supports_packing=self.custom_gulcalc_supports_packing,
+                        gulmc=(self.gulmc and not self.model_custom_gulcalc),
+                        gul_random_generator=self.gul_random_generator,
+                        gulmc_effective_damageability=self.gulmc_effective_damageability,
+                        gulmc_vuln_cache_size=self.gulmc_vuln_cache_size,
+                        section_merge=self.dynamic_footprint_section_merge,
+                        fmpy_low_memory=self.fmpy_low_memory,
+                        fmpy_sort_output=self.fmpy_sort_output,
+                        summarypy_low_memory=self.summarypy_low_memory,
+                        event_shuffle=self.kernel_event_shuffle,
+                        model_py_server=self.model_py_server,
+                        peril_filter=self._get_peril_filter(self.settings),
+                        join_summary_info=self.join_summary_info,
+                        model_df_engine=self.model_df_engine or self.base_df_engine,
+                        dynamic_footprint=self.dynamic_footprint,
+                        analysis_pk=self.kwargs.get('analysis_pk', None),
+                        socket_server_size=socket_server_size,
+                        socket_server_port=socket_server_port,
+                        resource_monitor_interval=self.resource_monitor_interval,
+                        disable_resource_report=self.disable_resource_report,
+                        log_level=self.logger.getEffectiveLevel(),
+                    )
+                    if orchestrator:
+                        run_args['orchestrator'] = True
+                    model_runner_module.run(self.settings, **run_args)
+                except TypeError:
+                    # A runner given `orchestrator` takes it by name, so it is not an old runner: this TypeError is the run's own.
+                    if orchestrator:
+                        raise
                     warnings.warn(
                         f"{package_name}.supplier_model_runner doesn't accept new runner arguments, please add **kwargs to the run function signature")
                     run_args = dict(
@@ -898,7 +936,7 @@ class GenerateLosses(GenerateLossesDir):
                         custom_gulcalc_cmd=self.model_custom_gulcalc,
                         gul_legacy_stream=False,
                     )
-                model_runner_module.run(self.settings, **run_args)
+                    model_runner_module.run(self.settings, **run_args)
 
             except CalledProcessError as e:
                 bash_trace_fp = os.path.join(model_run_fp, 'log', 'bash.log')

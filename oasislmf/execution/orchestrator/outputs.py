@@ -23,6 +23,7 @@ import logging
 import os
 import time
 import warnings
+from collections import defaultdict
 from contextlib import contextmanager
 
 from oasislmf.pytools.join_summary_info.manager import main as join_summary_info
@@ -96,31 +97,84 @@ def _overlaps(path, other):
     return path == other or path.startswith(other + os.sep) or other.startswith(path + os.sep)
 
 
+def _enclosing(path):
+    """Every ``other`` with ``path.startswith(other + os.sep)``: what ``_overlaps`` takes ``path`` to be inside."""
+    return [path[:i] for i, char in enumerate(path) if char == os.sep]
+
+
+class _PathIndex:
+    """Normalised paths and the jobs that hold them.
+
+    Finds the jobs with a path that overlaps a given one (``_overlaps``) by lookups instead of comparing every pair of
+    paths.
+    """
+
+    def __init__(self):
+        self._at = defaultdict(set)
+        self._under = defaultdict(set)
+
+    def add(self, path, job_index):
+        """Record that job ``job_index`` holds the normalised ``path``."""
+        self._at[path].add(job_index)
+        for directory in _enclosing(path):
+            self._under[directory].add(job_index)
+
+    def overlapping(self, path):
+        """The jobs holding a path that is the normalised ``path``, is inside it or contains it."""
+        found = self._at.get(path, set()) | self._under.get(path, set())
+        for directory in _enclosing(path):
+            found |= self._at.get(directory, set())
+        return found
+
+
+def _conflict(a, b):
+    """Why two conflicting jobs cannot run in any order, the first reason in the order ``check_independent`` lists."""
+    if any(_overlaps(x, y) for x in job_outputs(a) for y in job_outputs(b)):
+        return 'write the same file'
+    if any(_overlaps(x, y) for x in job_inputs(a) for y in job_outputs(b)) or \
+            any(_overlaps(x, y) for x in job_inputs(b) for y in job_outputs(a)):
+        return "read each other's output"
+    return 'share a work sub-directory'
+
+
 def check_independent(jobs):
     """Check that jobs can run in any order and in parallel.
 
     Two jobs conflict when they write the same file, when one reads what the other writes, or when two aalpy/lecpy
-    jobs share a work sub-directory (they keep scratch files there).
+    jobs share a work sub-directory (they keep scratch files there). Paths overlap when they are the same or one is
+    inside the other (``_overlaps``). Each path is normalised once and looked up in indexes of the paths written and
+    read, so the check takes time in proportion to the number of paths, not to the square of the number of jobs.
 
     Args:
         jobs (Iterable[OutputJob | dict]): the jobs.
 
     Raises:
-        ValueError: naming the first two conflicting jobs.
+        ValueError: naming the first two conflicting jobs, in the order of ``jobs``.
     """
     jobs = [as_job(j) for j in jobs]
-    for i, a in enumerate(jobs):
-        for b in jobs[i + 1:]:
-            reason = None
-            if any(_overlaps(x, y) for x in job_outputs(a) for y in job_outputs(b)):
-                reason = 'write the same file'
-            elif any(_overlaps(x, y) for x in job_inputs(a) for y in job_outputs(b)) or \
-                    any(_overlaps(x, y) for x in job_inputs(b) for y in job_outputs(a)):
-                reason = "read each other's output"
-            elif a.tool != 'katpy' and b.tool != 'katpy' and any(_overlaps(x, y) for x in job_inputs(a) for y in job_inputs(b)):
-                reason = 'share a work sub-directory'
-            if reason:
-                raise ValueError(f'output jobs [{job_label(a)}] and [{job_label(b)}] {reason}; they cannot run in any order')
+    outputs = [[os.path.normpath(path) for path in job_outputs(job)] for job in jobs]
+    inputs = [[os.path.normpath(path) for path in job_inputs(job)] for job in jobs]
+    written, read, scratch = _PathIndex(), _PathIndex(), _PathIndex()
+    for i, job in enumerate(jobs):
+        for path in outputs[i]:
+            written.add(path, i)
+        for path in inputs[i]:
+            read.add(path, i)
+            if job.tool != 'katpy':
+                scratch.add(path, i)
+    for i, job in enumerate(jobs):
+        others = set()
+        for path in outputs[i]:
+            others |= written.overlapping(path) | read.overlapping(path)
+        for path in inputs[i]:
+            others |= written.overlapping(path)
+            if job.tool != 'katpy':
+                others |= scratch.overlapping(path)
+        later = [j for j in others if j > i]
+        if later:
+            other = jobs[min(later)]
+            raise ValueError(f'output jobs [{job_label(job)}] and [{job_label(other)}] {_conflict(job, other)}; '
+                             'they cannot run in any order')
 
 
 def jobs_for_chunks(jobs, n_chunks):
