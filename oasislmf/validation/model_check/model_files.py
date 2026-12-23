@@ -21,10 +21,10 @@ import pyarrow.parquet as pq
 from ...pytools.aal.manager import event_id_dtype
 from ...pytools.common.data import areaperil_int, vulnerability_bin_header_type, vulnerability_dtype
 from ...pytools.common.input_files import read_occurrence_bin, read_periods, read_returnperiods
-from ...pytools.getmodel.common import footprint_index_filename, zfootprint_index_filename
+from ...pytools.getmodel.common import (footprint_index_filename, incomplete_zvuln_pair_msg, zfootprint_index_filename,
+                                        zvulnerability_filename, zvulnerability_index_filename)
 from ...pytools.getmodel.footprint import (Footprint, FootprintBin, FootprintBinZ, FootprintParquet, FootprintParquetChunk,
                                            FootprintParquetDynamic)
-from ...pytools.getmodel.common import incomplete_zvuln_pair_msg, zvulnerability_filename, zvulnerability_index_filename
 from ...pytools.getmodel.manager import VulnerabilityIndex_dtype, VulnerabilityRow_dtype, decompress_vulns_bin_idx, get_damage_bins
 from ...pytools.getmodel.vulnerability import parquetvulnerability_meta_filename, vulnerability_dataset
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability, read_vulnerability_weights
