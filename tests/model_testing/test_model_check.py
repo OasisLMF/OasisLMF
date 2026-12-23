@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import zlib
 
 import geopandas as gpd
 import numpy as np
@@ -17,7 +18,7 @@ from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
 from oasislmf.computation.run.check import CheckModel
 from oasislmf.lookup.builtin import write_sorted_lookup
 from oasislmf.pytools.common.data import damagebin_dtype, items_dtype, occurrence_dtype, oasis_float, vulnerability_dtype
-from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, FootprintHeader
+from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype, FootprintHeader
 from oasislmf.pytools.getmodel.manager import VulnerabilityIndex_dtype
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.validation.model_check import CheckReport, run_model_check
@@ -423,10 +424,38 @@ def test_vulnerability_idx_past_end_of_bin(tmp_path):
     assert finding.examples == [1]
 
 
-def test_vulnerability_zipped_is_error(tmp_path):
+@pytest.mark.parametrize('names', ['uncompressed', 'zipped'])
+@pytest.mark.parametrize('full_model', [False, True])
+def test_vulnerability_zipped_is_read_as_the_run_reads_it(tmp_path, names, full_model):
     model = default_model()
     model['vulnerability_format'] = 'zip'
-    assert 'vulnerability.format' in checks(run_check(tmp_path, model), 'ERROR')
+    model['vulnerability'] = model['vulnerability'][:3] + [(1, 2, 3, .4)]
+    if names == 'zipped':
+        model['rename_files'] = {'static/vulnerability.bin': 'static/vulnerability.bin.z',
+                                 'static/vulnerability.idx': 'static/vulnerability.idx.z'}
+    report = run_check(tmp_path, model, full_model=full_model)
+    assert checks(report, 'ERROR') == {'vulnerability.probability_sum'}, report.format()
+    assert next(f for f in report.errors if f.check == 'vulnerability.probability_sum').examples == ['vuln 1 intensity 2: 0.900000']
+
+
+def test_vulnerability_zipped_block_that_does_not_decompress(tmp_path):
+    model = default_model()
+    model['vulnerability_format'] = 'zip'
+    static = write_run_dir(tmp_path, model)
+    data = bytearray((static / 'vulnerability.bin').read_bytes())
+    data[-4:] = b'\xff\xff\xff\xff'
+    (static / 'vulnerability.bin').write_bytes(bytes(data))
+    report = run_model_check(CheckReport(), str(tmp_path), LocalStorage(str(static)), ANALYSIS_SETTINGS, MODEL_SETTINGS,
+                             merge_settings(ANALYSIS_SETTINGS, MODEL_SETTINGS))
+    assert 'vulnerability.format' in checks(report, 'ERROR')
+
+
+def test_vulnerability_lone_zipped_file_is_ignored(tmp_path):
+    model = default_model()
+    model['raw_files'] = {'static/vulnerability.bin.z': np.array([3], dtype=np.int32).tobytes()}
+    report = run_check(tmp_path, model)
+    assert 'vulnerability.zipped_pair' in checks(report, 'WARNING')
+    assert not report.errors, report.format()
 
 
 def test_vulnerability_missing(tmp_path):
@@ -435,11 +464,14 @@ def test_vulnerability_missing(tmp_path):
     assert 'vulnerability.exists' in checks(run_check(tmp_path, model), 'ERROR')
 
 
-def test_vulnerability_parquet_intensity_bins_differ_from_footprint(tmp_path):
+def test_vulnerability_parquet_with_fewer_intensity_bins_than_the_footprint(tmp_path):
     model = default_model()
     model['vulnerability_format'] = 'parquet'
     model['num_intensity_bins'] = 3
-    assert 'vulnerability.intensity_bins' in checks(run_check(tmp_path, model), 'ERROR')
+    report = run_check(tmp_path, model)
+    # get_vulns pads the missing intensity bin with zeros, which damage bin 1 = [0, 0] turns into zero loss
+    assert not report.errors, report.format()
+    assert 'vulnerability.intensity_coverage' in checks(report, 'INFO')
 
 
 def test_vulnerability_row_errors(tmp_path):
@@ -460,6 +492,42 @@ def test_vulnerability_undefined_intensity(tmp_path, first_bin, level):
     report = run_check(tmp_path, model)
     assert 'vulnerability.intensity_coverage' in checks(report, level)
     assert ('damage_bin_dict.zero_bin' in checks(report, 'WARNING')) == (level == 'ERROR')
+
+
+@pytest.mark.parametrize('hit_bin_3, level', [(False, 'INFO'), (True, 'ERROR')])
+def test_vulnerability_undefined_intensity_only_an_error_where_hit(tmp_path, hit_bin_3, level):
+    model = default_model()
+    model['damage_bins'] = [(1, 0., .1, .05, 1), (2, .1, .5, .3, 1), (3, .5, 1., .75, 1)]
+    model['num_intensity_bins'] = 3  # the vulnerability defines bins 1 and 2
+    if hit_bin_3:
+        model['footprint'][1] = [(10, 3, 1.)]
+    report = run_check(tmp_path, model)
+    finding = next(f for f in report.findings if f.check == 'vulnerability.intensity_coverage')
+    assert (finding.level, finding.examples) == (level, [1])
+    assert ('vulnerability.intensity_coverage' in checks(report, 'ERROR')) == hit_bin_3
+
+
+@pytest.mark.parametrize('item_vulns, aggregate, unsafe', [
+    ((1, 2), None, []),
+    ((2, 1), None, [1, 2]),
+    ((100, 2), [(100, 1), (100, 2)], [2]),
+], ids=['each_on_its_own_bins', 'swapped', 'aggregate'])
+def test_vulnerability_undefined_intensity_is_checked_per_function(tmp_path, item_vulns, aggregate, unsafe):
+    """As in PiWindAbsoluteDamage: function 1 defines intensity bins 1-2, function 2 bins 3-4, and each is only used on
+    areaperils the events hit at the bins it defines, so no item is ever on an undefined intensity."""
+    model = default_model()
+    model['damage_bins'] = [(1, 0., .1, .05, 1), (2, .1, .5, .3, 1), (3, .5, 1., .75, 1)]
+    model['vulnerability'] = [(1, 1, 1, 1.), (1, 2, 2, 1.), (2, 3, 2, 1.), (2, 4, 3, 1.)]
+    model['num_intensity_bins'] = 4
+    model['footprint'] = {1: [(10, 1, .5), (10, 2, .5)], 2: [(20, 3, .5), (20, 4, .5)]}
+    model['items'] = [(1, 1, 10, item_vulns[0], 1), (2, 2, 20, item_vulns[1], 2)]
+    model['keys'] = [(1, 'WTC', 1, 10, item_vulns[0]), (2, 'WTC', 1, 20, item_vulns[1])]
+    if aggregate:
+        model['aggregate_vulnerability'], model['weights'] = aggregate, [(10, 1, .5), (10, 2, .5), (20, 1, .5), (20, 2, .5)]
+    report = run_check(tmp_path, model)
+    levels = {f.level: f.examples for f in report.findings if f.check == 'vulnerability.intensity_coverage'}
+    assert levels.get('ERROR', []) == unsafe, report.format()
+    assert sorted(levels.get('INFO', [])) == sorted(set([1, 2]) - set(unsafe))
 
 
 def test_damage_bin_dict_missing(tmp_path):
@@ -500,11 +568,58 @@ def test_damage_bin_dict_type_block_without_zero_bin(tmp_path):
     assert 'damage_bin_dict.zero_bin' not in checks(report)
 
 
+def test_damage_bin_dict_unknown_damage_types_are_read_as_the_default(tmp_path):
+    """PiWind's dictionary carries the legacy interval_type codes, which the run reads as damage_type 0."""
+    model = default_model()
+    model['damage_bins'] = [(1, 0., 0., 0., 1203), (2, 0., .5, .25, 1200), (3, .5, 1., .75, 1202), (4, 1., 1., 1., 1203)]
+    report = run_check(tmp_path, model)
+    damage_type = [f for f in report.findings if f.check == 'damage_bin_dict.damage_type']
+    assert len(damage_type) == 1 and damage_type[0].level == 'WARNING' and damage_type[0].examples == [1, 2, 3, 4]
+    assert 'reads it as 0' in damage_type[0].message
+    assert not checks(report) & {'damage_bin_dict.overlap', 'damage_bin_dict.zero_bin_per_type'}, report.format()
+
+
 @pytest.mark.parametrize('dynamic', [False, True])
-def test_footprint_intensity_zero_allowed_for_dynamic(tmp_path, dynamic):
+def test_footprint_intensity_zero_is_an_error_for_a_static_footprint(tmp_path, dynamic):
     model = default_model()
     model['footprint'][1] = [(10, 0, 1.)]
-    assert ('footprint.intensity_range' in checks(run_check(tmp_path, model, dynamic_footprint=dynamic), 'ERROR')) != dynamic
+    assert 'footprint.intensity_range' in checks(run_check(tmp_path, model, dynamic_footprint=dynamic), 'ERROR')
+
+
+def write_dynamic_footprint(root, keys_format='csv'):
+    """A stochastic dynamic footprint: event 1 affects the portfolio's section 1, event 2 only section 2."""
+    static, inputs = root / 'static', root / 'input'
+    static.mkdir()
+    inputs.mkdir()
+    (static / 'footprint_parquet_meta.json').write_text(json.dumps({'num_intensity_bins': 20, 'has_intensity_uncertainty': False}))
+    pd.DataFrame({'event_id': [1, 2], 'section_id': [1, 2], 'rp_from': [10, 10], 'rp_to': [20, 20],
+                  'interpolation': [.5, .5]}).to_parquet(static / 'event_definition.parquet')
+    pd.DataFrame({'section_id': [1, 1, 1, 1, 2, 2], 'areaperil_id': [10, 10, 10, 10, 20, 20],
+                  'return_period': [10, 10, 20, 20, 10, 20], 'intensity': [4, 6, 8, 12, 5, 9],
+                  'probability': [.5, .5, .5, .5, 1., 1.]}).to_parquet(static / 'hazard_case.parquet')
+    pd.DataFrame({'section_id': [1]}).to_csv(inputs / 'sections.csv', index=False)
+    keys = pd.DataFrame({'AreaPerilID': [10]})
+    keys.to_csv(inputs / 'keys.csv', index=False) if keys_format == 'csv' else keys.to_parquet(inputs / 'keys.parquet')
+    return LocalStorage(str(static))
+
+
+@pytest.mark.parametrize('dynamic', [True, False])
+def test_dynamic_footprint_rows_are_checked_as_the_run_bins_them(tmp_path, dynamic):
+    report = CheckReport()
+    summary = scan_footprint(report, write_dynamic_footprint(tmp_path), str(tmp_path), [1, 2], dynamic=dynamic)
+    assert not checks(report) & {'footprint.duplicates', 'footprint.intensity_range', 'footprint.events_present'}, report.format()
+    assert next(f for f in report.findings if f.check == 'footprint.events_outside_portfolio').examples == [2]
+    assert summary.events_checked == 1
+    assert checks(report, 'ERROR') == (set() if dynamic else {'footprint.dynamic_option'}), report.format()
+
+
+def test_dynamic_footprint_is_given_the_portfolio_areaperils(tmp_path):
+    # generated keys are parquet by default, so input/keys.csv, which the footprint reads when not given them, is not there
+    report = CheckReport()
+    summary = scan_footprint(report, write_dynamic_footprint(tmp_path, keys_format='parquet'), str(tmp_path), [1, 2],
+                             portfolio_areaperils=np.array([10]), dynamic=True)
+    assert not report.errors, report.format()
+    assert summary.events_checked == 1 and summary.hit_areaperils.tolist() == [10]
 
 
 def test_dynamic_footprint_reads_inputs_from_run_dir(tmp_path, monkeypatch):
@@ -529,14 +644,77 @@ def test_dynamic_footprint_reads_inputs_from_run_dir(tmp_path, monkeypatch):
     assert os.getcwd() == str(elsewhere)
 
 
+def write_zipped_footprint(static, footprint, order, num_intensity_bins):
+    index = []
+    with open(static / 'footprint.bin.z', 'wb') as f:
+        np.array([(num_intensity_bins, 1)], dtype=FootprintHeader).tofile(f)
+        offset = FootprintHeader.itemsize
+        for event_id in order:
+            data = zlib.compress(np.array(footprint[event_id], dtype=Event_dtype).tobytes())
+            f.write(data)
+            index.append((event_id, offset, len(data)))
+            offset += len(data)
+    np.array(index, dtype=EventIndexBin_dtype).tofile(static / 'footprint.idx.z')
+
+
+def check_written_run_dir(tmp_path, **kwargs):
+    return run_model_check(CheckReport(), str(tmp_path), LocalStorage(str(tmp_path / 'static')), ANALYSIS_SETTINGS, MODEL_SETTINGS,
+                           merge_settings(ANALYSIS_SETTINGS, MODEL_SETTINGS), **kwargs)
+
+
+@pytest.mark.parametrize('zipped_order, expected', [([1, 2], set()), ([2, 1], {'footprint.index_sorted'})])
+def test_footprint_index_checked_is_the_one_the_run_reads(tmp_path, zipped_order, expected):
+    model = default_model()
+    model['footprint_order'] = [2, 1]  # footprint.idx is unsorted, but the run reads footprint.bin.z and footprint.idx.z
+    static = write_run_dir(tmp_path, model)
+    write_zipped_footprint(static, model['footprint'], zipped_order, model['num_intensity_bins'])
+    report = check_written_run_dir(tmp_path)
+    assert checks(report, 'ERROR') == expected, report.format()
+    if expected:
+        assert 'footprint.idx.z' in next(f for f in report.errors if f.check == 'footprint.index_sorted').message
+
+
+def test_footprint_index_with_uncompressed_sizes(tmp_path):
+    model = default_model()
+    static = write_run_dir(tmp_path, model)
+    header = np.fromfile(static / 'footprint.bin', dtype=FootprintHeader, count=1)
+    header['has_intensity_uncertainty'] |= 2  # footprint.idx entries also carry the uncompressed size
+    data = bytearray((static / 'footprint.bin').read_bytes())
+    data[:FootprintHeader.itemsize] = header.tobytes()
+    (static / 'footprint.bin').write_bytes(bytes(data))
+    idx = np.fromfile(static / 'footprint.idx', dtype=EventIndexBin_dtype)
+    idx_z = np.zeros(len(idx), dtype=EventIndexBinZ_dtype)
+    for name in ('event_id', 'offset', 'size'):
+        idx_z[name] = idx[name]
+    idx_z['d_size'] = idx['size']
+    idx_z.tofile(static / 'footprint.idx')
+    report = check_written_run_dir(tmp_path)
+    assert not report.errors, report.format()
+    assert {'footprint.index_sorted', 'footprint.index_unique'} <= set(report.passed)
+
+
 def test_footprint_row_problems(tmp_path):
     model = default_model()
     model['footprint'] = {1: [(0, 1, 1.), (10, 1, 1.)], 2: [(10, 2, .5), (10, 2, .5), (20, 2, 1.)]}
     model['footprint_order'] = [1, 1, 2]
     model['events_p'] = [1, 2, 3]
-    report = run_check(tmp_path, model)
+    report = run_check(tmp_path, model, full_model=True)
     assert {'footprint.duplicates', 'footprint.index_unique'} <= checks(report, 'ERROR')
     assert {'footprint.areaperil_zero', 'footprint.events_present', 'occurrence.events_covered'} <= checks(report, 'WARNING')
+    events_present = next(f for f in report.findings if f.check == 'footprint.events_present')
+    assert events_present.message.startswith('1 of the 3 checked events') and events_present.examples == [3]
+
+
+@pytest.mark.parametrize('full_model', [False, True])
+def test_footprint_rows_checked_are_the_portfolio_areaperils(tmp_path, full_model):
+    model = default_model()
+    # areaperil 30, which no item uses, has every row problem, and splits the rows of 20, which an item uses
+    model['footprint'] = {1: [(10, 1, .5), (10, 2, .5), (30, 1, .5), (30, 1, .2), (30, 5, .1)], 2: [(20, 1, 1.), (30, 2, 1.), (20, 2, 1.)]}
+    report = run_check(tmp_path, model, full_model=full_model)
+    expected = {'footprint.areaperil_contiguous'}
+    if full_model:
+        expected |= {'footprint.intensity_range', 'footprint.probability_sum', 'footprint.duplicates'}
+    assert checks(report, 'ERROR') == expected, report.format()
 
 
 def test_footprint_cannot_load(tmp_path):

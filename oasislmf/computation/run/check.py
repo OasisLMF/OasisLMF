@@ -45,9 +45,9 @@ class CheckModel(ComputationStep):
         {'name': 'check_max_events', 'type': int, 'default': 1000,
          'help': 'Scan this many footprint events, evenly spaced over the selected event set (0 = all events)'},
         {'name': 'full_model_check', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
-         'help': 'Check every vulnerability function, not just those referenced by the portfolio'},
+         'help': 'Check every vulnerability function and footprint row, not just those the portfolio uses'},
         {'name': 'dynamic_footprint', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
-         'help': 'The model uses a dynamic footprint (intensity bins are computed at run time)'},
+         'help': 'The run sets dynamic_footprint, which a dynamic footprint in the model data needs (intensity bins are computed at run time)'},
         {'name': 'check_warnings_as_errors', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'Fail on WARNING level findings as well as ERROR'},
     ]

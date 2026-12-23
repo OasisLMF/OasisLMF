@@ -5,6 +5,7 @@ __all__ = [
 import os
 
 import numpy as np
+import pandas as pd
 
 from ...pytools.getmodel.manager import get_conditional_vuln_ids
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability
@@ -22,6 +23,29 @@ def _vulnerability_ids_to_load(items, model_storage):
     if agg is not None:
         ids |= set(agg['vulnerability_id'][np.isin(agg['aggregate_vulnerability_id'], list(ids))].tolist())
     return sorted(ids)
+
+
+def _intensity_bins_hit_by_function(items, footprint, model_storage):
+    """The intensity bins the checked footprint rows hit for each vulnerability function, on the areaperils of the items using it.
+
+    An item on an aggregate vulnerability uses every function the aggregate blends. Without a record per areaperil (no
+    portfolio, or a dynamic footprint) this is the footprint's bins hit by any checked row, or None, which
+    ``check_vulnerability`` takes for every function.
+    """
+    if items is None or footprint.areaperil_hit_bins is None:
+        return footprint.hit_intensity_bins
+    pairs = pd.DataFrame({'areaperil_id': items['areaperil_id'], 'vulnerability_id': items['vulnerability_id'].astype(np.int64)})
+    agg = read_aggregate_vulnerability(model_storage)
+    if agg is not None:
+        members = pd.DataFrame({'vulnerability_id': agg['aggregate_vulnerability_id'].astype(np.int64),
+                                'member_id': agg['vulnerability_id'].astype(np.int64)})
+        pairs = pairs.merge(members, how='left', on='vulnerability_id')
+        pairs['vulnerability_id'] = pairs['member_id'].fillna(pairs['vulnerability_id']).astype(np.int64)
+    pairs = pairs[['areaperil_id', 'vulnerability_id']].drop_duplicates().sort_values('vulnerability_id', kind='stable')
+    hit = footprint.areaperil_hit_bins[np.searchsorted(footprint.areaperil_ids, pairs['areaperil_id'].to_numpy())]
+    vulnerability_ids, starts = np.unique(pairs['vulnerability_id'].to_numpy(), return_index=True)
+    by_function = np.logical_or.reduceat(hit, starts, axis=0) if len(starts) else hit
+    return {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
 
 
 def run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, merged_settings,
@@ -46,17 +70,14 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
     event_ids = check_event_files(report, run_files)
     footprint = scan_footprint(report, model_storage, run_dir, event_ids,
                                portfolio_areaperils=None if items is None else np.unique(items['areaperil_id']),
-                               dynamic=dynamic_footprint, max_events=max_events)
+                               dynamic=dynamic_footprint, max_events=max_events, full_model=full_model)
 
     vuln = load_vulnerability(report, model_storage, None if full_model else _vulnerability_ids_to_load(items, model_storage))
     agg_map = {}
     if vuln is not None:
-        if vuln.num_intensity_bins is not None and footprint.num_intensity_bins is not None \
-                and vuln.num_intensity_bins != footprint.num_intensity_bins:
-            report.error('vulnerability.intensity_bins', f'vulnerability parquet meta has {vuln.num_intensity_bins} intensity bins '
-                         f'but the footprint has {footprint.num_intensity_bins} (reshape fails at run time)')
         zero_bin_is_point = damage_bins is not None and len(damage_bins) and damage_bins['bin_to'][0] == 0
-        check_vulnerability(report, vuln, damage_bins, footprint.num_intensity_bins, zero_bin_is_point=zero_bin_is_point)
+        check_vulnerability(report, vuln, damage_bins, footprint.num_intensity_bins, zero_bin_is_point=zero_bin_is_point,
+                            hit_intensity_bins=_intensity_bins_hit_by_function(items, footprint, model_storage))
         agg_map = check_aggregate_vulnerability(report, model_storage, vuln.available_ids,
                                                 None if items is None else np.unique(items['vulnerability_id']))
 
