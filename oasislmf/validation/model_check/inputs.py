@@ -332,6 +332,8 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
         ``lookup.<step>.exists``: the step's file is missing (error).
         ``lookup.<step>.read``: the step's file cannot be read with the step's reader and options (error).
         ``lookup.<step>.<column>``: the file lacks a declared id column (error).
+        ``lookup.<step>.<column>_integer``: id values that are not whole numbers, which the lookup cannot cast to ``Int64``, so
+        it raises when a location maps to one (warning).
         ``lookup.<step>.vulnerability_id``: vulnerability ids missing from the model (warning).
         ``lookup.<step>.areaperil_range``: area peril ids above the ``OASIS_AREAPERIL_TYPE`` range (error).
         ``lookup.<step>.amplification_id``: amplification ids missing from ``lossfactors.bin`` (warning).
@@ -369,8 +371,16 @@ def check_lookup_dicts(report, lookup_config_json, vuln_available_ids, agg_ids, 
             if col not in columns:
                 report.error(f'{check}.{col}', f'{os.path.basename(path)} has no {col} column')
                 continue
+            values = columns[col]
+            numeric = pd.to_numeric(values, errors='coerce')
+            whole = numeric.notna() & (numeric % 1 == 0)
+            report.missing(f'{check}.{col}_integer',
+                           f'{os.path.basename(path)} has {col} values that are not whole numbers; Lookup.set_id_columns casts the column to '
+                           'Int64, which raises when a location maps to one', values[~whole].astype(str).unique().tolist(), level=WARNING)
             # the lookup turns ids <= 0 into OASIS_UNKNOWN_ID and fails those locations (Lookup.set_id_columns)
-            ids = columns[col][columns[col] > 0]
+            ids = numeric[whole & (numeric > 0)]
+            if ids.dtype.kind == 'f':
+                ids = ids.astype(np.int64)
             if col == 'vulnerability_id' and vuln_available_ids is not None:
                 agg_id_array = np.asarray(sorted(agg_ids), dtype=vulnerability_dtype['vulnerability_id'])
                 known = np.union1d(np.union1d(vuln_available_ids, agg_id_array), cond_ids)

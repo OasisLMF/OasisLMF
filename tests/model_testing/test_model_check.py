@@ -979,6 +979,19 @@ def test_lookup_ids_the_lookup_fails_are_not_checked(tmp_path):
     assert not report.errors and not report.warnings, report.format()
 
 
+def test_lookup_ids_that_are_not_whole_numbers(tmp_path):
+    """Lookup.set_id_columns casts id columns to Int64, which takes '12' but raises on 'abc' or 1.5."""
+    keys_dir = tmp_path / 'keys_data'
+    keys_dir.mkdir()
+    (keys_dir / 'dict.csv').write_text('peril_id,area_peril_id,vulnerability_id\nWTC,10,1\nWTC,abc,1.5\nWTC,12,7\n')
+    report = run_lookup_check(tmp_path, {'dict': {'type': 'merge', 'parameters': {
+        'file_path': 'dict.csv', 'id_columns': ['area_peril_id', 'vulnerability_id']}}})
+    examples = {f.check: f.examples for f in report.warnings}
+    assert examples == {'lookup.dict.area_peril_id_integer': ['abc'], 'lookup.dict.vulnerability_id_integer': ['1.5'],
+                        'lookup.dict.vulnerability_id': [7]}, report.format()
+    assert not report.errors, report.format()
+
+
 def test_lookup_relative_file_path_uses_keys_data_path(tmp_path):
     data_dir = tmp_path / 'keys_data' / 'data'
     data_dir.mkdir(parents=True)
