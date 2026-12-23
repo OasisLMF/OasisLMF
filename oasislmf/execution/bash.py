@@ -85,6 +85,10 @@ from oasislmf.pytools.common.run_types import (
 )
 INTERMEDIATE_INURING_PRIORITY_PREFIX = 'IP'
 
+# the user's analysis settings as given, copied in by prepare_run_directory and passed to a
+# custom gulcalc with -a; output/analysis_settings.json is the processed copy
+RUN_ANALYSIS_SETTINGS_FP = os.path.join('input', 'analysis_settings.json')
+
 WAIT_PROCESSING_SWITCHES = {
     'full_uncertainty_aep': '-F',
     'wheatsheaf_aep': '-W',
@@ -1952,7 +1956,7 @@ def get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings):
                 custom_gulcalc_cmd,
                 process_id,
                 max_process_id,
-                os.path.abspath("analysis_settings.json"),
+                os.path.abspath(RUN_ANALYSIS_SETTINGS_FP),
                 "input")
             cmd = '{}{}'.format(cmd, item_output)
             if stderr_guard:

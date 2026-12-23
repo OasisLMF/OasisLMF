@@ -39,7 +39,7 @@ from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.defaults import STATIC_DATA_FP
 from .files import TAR_FILE, INPUT_FILES, GUL_INPUT_FILES, IL_INPUT_FILES
-from .bash import ord_enabled, ORD_LECCALC
+from .bash import ord_enabled, ORD_LECCALC, RUN_ANALYSIS_SETTINGS_FP
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_dataset, parquetvulnerability_meta_filename
@@ -70,11 +70,11 @@ def prepare_run_directory(
         <run_directory>
         |-- fifo/
         |-- input/
-        |   `-- csv/
+        |   |-- csv/
+        |   `-- analysis_settings.json
         |-- output/
         |-- static/
         |-- work/
-        |-- analysis_settings.json
         `-- run_kernel.sh
 
     where the direct GUL and/or FM input files exist in the ``input/csv``
@@ -105,8 +105,8 @@ def prepare_run_directory(
     Optionally, if the path to a set of Oasis files is provided then they
     are copied into the ``input/csv`` subfolder.
 
-    Optionally, if the path to the analysis settings JSON file is provided
-    then it is copied to the base of the run directory.
+    The analysis settings JSON file is copied to ``input/analysis_settings.json``
+    (``RUN_ANALYSIS_SETTINGS_FP``), the path a custom gulcalc is given with ``-a``.
 
     Optionally, if the path to model data is provided then the files are
     symlinked into the ``static`` subfolder provided the OS is of type
@@ -172,7 +172,7 @@ def prepare_run_directory(
             dst = os.path.join(oasis_dst_fp, p)
             if not (os.path.exists(dst) and filecmp.cmp(src, dst)):
                 shutil.copy2(src, pathlib.Path(dst).parent)
-        dst = os.path.join(run_dir, 'input', 'analysis_settings.json')
+        dst = os.path.join(run_dir, RUN_ANALYSIS_SETTINGS_FP)
         shutil.copy(analysis_settings_fp, dst) if not (os.path.exists(dst) and filecmp.cmp(analysis_settings_fp, dst, shallow=False)) else None
 
         model_data_dst_fp = os.path.join(run_dir, 'static')
