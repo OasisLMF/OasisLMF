@@ -7,7 +7,8 @@ import pandas as pd
 from oasislmf.pytools.common.data import (COVERAGE_BUILDINGS_FILE, correlations_dtype, coverage_buildings_dtype,
                                           oasis_float, summary_stream_index_dtype)
 from oasislmf.pytools.common.event_stream import bytes_to_stream_types
-from oasislmf.pytools.common.input_files import read_coverages
+from oasislmf.pytools.common.input_files import AMPLIFICATIONS_FILE, read_coverages
+from oasislmf.pytools.pla.common import PLAFACTORS_FILE, amp_factor_dtype, event_count_dtype
 
 TEST_MODEL_1 = Path(__file__).parents[1].joinpath("assets", "test_model_1")
 
@@ -175,3 +176,31 @@ def read_summary_stream(path):
             pos += 2
         pos += 2
     return pd.DataFrame(rows, columns=['event_id', 'summary_id', 'exposure_value', 'sidx', 'loss'])
+
+
+def split_events(body):
+    """Cut a loss stream body at its event boundaries."""
+    i32 = np.frombuffer(body, dtype=np.int32)
+    bounds, pos, last = [0], 0, 0
+    while pos < i32.shape[0]:
+        if last and i32[pos] != last:
+            bounds.append(pos * 4)
+        last = i32[pos]
+        pos += 2
+        while i32[pos] != 0:
+            pos += 2
+        pos += 2
+    bounds.append(len(body))
+    return [body[start:end] for start, end in zip(bounds[:-1], bounds[1:])]
+
+
+def write_factors_by_event(run_dir, item_ids, event_ids):
+    """Every item on amplification 1, at a factor that differs by event: 1 + event_id / 100."""
+    with open(run_dir / 'input' / AMPLIFICATIONS_FILE, 'wb') as f:
+        f.write(np.int32(0).tobytes())
+        f.write(np.array([(i, 1) for i in item_ids], dtype=[('item_id', 'i4'), ('amplification_id', 'i4')]).tobytes())
+    with open(run_dir / 'static' / PLAFACTORS_FILE, 'wb') as f:
+        f.write(np.int32(0).tobytes())
+        for event_id in event_ids:
+            f.write(np.array([(event_id, 1)], dtype=event_count_dtype).tobytes())
+            f.write(np.array([(1, 1 + event_id / 100)], dtype=amp_factor_dtype).tobytes())

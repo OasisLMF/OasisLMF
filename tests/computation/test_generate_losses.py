@@ -1,18 +1,25 @@
 
+import functools
 import io
 import pathlib
 import os
 import logging
 import shutil
+import types
+import warnings
 import numpy as np
 
 from unittest.mock import patch, Mock
 
 import pandas as pd
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from oasislmf.utils.exceptions import OasisException
+from oasislmf.computation.generate.losses import GenerateLosses, GenerateLossesBase, runner_takes_orchestrator
+from oasislmf.execution import runner as builtin_runner
+from oasislmf.execution.bash import genbash
 from oasislmf.manager import OasisManager
 from oasislmf.pytools.common.input_files import read_coverage_buildings
 from oasislmf.utils.log import LoggingContext
@@ -591,6 +598,351 @@ class TestGenLosses(ComputationChecker):
                 merge_dirs(chunk_work_dir, main_work_dir)
 
             self.manager.generate_losses_output(**call_args)
+
+    RI_ONLY_RUN_SETTINGS = {key: value for key, value in RI_RUN_SETTINGS.items() if not key.startswith('rl_')}
+    """RI_RUN_SETTINGS without the reinsurer's loss (rl), which falls back to bash."""
+
+    def _output_files(self, model_run_dir):
+        output_dir = pathlib.Path(model_run_dir, 'output')
+        return {str(p.relative_to(output_dir)): p.read_bytes() for p in sorted(output_dir.rglob('*')) if p.is_file()}
+
+    def _assert_same_outputs(self, bash_run_dir, orchestrator_run_dir):
+        """Same files under output/, every one byte-identical, and some loss tables among them."""
+        bash_files = self._output_files(bash_run_dir)
+        orchestrator_files = self._output_files(orchestrator_run_dir)
+        self.assertEqual(sorted(bash_files), sorted(orchestrator_files))
+        self.assertTrue(any(name.endswith('.csv') and 'summary-info' not in name for name in bash_files))
+        for name, content in bash_files.items():
+            self.assertEqual(content, orchestrator_files[name], f'output/{name} differs between bash and orchestrator runs')
+
+    def _assert_ran_with(self, model_run_dir, log_dir, orchestrator):
+        self.assertEqual(orchestrator, os.path.isfile(os.path.join(model_run_dir, log_dir, 'orchestrator.log')))
+
+    def _compare_generate_losses(self, files_args, settings, port, **extra_args):
+        """Run generate_losses with bash and with the orchestrator on the same inputs and compare output/."""
+        self.manager.generate_files(**files_args)
+        self.write_json(self.tmp_files.get('analysis_settings_json'), settings)
+        with self.tmp_dir() as bash_run_dir, self.tmp_dir() as orchestrator_run_dir, \
+                patch.dict(os.environ, {"OASIS_SOCKET_SERVER_PORT": port}):
+            for model_run_dir, orchestrator in ((bash_run_dir, False), (orchestrator_run_dir, True)):
+                self.manager.generate_losses(**{
+                    **self.min_args,
+                    'oasis_files_dir': files_args['oasis_files_dir'],
+                    'model_run_dir': model_run_dir,
+                    'kernel_num_processes': 2,
+                    'orchestrator': orchestrator,
+                    **extra_args,
+                })
+                self.assertTrue(os.path.isfile(os.path.join(model_run_dir, 'run_kernel.sh')))
+                self._assert_ran_with(model_run_dir, 'log', orchestrator)
+            self._assert_same_outputs(bash_run_dir, orchestrator_run_dir)
+            return sorted(self._output_files(orchestrator_run_dir))
+
+    @pytest.mark.full_kernel
+    @pytest.mark.requires_bash
+    def test_losses__orchestrator__ri_multi_layer_with_final_inuring_priority_matches_bash(self):
+        self.write_str(self.tmp_oasis_files.get('oed_info_csv'), MULTI_LAYER_INF)
+        self.write_str(self.tmp_oasis_files.get('oed_scope_csv'), MULTI_LAYER_SCP)
+        settings = {**RI_AAL_SETTINGS, 'ri_inuring_priorities': [1]}
+        outputs = self._compare_generate_losses(self.args_gen_files_ri, settings, "10033")
+        self.assertIn('ri_IP2_S1_selt.csv', outputs)
+        self.assertIn('ri_S1_selt.csv', outputs)
+
+    @pytest.mark.full_kernel
+    @pytest.mark.requires_bash
+    def test_losses__orchestrator__chunked_workflow_matches_bash(self):
+        num_chunks = 2
+        self.manager.generate_files(**self.args_gen_files_ri)
+        self.write_json(self.tmp_files.get('analysis_settings_json'), self.RI_ONLY_RUN_SETTINGS)
+        with self.tmp_dir() as bash_run_dir, self.tmp_dir() as orchestrator_run_dir:
+            for model_run_dir, orchestrator in ((bash_run_dir, False), (orchestrator_run_dir, True)):
+                call_args = {
+                    **self.min_args,
+                    'oasis_files_dir': self.args_gen_files_ri['oasis_files_dir'],
+                    'max_process_id': num_chunks,
+                    'model_run_dir': model_run_dir,
+                    'orchestrator': orchestrator,
+                }
+                self.manager.generate_losses_dir(**call_args)
+                main_work_dir = os.path.join(model_run_dir, 'work')
+                for i in range(1, num_chunks + 1):
+                    with patch.dict(os.environ, {"OASIS_SOCKET_SERVER_PORT": "10034"}):
+                        self.manager.generate_losses_partial(**{**call_args, 'process_number': i, 'analysis_pk': 1})
+                    self.assertTrue(os.path.isfile(os.path.join(model_run_dir, f'{i}.run_analysis.sh')))
+                    self._assert_ran_with(model_run_dir, os.path.join('log', str(i)), orchestrator)
+                    merge_dirs(os.path.join(model_run_dir, f'{i}.work'), main_work_dir)
+                self.manager.generate_losses_output(**call_args)
+                self._assert_ran_with(model_run_dir, os.path.join('log', 'out'), orchestrator)
+            self._assert_same_outputs(bash_run_dir, orchestrator_run_dir)
+
+    @pytest.mark.requires_bash
+    def test_losses__orchestrator__unsupported_config_falls_back_to_bash(self):
+        self.manager.generate_files(**self.args_gen_files_ri)
+        self.write_json(self.tmp_files.get('analysis_settings_json'), RI_RUN_SETTINGS)
+        with self.tmp_dir() as model_run_dir, \
+                patch.dict(os.environ, {"OASIS_SOCKET_SERVER_PORT": "10035"}), \
+                self.assertLogs('oasislmf.execution.runner', level='WARNING') as logs:
+            self.manager.generate_losses(**{**self.min_args, 'oasis_files_dir': self.args_gen_files_ri['oasis_files_dir'],
+                                            'model_run_dir': model_run_dir, 'kernel_num_processes': 2, 'orchestrator': True})
+            self._assert_ran_with(model_run_dir, 'log', False)
+            self.assertTrue(any(name.startswith('rl_S1_') for name in self._output_files(model_run_dir)))
+        self.assertTrue(any('rlcombine' in line and 'bash script instead' in line for line in logs.output))
+
+    def test_losses__orchestrator__error__exception_raised__outputs(self):
+        self.manager.generate_files(**self.args_gen_files_ri)
+        self.write_json(self.tmp_files.get('analysis_settings_json'), RI_AAL_SETTINGS)
+        run_dir = self.tmp_dirs.get('model_run_dir').name
+        call_args = {**self.min_args, 'oasis_files_dir': self.args_gen_files_ri['oasis_files_dir'], 'max_process_id': 1,
+                     'model_run_dir': run_dir, 'orchestrator': True}
+        self.manager.generate_losses_dir(**call_args)
+        with self._caplog.at_level(logging.INFO), self.assertRaises(OasisException) as context:
+            self.manager.generate_losses_output(**call_args)
+        self.assertIn('Kernel execution error: non-zero exit code or error/warning messages detected', str(context.exception))
+        self.assertIn('KERNEL_STDERR', self._caplog.text)
+        self.assertIn('orchestrator outputs failed', self._caplog.text)
+        self._assert_ran_with(run_dir, os.path.join('log', 'out'), True)
+
+    @patch('oasislmf.execution.runner.run')
+    def test_losses__orchestrator_option_reaches_the_runner(self, mock_run_func):
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        for orchestrator in (False, True):
+            with self.subTest(orchestrator=orchestrator), self.tmp_dir() as model_run_dir:
+                mock_run_func.reset_mock()
+                self.manager.generate_losses(**{**self.min_args, 'model_run_dir': model_run_dir, 'orchestrator': orchestrator})
+                self.assertEqual(orchestrator, mock_run_func.call_args.kwargs.get('orchestrator', False))
+
+    @patch('oasislmf.execution.runner.run', side_effect=TypeError('planner bug'))
+    def test_losses__orchestrator__type_error_in_the_run_is_not_a_signature_fallback(self, mock_run_func):
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        with self.tmp_dir() as model_run_dir, warnings.catch_warnings(record=True) as caught, \
+                self.assertRaisesRegex(TypeError, 'planner bug'):
+            warnings.simplefilter('always')
+            self.manager.generate_losses(**{**self.min_args, 'model_run_dir': model_run_dir, 'orchestrator': True})
+        mock_run_func.assert_called_once()
+        self.assertTrue(mock_run_func.call_args.kwargs['orchestrator'])
+        self.assertFalse(any("doesn't accept new runner arguments" in str(w.message) for w in caught))
+
+    SUPPLIER_RUNNER_WARNING = "supplier.supplier_model_runner.{} does not take an 'orchestrator' argument"
+    OLD_RUNNER_WARNING = "supplier.supplier_model_runner doesn't accept new runner arguments"
+
+    def _run_supplier_runner(self, module, orchestrator):
+        """generate_losses with ``module`` as the model's supplier_model_runner.
+
+        Returns:
+            types.SimpleNamespace: ``warnings``, the messages of the warnings raised; ``logs``, the step's log lines;
+            ``script``, whether run_kernel.sh was written.
+        """
+        with self.tmp_dir() as model_run_dir, warnings.catch_warnings(record=True) as caught, \
+                self.assertLogs('oasislmf.computation.base', level='INFO') as logs, \
+                patch.object(GenerateLosses, '_get_model_runner', return_value=(module, 'supplier')):
+            warnings.simplefilter('always')
+            self.manager.generate_losses(**{**self.min_args, 'model_run_dir': model_run_dir, 'orchestrator': orchestrator})
+            script = os.path.isfile(os.path.join(model_run_dir, 'run_kernel.sh'))
+        return types.SimpleNamespace(warnings=[str(w.message) for w in caught], logs='\n'.join(logs.output), script=script)
+
+    def _run_supplier_runner_with_and_without_orchestrator(self, run):
+        """Run ``run`` as a supplier runner's ``run``, with the orchestrator off then on.
+
+        Returns:
+            tuple: the keyword arguments of each call of ``run``, and the ``_run_supplier_runner`` result of each run.
+        """
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        calls = []
+
+        @functools.wraps(run)
+        def recorded(analysis_settings, **kwargs):
+            calls.append(kwargs)
+            return run(analysis_settings, **kwargs)
+
+        module = types.SimpleNamespace(run=recorded)
+        results = [self._run_supplier_runner(module, orchestrator) for orchestrator in (False, True)]
+        return calls, results
+
+    def _assert_runner_args_as_without_orchestrator(self, run, script_written):
+        """With the orchestrator on, a supplier runner that does not name it gets the arguments it gets with it off
+        (those of main), and a warning says that the bash script runs."""
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(2, len(calls))
+        self.assertNotIn('orchestrator', calls[1])
+        self.assertEqual(sorted(calls[0]), sorted(calls[1]))
+        run_dependent = {'filename', 'socket_server_port'}
+        self.assertEqual({k: v for k, v in calls[0].items() if k not in run_dependent},
+                         {k: v for k, v in calls[1].items() if k not in run_dependent})
+        for result in (off, on):
+            self.assertEqual(script_written, result.script)
+            self.assertFalse(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+        self.assertNotIn(self.SUPPLIER_RUNNER_WARNING.format('run'), off.logs)
+        self.assertIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
+
+    def test_losses__orchestrator__supplier_runner_shaped_like_the_builtin_one__runs_bash(self):
+        """Named parameters and **kwargs passed on to genbash, as oasislmf's own runner.run up to 2.5.10."""
+        def run(analysis_settings, number_of_processes=-1, set_alloc_rule_gul=None, set_alloc_rule_il=None, set_alloc_rule_ri=None,
+                run_debug=False, custom_gulcalc_cmd=None, custom_gulcalc_log_start=None, custom_gulcalc_log_finish=None,
+                custom_get_getmodel_cmd=None, custom_gulcalc_supports_packing=False, filename='run_kernel.sh',
+                df_engine='oasis_data_manager.df_reader.reader.OasisPandasReader', model_df_engine=None, dynamic_footprint=False,
+                resource_monitor_interval=1, disable_resource_report=False, log_level=None, **kwargs):
+            genbash(number_of_processes, analysis_settings, gul_alloc_rule=set_alloc_rule_gul, il_alloc_rule=set_alloc_rule_il,
+                    ri_alloc_rule=set_alloc_rule_ri, bash_trace=run_debug, filename=filename, _get_getmodel_cmd=custom_get_getmodel_cmd,
+                    custom_gulcalc_log_start=custom_gulcalc_log_start, custom_gulcalc_log_finish=custom_gulcalc_log_finish,
+                    model_df_engine=model_df_engine or df_engine, dynamic_footprint=dynamic_footprint, log_level=log_level, **kwargs)
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=True)
+
+    def test_losses__orchestrator__supplier_runner_with_every_argument_and_no_kwargs__keeps_them(self):
+        """Not downgraded to the old argument set because it has no ``orchestrator`` parameter."""
+        def run(analysis_settings, number_of_processes, filename, num_reinsurance_iterations, set_alloc_rule_gul, set_alloc_rule_il,
+                set_alloc_rule_ri, num_gul_per_lb, num_fm_per_lb, run_debug, stderr_guard, fifo_tmp_dir, custom_gulcalc_cmd,
+                custom_gulcalc_log_start, custom_gulcalc_log_finish, custom_gulcalc_supports_packing, gulmc, gul_random_generator,
+                gulmc_effective_damageability, gulmc_vuln_cache_size, section_merge, fmpy_low_memory, fmpy_sort_output,
+                summarypy_low_memory, event_shuffle, peril_filter, join_summary_info, model_df_engine, dynamic_footprint, analysis_pk,
+                socket_server_size, socket_server_port, resource_monitor_interval, disable_resource_report, log_level,
+                model_py_server=False):
+            pass
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=False)
+
+    def test_losses__orchestrator__supplier_runner_calling_genbash_with_its_own_arguments__says_bash_runs(self):
+        def run(analysis_settings, number_of_processes=-1, filename='run_kernel.sh', **kwargs):
+            genbash(number_of_processes, analysis_settings, filename=filename)
+
+        self._assert_runner_args_as_without_orchestrator(run, script_written=True)
+
+    def test_losses__orchestrator__supplier_runner_naming_orchestrator__receives_it(self):
+        def run(analysis_settings, orchestrator=False, **kwargs):
+            pass
+
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual([False, True], [call.get('orchestrator', False) for call in calls])
+        self.assertEqual(sorted(calls[0]), sorted(set(calls[1]) - {'orchestrator'}))
+        self.assertNotIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
+
+    def test_losses__orchestrator__old_supplier_runner_falls_back_to_the_old_arguments(self):
+        def run(analysis_settings, number_of_processes, filename, num_reinsurance_iterations, run_debug, stderr_guard,
+                gul_legacy_stream, set_alloc_rule_gul=None, set_alloc_rule_il=None, set_alloc_rule_ri=None, fifo_tmp_dir=True,
+                custom_gulcalc_cmd=None):
+            pass
+
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(4, len(calls))
+        self.assertEqual(calls[1], {**calls[3], 'filename': calls[1]['filename']})
+        self.assertFalse(calls[3]['gul_legacy_stream'])
+        for result in (off, on):
+            self.assertTrue(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+        self.assertIn(self.SUPPLIER_RUNNER_WARNING.format('run'), on.logs)
+
+    def test_losses__supplier_runner__type_error_while_running__retried_with_the_old_arguments_as_on_main(self):
+        """Without the orchestrator in its arguments, any TypeError of a supplier runner is taken for an old signature."""
+        def run(analysis_settings, **kwargs):
+            if 'log_level' in kwargs:
+                raise TypeError("old_genbash() got an unexpected keyword argument 'log_level'")
+
+        calls, (off, on) = self._run_supplier_runner_with_and_without_orchestrator(run)
+        self.assertEqual(4, len(calls))
+        self.assertEqual(sorted(calls[0]), sorted(calls[2]))
+        self.assertEqual(sorted(calls[1]), sorted(calls[3]))
+        self.assertIn('gul_legacy_stream', calls[3])
+        for result in (off, on):
+            self.assertTrue(any(self.OLD_RUNNER_WARNING in m for m in result.warnings))
+
+    def test_losses__orchestrator__chunk_and_output_steps_of_a_supplier_runner(self):
+        """run_analysis and run_outputs get the option only when they name it; else a warning says bash runs."""
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        received = []
+
+        def run_analysis(**params):
+            received.append(params)
+
+        def run_outputs(**params):
+            received.append(params)
+
+        def run_analysis_with_orchestrator(orchestrator=False, **params):
+            received.append({**params, 'orchestrator': orchestrator})
+
+        def run_outputs_with_orchestrator(orchestrator=False, **params):
+            received.append({**params, 'orchestrator': orchestrator})
+
+        for module, takes_it in ((types.SimpleNamespace(run_analysis=run_analysis, run_outputs=run_outputs), False),
+                                 (types.SimpleNamespace(run_analysis=run_analysis_with_orchestrator,
+                                                        run_outputs=run_outputs_with_orchestrator), True)):
+            with self.subTest(takes_it=takes_it), self.tmp_dir() as model_run_dir, \
+                    self.assertLogs('oasislmf.computation.base', level='INFO') as logs, \
+                    patch.object(GenerateLossesBase, '_get_model_runner', return_value=(module, 'supplier')):
+                received.clear()
+                call_args = {**self.min_args, 'model_run_dir': model_run_dir, 'max_process_id': 2, 'orchestrator': True}
+                self.manager.generate_losses_dir(**call_args)
+                self.manager.generate_losses_partial(**{**call_args, 'process_number': 2})
+                self.manager.generate_losses_output(**call_args)
+                self.assertEqual([takes_it, takes_it], [params.get('orchestrator', False) for params in received])
+                for function_name in ('run_analysis', 'run_outputs'):
+                    self.assertEqual(not takes_it, self.SUPPLIER_RUNNER_WARNING.format(function_name) in '\n'.join(logs.output))
+
+    @patch('oasislmf.execution.runner.run_outputs')
+    @patch('oasislmf.execution.runner.run_analysis')
+    def test_losses__orchestrator__supplier_runner_reexporting_the_builtin_chunk_and_output_functions(self, mock_run_analysis,
+                                                                                                    mock_run_outputs):
+        """A supplier_model_runner.py that imports everything from oasislmf's runner and overrides only ``run`` gets the
+        option in the chunk and output steps, whose functions are oasislmf's own."""
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        with self.tmp_dir() as tmp, self.tmp_dir() as model_run_dir, \
+                self.assertLogs('oasislmf.computation.base', level='INFO') as logs:
+            package_dir = os.path.join(tmp, 'runner_reexporting_the_builtin_one')
+            os.makedirs(package_dir)
+            with open(os.path.join(package_dir, 'supplier_model_runner.py'), 'w') as f:
+                f.write("from oasislmf.execution.runner import *  # noqa: F401,F403\n\n\n"
+                        "def run(analysis_settings, **kwargs):\n"
+                        "    pass\n")
+            call_args = {**self.min_args, 'model_run_dir': model_run_dir, 'max_process_id': 2, 'orchestrator': True,
+                         'model_package_dir': package_dir}
+            self.manager.generate_losses_dir(**call_args)
+            self.manager.generate_losses_partial(**{**call_args, 'process_number': 2})
+            self.manager.generate_losses_output(**call_args)
+        self.assertTrue(mock_run_analysis.call_args.kwargs['orchestrator'])
+        self.assertTrue(mock_run_outputs.call_args.kwargs['orchestrator'])
+        self.assertNotIn("does not take an 'orchestrator' argument", '\n'.join(logs.output))
+
+    def test_runner_takes_orchestrator__by_name_or_unchanged_from_the_builtin_runner(self):
+        def by_name(analysis_settings, orchestrator=False, **kwargs):
+            pass
+
+        def keyword_only(*, orchestrator=False, **params):
+            pass
+
+        def through_kwargs(analysis_settings, **kwargs):
+            pass
+
+        cases = [
+            (builtin_runner, 'run_analysis', True),
+            (types.SimpleNamespace(run_analysis=builtin_runner.run_analysis), 'run_analysis', True),
+            (types.SimpleNamespace(run_outputs=builtin_runner.run_outputs), 'run_outputs', True),
+            (types.SimpleNamespace(run=by_name), 'run', True),
+            (types.SimpleNamespace(run_analysis=keyword_only), 'run_analysis', True),
+            (types.SimpleNamespace(run=through_kwargs), 'run', False),
+            (types.SimpleNamespace(run_analysis=functools.partial(builtin_runner.run_analysis)), 'run_analysis', False),
+            (types.SimpleNamespace(), 'run_outputs', False),
+        ]
+        for module, function_name, expected in cases:
+            with self.subTest(function=getattr(module, function_name, None), name=function_name):
+                self.assertEqual(expected, runner_takes_orchestrator(module, function_name))
+
+    @patch('oasislmf.execution.runner.run_outputs')
+    @patch('oasislmf.execution.runner.run_analysis')
+    def test_losses__orchestrator_option_reaches_the_chunk_and_output_steps(self, mock_run_analysis, mock_run_outputs):
+        self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)
+        self.manager.generate_files(**self.args_gen_files_gul)
+        for orchestrator in (False, True):
+            with self.subTest(orchestrator=orchestrator), self.tmp_dir() as model_run_dir:
+                call_args = {**self.min_args, 'model_run_dir': model_run_dir, 'max_process_id': 2, 'orchestrator': orchestrator}
+                self.manager.generate_losses_dir(**call_args)
+                self.manager.generate_losses_partial(**{**call_args, 'process_number': 2})
+                self.manager.generate_losses_output(**call_args)
+                self.assertEqual(orchestrator, mock_run_analysis.call_args.kwargs.get('orchestrator', False))
+                self.assertEqual(2, mock_run_analysis.call_args.kwargs['process_number'])
+                self.assertEqual(orchestrator, mock_run_outputs.call_args.kwargs.get('orchestrator', False))
 
     @patch('oasislmf.execution.runner.run_outputs')
     @patch('oasislmf.execution.runner.run_analysis')

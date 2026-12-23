@@ -20,7 +20,7 @@ from oasislmf.pytools.common.event_stream import (stream_info_to_bytes, FM_STREA
                                                   CHANCE_OF_LOSS_IDX, decode_building, decode_local_sidx)
 
 from oasislmf.pytools.pla.manager import run
-from tests.pytools.utils import packed_gul_stream, read_gul_stream
+from tests.pytools.utils import packed_gul_stream, read_gul_stream, write_factors_by_event
 
 
 # Reduce BUFFER_SIZE to ensure that loop in
@@ -299,18 +299,6 @@ class TestPostLossAmplification(TestCase):
         second_uni_out.close()
 
 
-def _write_factors_by_event(run_dir, item_ids, event_ids):
-    """Every item on amplification 1, at a factor that differs by event: 1 + event_id / 100."""
-    with open(run_dir / 'input' / AMPLIFICATIONS_FILE, 'wb') as f:
-        f.write(np.int32(0).tobytes())
-        f.write(np.array([(i, 1) for i in item_ids], dtype=[('item_id', 'i4'), ('amplification_id', 'i4')]).tobytes())
-    with open(run_dir / 'static' / PLAFACTORS_FILE, 'wb') as f:
-        f.write(np.int32(0).tobytes())
-        for event_id in event_ids:
-            f.write(np.array([(event_id, 1)], dtype=event_count_dtype).tobytes())
-            f.write(np.array([(1, 1 + event_id / 100)], dtype=amp_factor_dtype).tobytes())
-
-
 @pytest.mark.parametrize('uniform_factor', [0.0, 1.25], ids=['factors_by_event', 'uniform_factor'])
 def test_a_packed_item_is_amplified_whole(tmp_path, uniform_factor):
     """A factor applies to an item and event, so every building of a packed item is scaled by it,
@@ -320,8 +308,7 @@ def test_a_packed_item_is_amplified_whole(tmp_path, uniform_factor):
     run_dir, gul = packed_gul_stream(tmp_path / 'model', n_building=-n_buildings, sample_size=sample_size)
     before = read_gul_stream(gul)[2]
     if not uniform_factor:
-        _write_factors_by_event(run_dir, pd.read_csv(run_dir / 'input' / 'items.csv')['item_id'],
-                                before['event_id'].unique())
+        write_factors_by_event(run_dir, pd.read_csv(run_dir / 'input' / 'items.csv')['item_id'], before['event_id'].unique())
 
     out = run_dir / 'pla.bin'
     run(run_dir=str(run_dir), file_in=str(gul), file_out=str(out), input_path='input', static_path='static',
