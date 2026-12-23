@@ -10,7 +10,7 @@ import pytest
 from oasislmf.pytools.common.data import occurrence_dtype
 from oasislmf.pytools.common.event_stream import SUMMARY_STREAM_ID, stream_info_to_bytes
 from oasislmf.pytools.lec.data import EPT_dtype, PSEPT_dtype
-from oasislmf.pytools.lec.manager import main
+from oasislmf.pytools.lec.manager import main, run
 from tests.pytools.utils import SUMMARY_BIN_TRUNCATIONS, assert_empty_output, make_idx_from_bin, truncate_last_summary_bin
 
 TESTS_ASSETS_DIR = Path(__file__).parent.parent.parent.joinpath("assets").joinpath("test_lecpy")
@@ -136,6 +136,30 @@ def test_empty_input(out_ext, use_idx):
 
         for outfile, dtype in [(ept_outfile, EPT_dtype), (psept_outfile, PSEPT_dtype)]:
             assert_empty_output(outfile, out_ext, dtype)
+
+
+@pytest.mark.parametrize("losses", [True, False], ids=["losses", "no_losses"])
+def test_no_output_flags(losses, caplog):
+    """With no output flags set, the requested files can't be filled, so none are written"""
+    with TemporaryDirectory() as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str) / "workspace"
+        shutil.copytree(Path(TESTS_ASSETS_DIR, "lec"), tmp_dir)
+        if not losses:
+            work_dir = tmp_dir / "work" / "gul"
+            for bin_path in work_dir.glob("*.bin"):
+                bin_path.unlink()
+            stream_header_int32 = np.frombuffer(stream_info_to_bytes(SUMMARY_STREAM_ID, 1), dtype=np.int32)[0]
+            np.array([stream_header_int32, 10, 1], dtype=np.int32).tofile(work_dir / "summarypy1.bin")
+
+        out_dir = tmp_dir / "out"
+        out_dir.mkdir()
+
+        # run, not main: main redirects the logging away from caplog
+        run(tmp_dir, "gul", ept_output_file=out_dir / "ept.csv", psept_output_file=out_dir / "psept.csv")
+
+        assert list(out_dir.iterdir()) == []
+        assert "no valid output stream to fill EPT file" in caplog.text
+        assert "no valid output stream to fill PSEPT file" in caplog.text
 
 
 def test_lec_output_period_weights_and_return_periods():
