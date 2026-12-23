@@ -26,12 +26,22 @@ def _vulnerability_ids_to_load(items, model_storage):
     return sorted(ids)
 
 
-def _intensity_bins_hit_by_function(items, footprint, model_storage):
+def _intensity_bins_hit_by_function(items, footprint, model_storage, other_ids=()):
     """The intensity bins the checked footprint rows hit for each vulnerability function, on the areaperils of the items using it.
 
     An item on an aggregate vulnerability uses every function the aggregate blends. Without a record per areaperil (no
     portfolio, or a dynamic footprint) this is the footprint's bins hit by any checked row, or None, which
     ``check_vulnerability`` takes for every function.
+
+    Args:
+        items (np.ndarray | None): the items.
+        footprint (FootprintSummary): result of ``scan_footprint``.
+        model_storage (BaseStorage): storage for the model data.
+        other_ids (array-like): vulnerability ids to check that no item uses (``--full-model-check``). Another portfolio
+            could use them on any areaperil, so each gets the bins hit by any checked row, or every bin (None) if unknown.
+
+    Returns:
+        dict | np.ndarray | None: ``check_vulnerability``'s ``hit_intensity_bins``.
     """
     if items is None or footprint.areaperil_hit_bins is None:
         return footprint.hit_intensity_bins
@@ -46,7 +56,10 @@ def _intensity_bins_hit_by_function(items, footprint, model_storage):
     hit = footprint.areaperil_hit_bins[np.searchsorted(footprint.areaperil_ids, pairs['areaperil_id'].to_numpy())]
     vulnerability_ids, starts = np.unique(pairs['vulnerability_id'].to_numpy(), return_index=True)
     by_function = np.unpackbits(np.bitwise_or.reduceat(hit, starts, axis=0) if len(starts) else hit, axis=1)
-    return {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
+    hit_bins = {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
+    for vid in np.asarray(other_ids).tolist():
+        hit_bins.setdefault(int(vid), footprint.hit_intensity_bins)
+    return hit_bins
 
 
 def _filter_items_by_peril(report, items, keys, peril_filter, input_dir, custom_gulcalc=None):
@@ -154,8 +167,10 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
         agg_map = {}
         if vuln is not None:
             zero_bin_is_point = damage_bins is not None and len(damage_bins) and damage_bins['bin_to'][0] == 0
+            hit_intensity_bins = _intensity_bins_hit_by_function(items, footprint, model_storage,
+                                                                 other_ids=vuln.available_ids if full_model else ())
             check_vulnerability(report, vuln, damage_bins, footprint.num_intensity_bins, zero_bin_is_point=zero_bin_is_point,
-                                hit_intensity_bins=_intensity_bins_hit_by_function(items, footprint, model_storage))
+                                hit_intensity_bins=hit_intensity_bins, sampled=footprint.sampled)
             agg_map = check_aggregate_vulnerability(report, model_storage, vuln.available_ids,
                                                     None if items is None else np.unique(items['vulnerability_id']))
 

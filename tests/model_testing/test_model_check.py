@@ -508,6 +508,36 @@ def test_vulnerability_undefined_intensity_only_an_error_where_hit(tmp_path, hit
     assert ('vulnerability.intensity_coverage' in checks(report, 'ERROR')) == hit_bin_3
 
 
+@pytest.mark.parametrize('max_events, level', [(None, 'INFO'), (1, 'WARNING')])
+def test_vulnerability_undefined_intensity_no_sampled_event_hits_is_a_warning(tmp_path, max_events, level):
+    """Events left out of the sample may hit an item on the bin its function leaves undefined."""
+    model = default_model()
+    model['damage_bins'] = [(1, 0., .1, .05, 1), (2, .1, .5, .3, 1), (3, .5, 1., .75, 1)]
+    model['num_intensity_bins'] = 3  # the vulnerability defines bins 1 and 2, and no event hits bin 3
+    report = run_check(tmp_path, model, max_events=max_events)
+    finding = next(f for f in report.findings if f.check == 'vulnerability.intensity_coverage')
+    assert (finding.level, finding.examples) == (level, [1])
+    assert not report.errors, report.format()
+
+
+@pytest.mark.parametrize('full_model, defined_bins, level', [
+    (True, (2,), 'ERROR'),
+    (True, (1, 2), 'INFO'),
+    (False, (2,), None),
+], ids=['full_model_hit', 'full_model_not_hit', 'portfolio_only'])
+def test_vulnerability_undefined_intensity_of_unused_function_with_full_model_check(tmp_path, full_model, defined_bins, level):
+    """With --full-model-check, a function no item uses is compared with the intensity bins any checked row hits."""
+    model = default_model()
+    model['damage_bins'] = [(1, 0., .1, .05, 1), (2, .1, .5, .3, 1), (3, .5, 1., .75, 1)]
+    model['num_intensity_bins'] = 3  # the events hit bins 1 and 2, and no event hits bin 3
+    model['footprint'] = {1: [(10, 1, 1.)], 2: [(10, 2, .6), (10, 1, .4), (20, 2, 1.)]}
+    model['vulnerability'] = [(1, 1, 1, .8), (1, 1, 2, .2), (1, 2, 2, .5), (1, 2, 3, .5), (1, 3, 3, 1.)] + [
+        (5, b, 2, 1.) for b in defined_bins]
+    report = run_check(tmp_path, model, full_model=full_model)
+    found = {f.level: f.examples for f in report.findings if f.check == 'vulnerability.intensity_coverage'}
+    assert found == ({level: [5]} if level else {}), report.format()
+
+
 @pytest.mark.parametrize('item_vulns, aggregate, unsafe', [
     ((1, 2), None, []),
     ((2, 1), None, [1, 2]),

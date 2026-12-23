@@ -272,7 +272,7 @@ def load_vulnerability(report, model_storage, vuln_ids=None):
     return None
 
 
-def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_is_point=True, hit_intensity_bins=None):
+def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_is_point=True, hit_intensity_bins=None, sampled=False):
     """Check vulnerability rows against the damage bins and the footprint intensity bins.
 
     Reports:
@@ -284,8 +284,9 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         ``vulnerability.duplicates``: repeated ``(vulnerability_id, intensity_bin_id, damage_bin_id)`` rows (error).
         ``vulnerability.probability_sum``: probabilities per ``(vulnerability_id, intensity_bin_id)`` do not sum to 1 (error).
         ``vulnerability.intensity_coverage``: functions that leave some intensity bins undefined; info when damage bin 1 is
-        ``[0, 0]`` (zero loss) or no checked event hits an item using the function on an undefined bin, error otherwise (inf
-        losses, or zeroed coverage losses, depending on the gul allocation rule).
+        ``[0, 0]`` (zero loss) or no event hits an item using the function on an undefined bin, warning when only a sample of
+        events was checked and none of them does, error otherwise (inf losses, or zeroed coverage losses, depending on the
+        gul allocation rule).
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -294,8 +295,9 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
         num_intensity_bins (int | None): intensity bins in the footprint.
         zero_bin_is_point (bool): whether damage bin 1 is the point bin ``[0, 0]``.
         hit_intensity_bins (dict | np.ndarray, optional): the intensity bins the checked footprint rows hit for each vulnerability
-            id, through the items that use it (an id missing from it is hit on none), or one array of bins for every function;
-            None takes every bin as hit.
+            id, through the items that use it (an id missing from it is hit on none, an id mapped to None on every bin), or one
+            array of bins for every function; None takes every bin as hit.
+        sampled (bool): whether the footprint was checked for a sample of the events only, so others may hit what these miss.
     """
     rows = vuln.rows
     if rows is None or len(rows) == 0:
@@ -354,20 +356,23 @@ def check_vulnerability(report, vuln, damage_bins, num_intensity_bins, zero_bin_
             report.error('vulnerability.intensity_coverage', msg + 'the checked events hit items using them on undefined intensities, where '
                          'gulmc samples damage bin 1, which is not [0, 0], from an empty distribution: each sample is inf under gul alloc '
                          'rule 0, and under rules 1 and 2 zeroes the losses of every item on its coverage', unsafe)
-        if len(not_hit):
-            report.info('vulnerability.intensity_coverage', msg + 'no checked event hits an item using them on an undefined intensity, which '
-                        'would give inf or zeroed losses because damage bin 1 is not [0, 0] (--check-max-events 0 checks every event)',
-                        not_hit.tolist())
+        if len(not_hit) and sampled:
+            report.warning('vulnerability.intensity_coverage', msg + 'none of the sampled events hits an item using them on an undefined '
+                           'intensity, but an unchecked event may, which gives inf or zeroed losses because damage bin 1 is not [0, 0] '
+                           '(--check-max-events 0 checks every event)', not_hit.tolist())
+        elif len(not_hit):
+            report.info('vulnerability.intensity_coverage', msg + 'no event hits an item using them on an undefined intensity, which '
+                        'would give inf or zeroed losses because damage bin 1 is not [0, 0]', not_hit.tolist())
         if not len(incomplete):
             report.ok('vulnerability.intensity_coverage')
 
 
 def _hit_bins(hit_intensity_bins, vulnerability_id, all_bins):
     """The intensity bins of ``all_bins`` that ``check_vulnerability``'s ``hit_intensity_bins`` gives as hit for a function."""
+    if isinstance(hit_intensity_bins, dict):
+        hit_intensity_bins = hit_intensity_bins.get(vulnerability_id, ())
     if hit_intensity_bins is None:
         return all_bins
-    if isinstance(hit_intensity_bins, dict):
-        return np.intersect1d(hit_intensity_bins.get(vulnerability_id, ()), all_bins)
     return np.intersect1d(hit_intensity_bins, all_bins)
 
 
