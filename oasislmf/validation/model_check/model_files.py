@@ -22,7 +22,8 @@ from ...pytools.aal.manager import event_id_dtype
 from ...pytools.common.data import areaperil_int, vulnerability_bin_header_type, vulnerability_dtype
 from ...pytools.common.input_files import read_occurrence_bin, read_periods, read_returnperiods
 from ...pytools.getmodel.common import footprint_index_filename, zfootprint_index_filename
-from ...pytools.getmodel.footprint import Footprint, FootprintBin, FootprintBinZ, FootprintParquetDynamic
+from ...pytools.getmodel.footprint import (Footprint, FootprintBin, FootprintBinZ, FootprintParquet, FootprintParquetChunk,
+                                           FootprintParquetDynamic)
 from ...pytools.getmodel.common import incomplete_zvuln_pair_msg, zvulnerability_filename, zvulnerability_index_filename
 from ...pytools.getmodel.manager import VulnerabilityIndex_dtype, VulnerabilityRow_dtype, decompress_vulns_bin_idx, get_damage_bins
 from ...pytools.getmodel.vulnerability import parquetvulnerability_meta_filename, vulnerability_dataset
@@ -32,6 +33,8 @@ from ...pytools.pla.structure import read_lossfactors
 from .report import ERROR, INFO, WARNING
 
 PROB_TOLERANCE = 1e-4
+# given the areaperils to read, these keep only their rows; the binary and csv footprints only skip events that have none
+ROW_FILTERING_FOOTPRINTS = (FootprintParquet, FootprintParquetChunk)
 
 
 class _Collector:
@@ -400,15 +403,33 @@ def _check_footprint_index(report, footprint):
                    np.unique(idx_event_ids[1:][idx_event_ids[1:] == idx_event_ids[:-1]]).tolist())
 
 
+def _check_index_without_events(report, model_storage, footprint_class):
+    """Check a binary footprint's event index when no events file resolved, so the events are not read."""
+    if footprint_class not in (FootprintBin, FootprintBinZ):
+        return
+    try:
+        with Footprint.load(model_storage) as footprint:
+            _check_footprint_index(report, footprint)
+    except Exception as e:
+        report.error('footprint.load', f'{type(e).__name__}: {e}')
+
+
+def _mark_hit_bins(hit_bins, rows, intensity_bins):
+    """Set the bit of each ``intensity_bins`` entry in the ``rows`` of ``hit_bins``, one ``np.packbits`` row per areaperil."""
+    np.bitwise_or.at(hit_bins, (rows, intensity_bins >> 3), (0x80 >> (intensity_bins & 7)).astype(np.uint8))
+
+
 def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None, full_model=False):
     """Read the footprint for each selected event and check its rows, as the run would read them.
 
     Only the rows of ``portfolio_areaperils`` are checked, as the run reads no others, unless ``full_model`` is set or no
-    portfolio is given.
+    portfolio is given. A parquet footprint, which the run opens with the portfolio's areaperils, has the other rows dropped
+    before any check, as the run drops them.
 
     Reports:
         ``footprint.index_sorted`` / ``footprint.index_unique``: the event index of a binary footprint (``footprint.idx`` or
-        ``footprint.idx.z``, whichever the run reads) is unsorted or has duplicate events (error).
+        ``footprint.idx.z``, whichever the run reads) is unsorted or has duplicate events (error). Checked even when no
+        events file resolved.
         ``footprint.events``: no events file resolved, so contents are not checked (warning).
         ``footprint.sample``: only ``max_events`` evenly spaced events were checked (info).
         ``footprint.load``: the footprint could not be opened or read (error).
@@ -421,7 +442,8 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         ``footprint.events_present``: selected events with no footprint (warning).
         ``footprint.events_outside_portfolio``: for a dynamic footprint, checked events that affect none of the portfolio's
         sections, in place of the three checks above: its rows all have ``intensity_bin_id`` 0, binned at run time, and it
-        builds an event only for the sections it affects (info).
+        builds an event only for the sections it affects. Info when some events do affect the portfolio; when none does,
+        every loss is zero: an error if every event was checked, a warning if only a sample was.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -436,12 +458,15 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
     Returns:
         FootprintSummary: intensity bin count, events checked, the areaperils and intensity bins the checked rows hit, and,
         for a static footprint and a portfolio, which intensity bins they hit on each of ``portfolio_areaperils``
-        (``areaperil_hit_bins``, one row of ``num_intensity_bins + 1`` flags per ``areaperil_ids`` entry).
+        (``areaperil_hit_bins``: per ``areaperil_ids`` entry, a row of ``num_intensity_bins + 1`` bit flags packed with
+        ``np.packbits``, bit ``b`` for intensity bin ``b``).
     """
     summary = FootprintSummary()
+    footprint_class = _footprint_class(model_storage)
 
     if event_ids is None:
         report.warning('footprint.events', 'no events file resolved, footprint contents not checked')
+        _check_index_without_events(report, model_storage, footprint_class)
         return summary
     event_ids = np.asarray(event_ids)
     if max_events and len(event_ids) > max_events:
@@ -452,6 +477,7 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
     noncontiguous, ap_zero, bad_intensity, bad_sum, dups = (_Collector() for _ in range(5))
     portfolio_aps = None if portfolio_areaperils is None else np.unique(portfolio_areaperils)
     scope = None if full_model else portfolio_aps
+    drop_out_of_scope = scope is not None and footprint_class in ROW_FILTERING_FOOTPRINTS
     hits = []
     intensity_bins_hit = []
     outside_portfolio = []
@@ -461,7 +487,7 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         # the dynamic footprint reads input/sections.csv relative to the run directory. It is given the areaperils, as gulmc
         # gives them; without them it reads input/keys.csv, which is not there when the keys are written as parquet
         os.chdir(run_dir)
-        dynamic_areaperils = portfolio_aps if _footprint_class(model_storage) is FootprintParquetDynamic else None
+        dynamic_areaperils = portfolio_aps if footprint_class is FootprintParquetDynamic else None
         with Footprint.load(model_storage, areaperil_ids=dynamic_areaperils) as footprint:
             nib = summary.num_intensity_bins = int(footprint.num_intensity_bins)
             # a dynamic footprint gives every row intensity_bin_id 0 and bins the intensity at run time
@@ -469,7 +495,7 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
             _check_footprint_index(report, footprint)
             if portfolio_aps is not None and not dynamic_data:
                 summary.areaperil_ids = portfolio_aps
-                summary.areaperil_hit_bins = np.zeros((len(portfolio_aps), nib + 1), dtype=bool)
+                summary.areaperil_hit_bins = np.zeros((len(portfolio_aps), nib // 8 + 1), dtype=np.uint8)
             for event_id in event_ids:
                 event = footprint.get_event(event_id)
                 if event is None or len(event) == 0:
@@ -477,6 +503,10 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
                     (outside_portfolio if dynamic_data else summary.missing_events).append(int(event_id))
                     continue
                 summary.events_checked += 1
+                if drop_out_of_scope:
+                    event = event[np.isin(event['areaperil_id'], scope)]
+                    if not len(event):
+                        continue
                 ap, ib, pr = event['areaperil_id'], event['intensity_bin_id'], event['probability']
                 starts = np.r_[0, np.flatnonzero(ap[1:] != ap[:-1]) + 1]
                 unique_ap = np.unique(ap)
@@ -507,7 +537,7 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
                 intensity_bins_hit.append(np.unique(ib[in_scope & (pr > 0)]))
                 if summary.areaperil_hit_bins is not None:
                     hit = (pr > 0) & (ib >= 1) & (ib <= nib) & (in_scope if scope is not None else np.isin(ap, portfolio_aps))
-                    summary.areaperil_hit_bins[np.searchsorted(portfolio_aps, ap[hit]), ib[hit]] = True
+                    _mark_hit_bins(summary.areaperil_hit_bins, np.searchsorted(portfolio_aps, ap[hit]), ib[hit])
     except Exception as e:
         report.error('footprint.load', f'{type(e).__name__}: {e}')
         return summary
@@ -526,7 +556,14 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
     bad_sum.report(report, ERROR, 'footprint.probability_sum',
                    f'probabilities per (event, areaperil) do not sum to 1 (tol {PROB_TOLERANCE})')
     if dynamic_data:
-        if outside_portfolio:
+        if outside_portfolio and not summary.events_checked and portfolio_aps is not None and len(portfolio_aps):
+            if summary.sampled:
+                report.warning('footprint.events_outside_portfolio', f'none of the {len(event_ids)} sampled events affects the portfolio\'s '
+                               'sections (--check-max-events 0 checks every event)', outside_portfolio)
+            else:
+                report.error('footprint.events_outside_portfolio', 'no event affects the portfolio\'s sections: every loss will be zero',
+                             outside_portfolio)
+        elif outside_portfolio:
             report.info('footprint.events_outside_portfolio',
                         'checked events that affect none of the portfolio\'s sections, so give it no loss', outside_portfolio)
     else:

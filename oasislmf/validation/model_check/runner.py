@@ -45,7 +45,7 @@ def _intensity_bins_hit_by_function(items, footprint, model_storage):
     pairs = pairs[['areaperil_id', 'vulnerability_id']].drop_duplicates().sort_values('vulnerability_id', kind='stable')
     hit = footprint.areaperil_hit_bins[np.searchsorted(footprint.areaperil_ids, pairs['areaperil_id'].to_numpy())]
     vulnerability_ids, starts = np.unique(pairs['vulnerability_id'].to_numpy(), return_index=True)
-    by_function = np.logical_or.reduceat(hit, starts, axis=0) if len(starts) else hit
+    by_function = np.unpackbits(np.bitwise_or.reduceat(hit, starts, axis=0) if len(starts) else hit, axis=1)
     return {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
 
 

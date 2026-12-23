@@ -623,6 +623,17 @@ def test_dynamic_footprint_is_given_the_portfolio_areaperils(tmp_path):
     assert summary.events_checked == 1 and summary.hit_areaperils.tolist() == [10]
 
 
+@pytest.mark.parametrize('event_ids, max_events, level', [([2], None, 'ERROR'), ([2, 1], 1, 'WARNING')])
+def test_dynamic_footprint_no_event_affects_the_portfolio(tmp_path, event_ids, max_events, level):
+    """Event 2 only affects section 2, which the portfolio does not have, so every loss is zero (if the sample is every event)."""
+    report = CheckReport()
+    summary = scan_footprint(report, write_dynamic_footprint(tmp_path), str(tmp_path), event_ids, portfolio_areaperils=np.array([10]),
+                             dynamic=True, max_events=max_events)
+    assert summary.events_checked == 0
+    finding = next(f for f in report.findings if f.check == 'footprint.events_outside_portfolio')
+    assert (finding.level, finding.examples) == (level, [2])
+
+
 def test_dynamic_footprint_reads_inputs_from_run_dir(tmp_path, monkeypatch):
     static, inputs = tmp_path / 'static', tmp_path / 'input'
     static.mkdir()
@@ -692,6 +703,48 @@ def test_footprint_index_with_uncompressed_sizes(tmp_path):
     report = check_written_run_dir(tmp_path)
     assert not report.errors, report.format()
     assert {'footprint.index_sorted', 'footprint.index_unique'} <= set(report.passed)
+
+
+def test_footprint_index_is_checked_without_an_events_file(tmp_path):
+    model = default_model()
+    model['footprint_order'] = [2, 1]
+    settings = {**ANALYSIS_SETTINGS, 'model_settings': {'event_set': 'h', 'event_occurrence_id': 'lt'}}  # no events_h.bin
+    report = run_check(tmp_path, model, analysis_settings=settings)
+    assert 'footprint.events' in checks(report, 'WARNING')
+    assert {'settings.run_inputs', 'footprint.index_sorted'} <= checks(report, 'ERROR'), report.format()
+
+
+def test_footprint_hit_bins_are_packed_per_areaperil(tmp_path):
+    """One bit per areaperil and intensity bin: a bool per bin takes 1 GB for 10M areaperils and 100 bins."""
+    model = default_model()
+    model['num_intensity_bins'] = 20
+    model['footprint'] = {1: [(10, 1, 1.)], 2: [(10, 9, .6), (10, 17, .4), (20, 20, 1.)]}
+    static = write_run_dir(tmp_path, model)
+    summary = scan_footprint(CheckReport(), LocalStorage(str(static)), str(tmp_path), [1, 2], portfolio_areaperils=np.array([10, 20, 30]))
+    assert summary.areaperil_hit_bins.dtype == np.uint8 and summary.areaperil_hit_bins.shape == (3, 3)
+    assert [np.flatnonzero(row).tolist() for row in np.unpackbits(summary.areaperil_hit_bins, axis=1)] == [[1, 9, 17], [20], []]
+
+
+def write_parquet_footprint(static, footprint, num_intensity_bins):
+    """A footprint.parquet with each event's rows in the order given (the bin to parquet converter sorts them by areaperil)."""
+    for event_id, rows in footprint.items():
+        event_dir = static / 'footprint.parquet' / f'event_id={event_id}'
+        event_dir.mkdir(parents=True)
+        pd.DataFrame(np.array(rows, dtype=Event_dtype)).to_parquet(event_dir / 'part-0.parquet', index=False)
+    (static / 'footprint_parquet_meta.json').write_text(json.dumps({'num_intensity_bins': num_intensity_bins, 'has_intensity_uncertainty': True}))
+
+
+@pytest.mark.parametrize('full_model', [False, True])
+def test_parquet_footprint_rows_outside_the_portfolio_are_dropped_as_the_run_drops_them(tmp_path, full_model):
+    """gulmc opens a parquet footprint with the portfolio's areaperils, so it never sees areaperil 30 splitting the rows of 20."""
+    model = default_model()
+    model['footprint'] = {1: [(10, 1, 1.)], 2: [(20, 1, .5), (30, 2, 1.), (20, 2, .5)]}
+    static = write_run_dir(tmp_path, model)
+    write_parquet_footprint(static, model['footprint'], model['num_intensity_bins'])
+    report = check_written_run_dir(tmp_path, full_model=full_model)
+    expected = {'footprint.areaperil_contiguous', 'footprint.probability_sum'} if full_model else set()
+    assert checks(report, 'ERROR') == expected, report.format()
+    assert 'items.hit_by_events' in report.passed
 
 
 def test_footprint_row_problems(tmp_path):
