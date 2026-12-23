@@ -22,9 +22,9 @@ from ...lookup.builtin import Lookup, load_sorted_lookup
 from ...pytools.common.data import areaperil_int, vulnerability_dtype
 from ...pytools.common.input_files import read_amplifications, read_coverages
 from ...pytools.gulmc.items import read_items
-from ...utils.peril import get_peril_groups_df
 from ...utils.status import OASIS_KEYS_STATUS
 from .report import INFO, WARNING
+from .settings import peril_group_members, supported_perils
 
 ID_COLUMN_CHECKS = ('vulnerability_id', 'area_peril_id', 'areaperil_id', 'amplification_id')
 # the parameters build_merge takes itself, with their defaults; it passes any others on to the pandas reader
@@ -92,8 +92,8 @@ def check_keys(report, keys, keys_errors, model_settings):
         model does not cover; expected exclusions rather than failures (info).
         ``keys.areaperil_range``: ``AreaPerilID`` outside the ``OASIS_AREAPERIL_TYPE`` range (error).
         ``keys.vulnerability_range``: ``VulnerabilityID`` < 1 (error).
-        ``keys.supported_perils``: perils not in ``lookup_settings.supported_perils``; error with correlation settings
-        (items are dropped), warning otherwise.
+        ``keys.supported_perils``: perils not in ``lookup_settings.supported_perils``, directly or through a peril group;
+        error with correlation settings (items are dropped), warning otherwise.
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -118,7 +118,7 @@ def check_keys(report, keys, keys_errors, model_settings):
     report.missing('keys.vulnerability_range', 'VulnerabilityID must be positive',
                    keys.loc[keys['VulnerabilityID'] < 1, 'VulnerabilityID'].unique().tolist())
 
-    supported = {p['id'] for p in model_settings.get('lookup_settings', {}).get('supported_perils', [])}
+    supported = supported_perils(model_settings)
     if supported:
         unknown = set(keys['PerilID'].unique()) - supported
         if model_settings.get('model_settings', {}).get('correlation_settings') or model_settings.get('correlation_settings'):
@@ -308,11 +308,9 @@ def _check_split_loc_perils_covered(report, step_name, params, model_settings):
     if not covered or not supported:
         return
     covered = {covered} if isinstance(covered, str) else set(covered)
-    peril_groups = get_peril_groups_df()
-    members = peril_groups.groupby('peril_group_id')['peril_id'].agg(set).to_dict()
-    supported_perils = supported.union(*(members.get(code, set()) for code in supported))
-    report.missing(f'lookup.{step_name}.supported_perils',
-                   'model_perils_covered keeps perils that are not in lookup_settings.supported_perils', covered - supported_perils, level=WARNING)
+    members = peril_group_members()
+    report.missing(f'lookup.{step_name}.supported_perils', 'model_perils_covered keeps perils that are not in lookup_settings.supported_perils',
+                   covered - supported_perils(model_settings, members), level=WARNING)
     report.missing(f'lookup.{step_name}.perils_covered',
                    'supported_perils that model_perils_covered drops; locations never get keys for them',
                    {code for code in supported if not members.get(code, {code}) & covered}, level=WARNING)

@@ -1075,6 +1075,15 @@ def test_items_outside_no_peril_filter_are_checked(tmp_path):
     assert 'items.vulnerability_exists' in checks(run_check(tmp_path, model), 'ERROR')
 
 
+@pytest.mark.parametrize('supported, errors', [('WW1', set()), ('WTC', set()), ('ORF', {'settings.peril_filter'})])
+def test_supported_peril_groups_cover_their_perils(tmp_path, supported, errors):
+    """PiWind lists the groups WW1 and WW2 as supported perils, while keys and peril_filter name single perils such as WTC."""
+    model_settings = {**MODEL_SETTINGS, 'lookup_settings': {'supported_perils': [{'id': supported, 'desc': supported}]}}
+    report = run_check(tmp_path, analysis_settings={**ANALYSIS_SETTINGS, 'peril_filter': ['WTC']}, model_settings=model_settings)
+    assert checks(report, 'ERROR') == errors, report.format()
+    assert ('keys.supported_perils' in checks(report, 'WARNING')) == bool(errors)
+
+
 def test_custom_gulcalc_model_data_is_not_checked(tmp_path):
     model = default_model()
     model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None, 'static/vulnerability.bin': None,

@@ -1,12 +1,37 @@
 __all__ = [
     'check_settings',
     'resolve_run_files',
+    'peril_group_members',
+    'supported_perils',
 ]
 
 import os
 
 from ...execution.bin import OPTIONAL_MODEL_SETS, prepare_run_inputs
 from ...utils.exceptions import OasisException
+from ...utils.peril import get_peril_groups_df
+
+
+def peril_group_members():
+    """Each OED peril and peril group code, mapped to the set of perils it covers (a peril covers itself)."""
+    return get_peril_groups_df().groupby('peril_group_id')['peril_id'].agg(set).to_dict()
+
+
+def supported_perils(model_settings, members=None):
+    """The codes ``lookup_settings.supported_perils`` lists, with the perils of each peril group among them.
+
+    Keys and ``peril_filter`` name single perils, while ``supported_perils`` may list groups, such as PiWind's WW1 and WW2.
+
+    Args:
+        model_settings (dict): settings holding ``lookup_settings.supported_perils``.
+        members (dict, optional): ``peril_group_members()``, if already built.
+
+    Returns:
+        set: the listed codes and every peril their groups cover; empty when no perils are listed.
+    """
+    listed = {p['id'] for p in (model_settings or {}).get('lookup_settings', {}).get('supported_perils', [])}
+    members = peril_group_members() if members is None and listed else members
+    return listed.union(*(members.get(code, set()) for code in listed))
 
 
 def _declared_options(model_settings, key):
@@ -24,7 +49,8 @@ def check_settings(report, analysis_settings, model_settings, merged_settings, p
         ``settings.declared_options``: a ``model_settings`` value is not one of the options the model declares (error).
         ``settings.declared_options_case``: a value only matches a declared option ignoring case (warning).
         ``settings.event_occurrence_pair``: ``event_occurrence_id`` is not in the chosen event set's ``valid_occurrence_ids`` (error).
-        ``settings.peril_filter``: ``peril_filter`` names perils the model does not support (error).
+        ``settings.peril_filter``: ``peril_filter`` names perils the model does not support, directly or through a peril group
+        (error).
 
     Args:
         report (CheckReport): report the findings are added to.
@@ -62,7 +88,7 @@ def check_settings(report, analysis_settings, model_settings, merged_settings, p
             else:
                 report.ok('settings.event_occurrence_pair')
 
-    model_perils = {p['id'] for p in model_settings.get('lookup_settings', {}).get('supported_perils', [])}
+    model_perils = supported_perils(model_settings)
     if model_perils and peril_filter:
         report.missing('settings.peril_filter', 'peril_filter contains perils the model does not support', set(peril_filter) - model_perils)
 
