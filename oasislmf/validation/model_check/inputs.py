@@ -2,6 +2,7 @@ __all__ = [
     'load_portfolio',
     'check_keys',
     'check_items',
+    'check_items_against_model',
     'check_amplifications',
     'check_lookup_dicts',
 ]
@@ -128,13 +129,32 @@ def check_keys(report, keys, keys_errors, model_settings):
             report.missing('keys.supported_perils', 'keys contain perils not in lookup_settings.supported_perils', unknown, level=WARNING)
 
 
-def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=()):
-    """Check items and coverages against the model data.
+def check_items(report, items, coverages):
+    """Check items against the coverages, and the coverages' TIV.
 
     Reports:
         ``items.coverage_range``: ``coverage_id`` outside the coverages file (error).
         ``items.areaperil_zero``: items with areaperil 0, which give zero loss (error).
         ``coverages.tiv``: coverages with TIV <= 0 (warning).
+
+    Args:
+        report (CheckReport): report the findings are added to.
+        items (np.ndarray | None): the items.
+        coverages (np.ndarray | None): TIV per coverage.
+    """
+    if items is None or not len(items):
+        return
+    report.missing('items.coverage_range', f'coverage_id outside 1..{len(coverages)} (out-of-bounds write in gulmc)',
+                   np.unique(items['coverage_id'][(items['coverage_id'] < 1) | (items['coverage_id'] > len(coverages))]).tolist())
+    report.missing('items.areaperil_zero', 'items with areaperil_id 0 are never mapped (silent zero loss)',
+                   items['item_id'][items['areaperil_id'] == 0].tolist())
+    report.missing('coverages.tiv', 'coverages with TIV <= 0 produce zero loss', (np.flatnonzero(coverages <= 0) + 1).tolist(), level=WARNING)
+
+
+def check_items_against_model(report, items, coverages, vuln, agg_map, footprint, cond_ids=()):
+    """Check items against the vulnerability and footprint data gulmc reads.
+
+    Reports:
         ``items.vulnerability_exists``: item vulnerability ids in no vulnerability, aggregate or conditional file (error).
         ``items.hit_by_events``: items whose areaperil no checked event hits; error if none are hit, warning otherwise.
 
@@ -149,12 +169,6 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
     """
     if items is None or not len(items):
         return
-
-    report.missing('items.coverage_range', f'coverage_id outside 1..{len(coverages)} (out-of-bounds write in gulmc)',
-                   np.unique(items['coverage_id'][(items['coverage_id'] < 1) | (items['coverage_id'] > len(coverages))]).tolist())
-    report.missing('items.areaperil_zero', 'items with areaperil_id 0 are never mapped (silent zero loss)',
-                   items['item_id'][items['areaperil_id'] == 0].tolist())
-    report.missing('coverages.tiv', 'coverages with TIV <= 0 produce zero loss', (np.flatnonzero(coverages <= 0) + 1).tolist(), level=WARNING)
 
     if vuln is not None:
         item_vulns = np.unique(items['vulnerability_id'])

@@ -6,6 +6,7 @@ __all__ = [
     'INFO',
 ]
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 ERROR = 'ERROR'
@@ -66,6 +67,22 @@ class CheckReport:
 
     def ok(self, check):
         self.passed.append(check)
+
+    @contextmanager
+    def errors_as_warnings(self, reason):
+        """Record the ERROR findings added inside the ``with`` block as WARNING, with ``reason`` appended to their message.
+
+        Yields:
+            CheckReport: this report.
+        """
+        start = len(self.findings)
+        try:
+            yield self
+        finally:
+            for finding in self.findings[start:]:
+                if finding.level == ERROR:
+                    finding.level = WARNING
+                    finding.message = f'{finding.message}; {reason}'
 
     def missing(self, check, message, missing_values, level=ERROR):
         """Record a finding if ``missing_values`` is non-empty, else mark ``check`` as passed."""

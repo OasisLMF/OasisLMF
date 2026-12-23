@@ -8,6 +8,7 @@ __all__ = [
     'check_event_files',
     'check_aggregate_vulnerability',
     'read_lossfactor_amplification_ids',
+    'has_gulmc_model_data',
 ]
 
 import json
@@ -373,6 +374,13 @@ def _footprint_class(model_storage):
         if all(model_storage.exists(filename) for filename in footprint_class.footprint_filenames):
             return footprint_class
     return None
+
+
+def has_gulmc_model_data(model_storage):
+    """Whether the model data has a damage bin dictionary, footprint or vulnerability file in a format gulmc reads."""
+    gulmc_files = {'damage_bin_dict.bin', 'damage_bin_dict.csv', vulnerability_dataset, zvulnerability_filename, 'vulnerability.bin',
+                   'vulnerability.csv'}
+    return bool(gulmc_files & set(model_storage.listdir())) or _footprint_class(model_storage) is not None
 
 
 def _check_footprint_index(report, footprint):

@@ -1111,12 +1111,15 @@ def test_supported_peril_groups_cover_their_perils(tmp_path, supported, errors):
     assert ('keys.supported_perils' in checks(report, 'WARNING')) == bool(errors)
 
 
-def test_custom_gulcalc_model_data_is_not_checked(tmp_path):
+@pytest.mark.parametrize('gulcalc', [{'custom_gulcalc': 'supplier_model_gulcalc'},
+                                     {'supplier_model_runner': 'model/supplier_model_runner.py'}], ids=['custom_gulcalc', 'supplier_model_runner'])
+def test_custom_gulcalc_model_data_is_not_checked(tmp_path, gulcalc):
+    """A supplier_model_runner.py with no footprint, vulnerability or damage bin file to run gulmc on runs a binary of its own."""
     model = default_model()
     model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None, 'static/vulnerability.bin': None,
                           'static/damage_bin_dict.bin': None}
-    report = run_check(tmp_path, model, custom_gulcalc='supplier_model_gulcalc')
-    assert not report.errors, report.format()
+    report = run_check(tmp_path, model, **gulcalc)
+    assert not report.errors and not report.warnings, report.format()
     assert 'model.custom_gulcalc' in checks(report, 'INFO')
 
 
@@ -1140,6 +1143,19 @@ def test_check_model_takes_a_supplier_model_runner_to_choose_the_gulcalc(tmp_pat
     report = step.run()
     custom = [f for f in report.findings if f.check == 'model.custom_gulcalc']
     assert len(custom) == 1 and custom[0].level == 'INFO' and 'supplier_model_runner.py' in custom[0].message, report.format()
+    # the runner may run gulmc, so the footprint is still checked, with its errors as warnings
+    footprint_load = next(f for f in report.findings if f.check == 'footprint.load')
+    assert footprint_load.level == 'WARNING' and 'supplier_model_runner.py runs gulmc' in footprint_load.message
+
+
+def test_supplier_model_runner_model_data_errors_are_warnings(tmp_path):
+    model = default_model()
+    model['vulnerability'] = model['vulnerability'] + [(1, 2, 3, .5)]  # probabilities sum to 1.5
+    model['items'] = model['items'] + [(3, 3, 20, 9, 3)]  # coverage 3 does not exist, vulnerability 9 does not exist
+    model['keys'] = model['keys'] + [(3, 'WTC', 1, 20, 9)]
+    report = run_check(tmp_path, model, supplier_model_runner='model/supplier_model_runner.py')
+    assert checks(report, 'ERROR') == {'items.coverage_range'}, report.format()
+    assert {'vulnerability.duplicates', 'vulnerability.probability_sum', 'items.vulnerability_exists'} <= checks(report, 'WARNING')
 
 
 def test_event_occurrence_pair_and_peril_filter(tmp_path):
