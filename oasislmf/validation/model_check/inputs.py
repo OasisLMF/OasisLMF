@@ -184,10 +184,11 @@ def check_items(report, items, coverages, vuln, agg_map, footprint, cond_ids=())
             report.ok('items.hit_by_events')
 
 
-def check_amplifications(report, input_dir, lossfactor_amp_ids, pla_enabled):
+def check_amplifications(report, input_dir, lossfactor_amp_ids, analysis_settings):
     """Check the amplifications file against the model's loss factors when post loss amplification is on.
 
     Reports:
+        ``amplifications.uniform_factor``: pla applies ``pla_uniform_factor`` to every loss instead, so neither file is used (info).
         ``amplifications.exists``: pla is enabled but no ``amplifications.bin`` was generated (error).
         ``amplifications.format``: ``amplifications.bin`` cannot be read (error).
         ``amplifications.lossfactors``: pla is enabled but the model has no ``lossfactors.bin`` (error), or amplification
@@ -197,8 +198,15 @@ def check_amplifications(report, input_dir, lossfactor_amp_ids, pla_enabled):
         report (CheckReport): report the findings are added to.
         input_dir (str): the run's ``input/`` directory.
         lossfactor_amp_ids (np.ndarray | None): amplification ids in ``lossfactors.bin``.
-        pla_enabled (bool): whether post loss amplification is enabled.
+        analysis_settings (dict): the merged analysis settings, holding ``pla`` and ``pla_uniform_factor``.
     """
+    pla_enabled = bool(analysis_settings.get('pla'))
+    uniform_factor = analysis_settings.get('pla_uniform_factor', 0)
+    if pla_enabled and uniform_factor > 0:
+        # plapy -F reads neither file (see pla.manager.run)
+        report.info('amplifications.uniform_factor', f'pla applies pla_uniform_factor {uniform_factor} to every loss; '
+                    'amplifications.bin and lossfactors.bin are not used')
+        return
     amp_fp = os.path.join(input_dir, 'amplifications.bin')
     if not os.path.exists(amp_fp):
         if pla_enabled:

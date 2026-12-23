@@ -16,7 +16,7 @@ def _declared_options(model_settings, key):
     return None
 
 
-def check_settings(report, analysis_settings, model_settings, merged_settings):
+def check_settings(report, analysis_settings, model_settings, merged_settings, peril_filter=None):
     """Check the analysis settings choices against the options the model settings declare.
 
     Reports:
@@ -31,6 +31,7 @@ def check_settings(report, analysis_settings, model_settings, merged_settings):
         analysis_settings (dict): the user's analysis settings, or None.
         model_settings (dict): the model settings file contents.
         merged_settings (dict): analysis settings merged over the model defaults, as a run sees them.
+        peril_filter (list, optional): the run's peril filter, upper-cased as the run uses it.
     """
     if not analysis_settings:
         report.warning('settings.analysis', 'no analysis settings provided, model defaults will be used')
@@ -62,9 +63,8 @@ def check_settings(report, analysis_settings, model_settings, merged_settings):
                 report.ok('settings.event_occurrence_pair')
 
     model_perils = {p['id'] for p in model_settings.get('lookup_settings', {}).get('supported_perils', [])}
-    if model_perils and (analysis_settings or {}).get('peril_filter'):
-        report.missing('settings.peril_filter', 'peril_filter contains perils the model does not support',
-                       set(analysis_settings['peril_filter']) - model_perils)
+    if model_perils and peril_filter:
+        report.missing('settings.peril_filter', 'peril_filter contains perils the model does not support', set(peril_filter) - model_perils)
 
 
 def resolve_run_files(report, merged_settings, run_dir, model_storage):

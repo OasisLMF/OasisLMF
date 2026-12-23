@@ -48,26 +48,69 @@ def _intensity_bins_hit_by_function(items, footprint, model_storage):
     return {int(vid): np.flatnonzero(bins) for vid, bins in zip(vulnerability_ids, by_function)}
 
 
+def _filter_items_by_peril(report, items, keys, peril_filter):
+    """Keep the items a peril specific run keeps: those on an areaperil of a keys row whose peril is in ``peril_filter``."""
+    if items is None or not peril_filter or keys is None or not {'PerilID', 'AreaPerilID'}.issubset(keys.columns):
+        return items
+    kept = np.isin(items['areaperil_id'], keys.loc[keys['PerilID'].isin(peril_filter), 'AreaPerilID'].to_numpy())
+    report.info('items.peril_filter', f'peril_filter {peril_filter} keeps {int(kept.sum())} of {len(items)} items; '
+                'the other items are not run, so they are not checked against the model data')
+    return items[kept]
+
+
 def run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, merged_settings,
-                    lookup_config_json=None, dynamic_footprint=False, max_events=None, full_model=False, check_portfolio=True):
+                    lookup_config_json=None, dynamic_footprint=False, max_events=None, full_model=False, check_portfolio=True,
+                    peril_filter=None, custom_gulcalc=None):
     """Check that the model data, settings and generated inputs in ``run_dir`` form a runnable analysis.
 
     ``run_dir`` must be laid out like a loss run: oasis files in ``input/`` and the model data linked in ``static/``.
+
+    Args:
+        report (CheckReport): report the findings are added to.
+        run_dir (str): run directory laid out like a loss run.
+        model_storage (BaseStorage): storage for the model data.
+        analysis_settings (dict): the user's analysis settings.
+        model_settings (dict): the model settings file contents.
+        merged_settings (dict): analysis settings merged over the model defaults, as a run sees them.
+        lookup_config_json (str, optional): path to the built-in lookup config, to check its dictionaries.
+        dynamic_footprint (bool): whether the run sets ``dynamic_footprint``.
+        max_events (int, optional): check the footprint of at most this many events.
+        full_model (bool): check every vulnerability function and footprint row, not just those the portfolio uses.
+        check_portfolio (bool): whether ``input/`` holds generated oasis files to check.
+        peril_filter (list, optional): the ``peril_filter`` option of the run; the analysis settings' one takes precedence.
+        custom_gulcalc (str, optional): the custom ground-up binary the run uses instead of gulmc, which reads its own model
+            data, so the footprint, vulnerability and damage bin files are not checked.
+
+    Returns:
+        CheckReport: ``report``.
     """
     input_dir = os.path.join(run_dir, 'input')
     static_dir = os.path.join(run_dir, 'static')
+    # as GenerateLosses._get_peril_filter
+    peril_filter = [peril.upper() for peril in (merged_settings.get('peril_filter') or peril_filter or [])]
 
-    check_settings(report, analysis_settings, model_settings, merged_settings)
+    check_settings(report, analysis_settings, model_settings, merged_settings, peril_filter)
     run_files = resolve_run_files(report, merged_settings, run_dir, model_storage)
-    damage_bins = check_damage_bins(report, model_storage)
+    if custom_gulcalc:
+        report.info('model.custom_gulcalc', f'the run uses the custom ground-up binary {custom_gulcalc}, which reads its own model data; '
+                    'footprint, vulnerability and damage bin files are not checked')
 
     portfolio = {'items': None, 'coverages': None}
     if check_portfolio:
         portfolio = load_portfolio(report, input_dir)
         check_keys(report, portfolio['keys'], portfolio['keys_errors'], merged_settings)
-    items = portfolio['items']
+    items = _filter_items_by_peril(report, portfolio['items'], portfolio.get('keys'), peril_filter)
 
     event_ids = check_event_files(report, run_files)
+    if custom_gulcalc:
+        amp_ids = read_lossfactor_amplification_ids(static_dir)
+        if check_portfolio:
+            check_items(report, items, portfolio['coverages'], None, {}, None)
+            check_amplifications(report, input_dir, amp_ids, merged_settings)
+        check_lookup_dicts(report, lookup_config_json, None, {}, amp_ids, model_settings=merged_settings)
+        return report
+
+    damage_bins = check_damage_bins(report, model_storage)
     footprint = scan_footprint(report, model_storage, run_dir, event_ids,
                                portfolio_areaperils=None if items is None else np.unique(items['areaperil_id']),
                                dynamic=dynamic_footprint, max_events=max_events, full_model=full_model)
@@ -85,7 +128,7 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
     amp_ids = read_lossfactor_amplification_ids(static_dir)
     if check_portfolio:
         check_items(report, items, portfolio['coverages'], vuln, agg_map, footprint, cond_ids)
-        check_amplifications(report, input_dir, amp_ids, bool(merged_settings.get('pla')))
+        check_amplifications(report, input_dir, amp_ids, merged_settings)
     check_lookup_dicts(report, lookup_config_json, None if vuln is None else vuln.available_ids, agg_map, amp_ids, cond_ids,
                        model_settings=merged_settings)
     return report

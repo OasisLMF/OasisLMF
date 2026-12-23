@@ -809,6 +809,12 @@ def test_amplifications(tmp_path, lossfactors, amplifications, expected):
     assert check in checks(run_check(tmp_path, model, analysis_settings={**ANALYSIS_SETTINGS, 'pla': True}), level)
 
 
+def test_amplifications_not_used_with_a_uniform_pla_factor(tmp_path):
+    report = run_check(tmp_path, analysis_settings={**ANALYSIS_SETTINGS, 'pla': True, 'pla_uniform_factor': 1.1})
+    assert not report.errors, report.format()
+    assert 'amplifications.uniform_factor' in checks(report, 'INFO')
+
+
 def test_amplifications_ignored_without_pla(tmp_path):
     model = default_model()
     model['amplifications'] = [(1, 1), (2, 2)]
@@ -1035,6 +1041,56 @@ def test_no_analysis_settings(tmp_path):
     report = run_check(tmp_path, analysis_settings={})
     assert 'settings.analysis' in checks(report, 'WARNING')
     assert not report.errors, report.format()
+
+
+@pytest.mark.parametrize('analysis_filter, run_filter', [(['wtc'], None), (None, ['WTC'])])
+def test_peril_filter_drops_items_as_the_run_does(tmp_path, analysis_filter, run_filter):
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'ORF', 1, 30, 9)]
+    settings = {**ANALYSIS_SETTINGS, 'peril_filter': analysis_filter} if analysis_filter else ANALYSIS_SETTINGS
+    report = run_check(tmp_path, model, analysis_settings=settings, peril_filter=run_filter)
+    assert not report.errors, report.format()
+    assert 'items.peril_filter' in checks(report, 'INFO')
+    assert 'settings.peril_filter' in report.passed
+
+
+def test_items_outside_no_peril_filter_are_checked(tmp_path):
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'ORF', 1, 30, 9)]
+    assert 'items.vulnerability_exists' in checks(run_check(tmp_path, model), 'ERROR')
+
+
+def test_custom_gulcalc_model_data_is_not_checked(tmp_path):
+    model = default_model()
+    model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None, 'static/vulnerability.bin': None,
+                          'static/damage_bin_dict.bin': None}
+    report = run_check(tmp_path, model, custom_gulcalc='supplier_model_gulcalc')
+    assert not report.errors, report.format()
+    assert 'model.custom_gulcalc' in checks(report, 'INFO')
+
+
+@pytest.mark.parametrize('runner', [True, False])
+def test_check_model_takes_a_supplier_model_runner_to_choose_the_gulcalc(tmp_path, runner):
+    """A supplier_model_runner.py can pass its own gulcalc to the run, under a name no setting gives (PiWindComplexModel)."""
+    model = default_model()
+    model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None}
+    write_run_dir(tmp_path, model)
+    analysis_fp, model_fp = write_settings(tmp_path)
+    package_dir = tmp_path / 'model_execution_worker'
+    package_dir.mkdir()
+    if runner:
+        (package_dir / 'supplier_model_runner.py').write_text('')
+    step = CheckModel(model_data_dir=str(tmp_path / 'static'), check_inputs_dir=str(tmp_path / 'input'), analysis_settings_json=analysis_fp,
+                      model_settings_json=model_fp, model_package_dir=str(package_dir))
+    if not runner:
+        with pytest.raises(OasisException, match='errors'):
+            step.run()
+        return
+    report = step.run()
+    custom = [f for f in report.findings if f.check == 'model.custom_gulcalc']
+    assert len(custom) == 1 and custom[0].level == 'INFO' and 'supplier_model_runner.py' in custom[0].message, report.format()
 
 
 def test_event_occurrence_pair_and_peril_filter(tmp_path):

@@ -12,6 +12,7 @@ from oasis_data_manager.filestore.config import get_storage_from_config_path
 from ..base import ComputationStep
 from ..generate.files import GenerateFiles
 from ..hooks.pre_analysis import ExposurePreAnalysis
+from ...execution.bash import resolve_custom_gulcalc_cmd
 from ...utils.data import analysis_settings_loader, get_exposure_data, model_settings_loader
 from ...utils.exceptions import OasisException
 from ...utils.inputs import str2bool
@@ -115,6 +116,22 @@ class CheckModel(ComputationStep):
             report.error('inputs.generate', f'oasis file generation failed, portfolio checks skipped: {type(e).__name__}: {e}')
             return False
 
+    def _custom_gulcalc(self, report):
+        """The custom ground-up binary the loss run would use, as GenerateLosses resolves it, or None for gulmc.
+
+        A ``supplier_model_runner.py`` in ``model_package_dir`` can pass its own binary to the runner under a name no setting
+        gives, so, as in GenerateFiles, a model that ships one is taken to use a custom binary.
+        """
+        try:
+            custom_gulcalc = resolve_custom_gulcalc_cmd(self.model_custom_gulcalc, self.settings)
+        except OasisException as e:
+            report.error('model.custom_gulcalc', str(e))
+            return None
+        supplier_runner = os.path.join(self.model_package_dir, 'supplier_model_runner.py') if self.model_package_dir else None
+        if not custom_gulcalc and supplier_runner and os.path.isfile(supplier_runner):
+            return f'chosen by {supplier_runner}'
+        return custom_gulcalc
+
     def run(self):
         if not self.model_data_dir and not self.model_storage_json:
             raise OasisException('model check needs model_data_dir or model_storage_json')
@@ -134,7 +151,8 @@ class CheckModel(ComputationStep):
             model_settings = model_settings_loader(self.model_settings_json) if self.model_settings_json else {}
             run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, self.settings,
                             lookup_config_json=self.lookup_config_json, dynamic_footprint=self.dynamic_footprint,
-                            max_events=self.check_max_events, full_model=self.full_model_check, check_portfolio=inputs_generated)
+                            max_events=self.check_max_events, full_model=self.full_model_check, check_portfolio=inputs_generated,
+                            peril_filter=self.kwargs.get('peril_filter'), custom_gulcalc=self._custom_gulcalc(report))
         finally:
             if not self.check_dir:
                 shutil.rmtree(run_dir, ignore_errors=True)
