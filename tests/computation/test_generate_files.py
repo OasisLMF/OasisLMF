@@ -12,6 +12,9 @@ from unittest.mock import patch
 
 from ods_tools.oed.common import OdsException, ClassOfBusiness
 from ods_tools.oed.exposure import OedExposure
+from oasislmf.computation.generate.files import GenerateFiles
+from oasislmf.pytools.common.data import items_dtype
+from oasislmf.pytools.common.input_files import read_correlations
 from oasislmf.utils.exceptions import OasisException, OasisExceptionNoKeys
 from oasislmf.utils.defaults import DAMAGE_GROUP_ID_COLS, HAZARD_GROUP_ID_COLS
 from oasislmf.utils.path import setcwd
@@ -303,10 +306,6 @@ class TestGenFiles(ComputationChecker):
         columns give one. The location's two perils sit in different correlation groups, which the
         hash includes, so the counts are 6 and 2.
         """
-        import numpy as np
-        from oasislmf.pytools.common.data import items_dtype
-        from oasislmf.pytools.common.input_files import read_correlations
-
         location_cols = ['PortNumber', 'AccNumber', 'LocNumber']
         building_cols = location_cols + ['building_id']
 
@@ -343,6 +342,60 @@ class TestGenFiles(ComputationChecker):
         ):
             with self.subTest(case):
                 self.assertEqual(groups(model_fields, **cols), expected, '(damage groups, hazard groups)')
+
+    @patch('oasislmf.computation.generate.files.GenerateFiles._get_output_dir')
+    def test_files__model_group_fields_missing_from_the_location_file__issue_2384(self, mock_output_dir):
+        """Group fields missing from the location file are dropped, and the model settings are left unchanged.
+
+        Two locations, each with WSS and WTC, which sit in different peril correlation groups, so
+        grouping by location gives 4 damage and 4 hazard groups with correlations on and 2 with them
+        off. A missing field used to be removed from the model settings' list, and with correlations
+        on peril_correlation_group was appended to it. Two missing fields next to each other used to
+        leave the second one in, and hashing group_id failed with a KeyError. When every field is
+        missing the default fields apply; with correlations on, peril_correlation_group used to be
+        left on its own, which gave 2 groups across the whole portfolio.
+        """
+        keys_file = self.tmp_files.get('keys_data_path')
+        self.write_str(keys_file, "LocID,PerilID,CoverageTypeID,AreaPerilID,VulnerabilityID\n" + "".join(
+            f"{loc_id},{peril},1,{areaperil_id},{vulnerability_id}\n"
+            for loc_id in (1, 2) for peril, areaperil_id, vulnerability_id in (('WSS', 154, 8), ('WTC', 54, 2))))
+        model_settings_file = self.tmp_files.get('model_settings_json')
+        correlation_settings = [
+            {"peril_correlation_group": 1, "damage_correlation_value": "0.7", "hazard_correlation_value": "0.4"},
+            {"peril_correlation_group": 2, "damage_correlation_value": "0.5", "hazard_correlation_value": "0.2"}]
+        one_missing = ['PortNumber', 'GeogName1', 'LocNumber']
+        adjacent_missing = ['PortNumber', 'GeogName1', 'GeogName2', 'LocNumber']
+        every_one_missing = ['GeogName1', 'GeogName2']
+
+        for case, fields, correlations, expected in (
+                ('one field missing, correlations on', one_missing, True, (4, 4)),
+                ('adjacent fields missing, correlations off', adjacent_missing, False, (2, 2)),
+                ('adjacent fields missing, correlations on', adjacent_missing, True, (4, 4)),
+                ('every field missing, correlations off', every_one_missing, False, (2, 2)),
+                ('every field missing, correlations on', every_one_missing, True, (4, 4)),
+        ):
+            with self.subTest(case), self.tmp_dir() as t_dir:
+                self.write_json(model_settings_file, {
+                    **CORRELATIONS_MODEL_SETTINGS,
+                    "model_settings": {"correlation_settings": correlation_settings} if correlations else {},
+                    "data_settings": {"damage_group_fields": list(fields), "hazard_group_fields": list(fields)}})
+                run_dir = os.path.join(t_dir, 'runs', 'files-TIMESTAMP')
+                mock_output_dir.return_value = run_dir
+                step = GenerateFiles(**{
+                    **self.min_args,
+                    'oed_location_csv': self.tmp_files.get('oed_location_csv__2r').name,
+                    'oasis_files_dir': t_dir,
+                    'keys_data_path': keys_file.name,
+                    'keys_errors_path': self.tmp_files.get('keys_errors_path').name,
+                    'model_settings_json': model_settings_file.name})
+                step.run()
+                items = np.fromfile(os.path.join(run_dir, 'items.bin'), dtype=items_dtype)
+                hazard_group_ids = set(read_correlations(run_dir)['hazard_group_id'].tolist())
+
+                self.assertEqual((len(set(items['group_id'].tolist())), len(hazard_group_ids)), expected,
+                                 '(damage groups, hazard groups)')
+                self.assertEqual(step.settings['data_settings']['damage_group_fields'], fields)
+                self.assertEqual(step.settings['data_settings']['hazard_group_fields'], fields)
 
     @patch('oasislmf.computation.generate.files.GenerateFiles._get_output_dir')
     def test_files__the_deprecated_do_disaggregation_is_honoured_on_every_route(self, mock_output_dir):
