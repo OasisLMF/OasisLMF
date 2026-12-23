@@ -37,9 +37,9 @@ from pathlib import Path
 from oasis_data_manager.filestore.backends.base import BaseStorage
 from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
-from ..utils.defaults import STATIC_DATA_FP
+from ..utils.defaults import RUN_ANALYSIS_SETTINGS_FP, STATIC_DATA_FP
 from .files import TAR_FILE, INPUT_FILES, GUL_INPUT_FILES, IL_INPUT_FILES
-from .bash import ord_enabled, ORD_LECCALC, RUN_ANALYSIS_SETTINGS_FP
+from .bash import ord_enabled, ORD_LECCALC
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.getmodel.footprint import Footprint
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_dataset, parquetvulnerability_meta_filename

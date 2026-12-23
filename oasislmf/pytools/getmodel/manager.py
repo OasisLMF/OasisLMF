@@ -26,6 +26,7 @@ from oasis_data_manager.filestore.backends.base import BaseStorage
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
 from oasislmf.utils.data import validate_vulnerability_replacements, analysis_settings_loader
+from oasislmf.utils.defaults import RUN_ANALYSIS_SETTINGS_FP
 from oasislmf.pytools.common.data import (
     conditionalvulnerability_dtype, conditionalvulnerability_headers,
     areaperil_int, areaperil_int_size, nb_areaperil_int,
@@ -685,7 +686,7 @@ def get_vulns(
 
 
 def get_vulnerability_replacements(run_dir, vuln_ids_set):
-    """Loads the vulnerability adjustment file.
+    """Loads the vulnerability replacements from the run's analysis settings (``input/analysis_settings.json``).
 
     Args:
         run_dir (str): the path pointing to the run directory
@@ -695,10 +696,10 @@ def get_vulnerability_replacements(run_dir, vuln_ids_set):
         List[vulnerability_dtype]: vulnerability replacement data, or None when the run has no
             valid vulnerability_adjustments entry
     """
-    settings_path = os.path.join(run_dir, "analysis_settings.json")
+    settings_path = os.path.join(run_dir, RUN_ANALYSIS_SETTINGS_FP)
 
     if not os.path.exists(settings_path):
-        logger.warning(f"analysis_settings.json not found in {run_dir}.")
+        logger.warning(f"{settings_path} not found.")
         return None
 
     if not validate_vulnerability_replacements(settings_path):

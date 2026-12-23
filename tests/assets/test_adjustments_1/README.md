@@ -5,7 +5,7 @@ The model has:
  - 4 events
  - 1 areaperil_id
  - 1 vulnerability function
- - 1 analysis settings json file
+ - 1 analysis settings json file (`input/analysis_settings.json`, where a prepared run directory keeps it)
  - 1 item
  - 1 coverage
  - no correlation
