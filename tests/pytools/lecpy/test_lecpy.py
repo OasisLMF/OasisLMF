@@ -10,8 +10,8 @@ import pytest
 from oasislmf.pytools.common.data import occurrence_dtype
 from oasislmf.pytools.common.event_stream import SUMMARY_STREAM_ID, stream_info_to_bytes
 from oasislmf.pytools.lec.data import EPT_dtype, PSEPT_dtype
-from oasislmf.pytools.lec.manager import main
-from tests.pytools.utils import SUMMARY_BIN_TRUNCATIONS, make_idx_from_bin, truncate_last_summary_bin
+from oasislmf.pytools.lec.manager import main, run
+from tests.pytools.utils import SUMMARY_BIN_TRUNCATIONS, assert_empty_output, make_idx_from_bin, truncate_last_summary_bin
 
 TESTS_ASSETS_DIR = Path(__file__).parent.parent.parent.joinpath("assets").joinpath("test_lecpy")
 
@@ -107,43 +107,59 @@ def case_runner(sub_folder, test_name, out_ext="csv", use_return_period=False):
             raise Exception(f"running 'lecpy {arg_str}' led to diff, see files at {error_path}") from e
 
 
-def test_empty_input():
-    """Test LEC does not crash and produces no output when summary binary has no loss records"""
+@pytest.mark.parametrize("use_idx", [False, True], ids=["sequential", "idx"])
+@pytest.mark.parametrize("out_ext", ["csv", "bin", "parquet"])
+def test_empty_input(out_ext, use_idx):
+    """With no loss records, LEC writes the requested output files with no rows (headers only for csv)"""
     with TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         work_dir = tmp_dir / "work" / "gul"
         work_dir.mkdir(parents=True)
 
         # 12-byte header-only summary binary (no loss records)
-        # Occurrence files are read after the early return so are not needed here
+        # No input files: they aren't needed when there are no losses
         stream_header_int32 = np.frombuffer(stream_info_to_bytes(SUMMARY_STREAM_ID, 1), dtype=np.int32)[0]
         np.array([stream_header_int32, 10, 1], dtype=np.int32).tofile(work_dir / "summarypy1.bin")
+        if use_idx:
+            (work_dir / "summarypy1.idx").touch()
 
         out_dir = tmp_dir / "out"
         out_dir.mkdir()
-        ept_outfile = out_dir / "ept.csv"
-        psept_outfile = out_dir / "psept.csv"
+        ept_outfile = out_dir / f"ept.{out_ext}"
+        psept_outfile = out_dir / f"psept.{out_ext}"
 
-        kwargs = {
-            "run_dir": tmp_dir,
-            "subfolder": "gul",
-            "agg_full_uncertainty": True,
-            "agg_wheatsheaf": True,
-            "agg_sample_mean": True,
-            "agg_wheatsheaf_mean": True,
-            "occ_full_uncertainty": True,
-            "occ_wheatsheaf": True,
-            "occ_sample_mean": True,
-            "occ_wheatsheaf_mean": True,
-            "ept": ept_outfile,
-            "psept": psept_outfile,
-            "ext": "csv",
-        }
-        main(**kwargs)
+        main(
+            run_dir=tmp_dir, subfolder="gul", use_return_period=False,
+            ept=ept_outfile, psept=psept_outfile, ext=out_ext,
+            **_ALL_OUTPUT_FLAGS,
+        )
 
-        # Early return when no loss records: output files should not be created
-        assert not ept_outfile.exists(), "ept.csv should not be created when there are no loss records"
-        assert not psept_outfile.exists(), "psept.csv should not be created when there are no loss records"
+        for outfile, dtype in [(ept_outfile, EPT_dtype), (psept_outfile, PSEPT_dtype)]:
+            assert_empty_output(outfile, out_ext, dtype)
+
+
+@pytest.mark.parametrize("losses", [True, False], ids=["losses", "no_losses"])
+def test_no_output_flags(losses, caplog):
+    """With no output flags set, the requested files can't be filled, so none are written"""
+    with TemporaryDirectory() as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str) / "workspace"
+        shutil.copytree(Path(TESTS_ASSETS_DIR, "lec"), tmp_dir)
+        if not losses:
+            work_dir = tmp_dir / "work" / "gul"
+            for bin_path in work_dir.glob("*.bin"):
+                bin_path.unlink()
+            stream_header_int32 = np.frombuffer(stream_info_to_bytes(SUMMARY_STREAM_ID, 1), dtype=np.int32)[0]
+            np.array([stream_header_int32, 10, 1], dtype=np.int32).tofile(work_dir / "summarypy1.bin")
+
+        out_dir = tmp_dir / "out"
+        out_dir.mkdir()
+
+        # run, not main: main redirects the logging away from caplog
+        run(tmp_dir, "gul", ept_output_file=out_dir / "ept.csv", psept_output_file=out_dir / "psept.csv")
+
+        assert list(out_dir.iterdir()) == []
+        assert "no valid output stream to fill EPT file" in caplog.text
+        assert "no valid output stream to fill PSEPT file" in caplog.text
 
 
 def test_lec_output_period_weights_and_return_periods():
@@ -288,6 +304,31 @@ def test_lec_idx_empty_file_no_crash():
         )
         assert (out_dir / "py_ept.csv").exists(), "EPT output should be created when populated bins are present"
         assert (out_dir / "py_psept.csv").exists(), "PSEPT output should be created when populated bins are present"
+
+
+def test_lec_empty_idx_with_losses_falls_back_to_sequential():
+    """An empty .idx next to a .bin with records is ignored, so the losses in the .bin are not dropped"""
+    with TemporaryDirectory() as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str) / "workspace"
+        shutil.copytree(Path(TESTS_ASSETS_DIR, "lec"), tmp_dir)
+
+        work_dir = tmp_dir / "work" / "gul"
+        for bin_path in sorted(work_dir.glob("*.bin")):
+            bin_path.with_suffix(".idx").touch()
+
+        out_dir = tmp_dir / "out"
+        out_dir.mkdir()
+
+        main(
+            run_dir=tmp_dir, subfolder="gul", use_return_period=False,
+            ept=out_dir / "py_ept.csv", psept=out_dir / "py_psept.csv", ext="csv",
+            **_ALL_OUTPUT_FLAGS,
+        )
+        for name in ["py_ept.csv", "py_psept.csv"]:
+            expected = np.genfromtxt(tmp_dir / name, delimiter=',', skip_header=1)
+            actual = np.genfromtxt(out_dir / name, delimiter=',', skip_header=1)
+            assert expected.shape == actual.shape, f"Shape mismatch for {name}: {expected.shape} vs {actual.shape}"
+            np.testing.assert_allclose(expected, actual, rtol=1e-5, atol=1e-8)
 
 
 def test_lec_sequential_raises_on_insufficient_disk():

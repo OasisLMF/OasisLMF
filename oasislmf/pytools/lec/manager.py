@@ -12,7 +12,7 @@ from oasislmf.pytools.common.data import (DEFAULT_BUFFER_SIZE,
                                           summary_stream_index_dtype, def_to_type_and_size)
 from oasislmf.pytools.common.event_stream import MAX_LOSS_IDX, MEAN_IDX, NUMBER_OF_AFFECTED_RISK_IDX, SUMMARY_STREAM_ID, init_streams_in, mv_read
 from oasislmf.pytools.common.input_files import PERIODS_FILE, occ_range, read_occurrence, read_periods, read_returnperiods
-from oasislmf.pytools.common.parquet import BufferedParquetWriter
+from oasislmf.pytools.common.output_files import open_output_files
 from oasislmf.pytools.lec.data import (AEP, AEPTVAR, AGG_FULL_UNCERTAINTY, AGG_SAMPLE_MEAN, AGG_WHEATSHEAF, AGG_WHEATSHEAF_MEAN,
                                        OCC_FULL_UNCERTAINTY, OCC_SAMPLE_MEAN, OCC_WHEATSHEAF, OCC_WHEATSHEAF_MEAN, OEP, OEPTVAR,
                                        OUTLOSS_DTYPE, EPT_dtype, EPT_fmt, EPT_headers, PSEPT_dtype, PSEPT_fmt, PSEPT_headers)
@@ -338,26 +338,30 @@ def run_lec(
         )
 
 
-def _open_output_files(outmap, stack, output_binary, output_parquet, noheader):
-    if output_binary:
-        for out_type in outmap:
-            if not outmap[out_type]["compute"]:
-                continue
-            outmap[out_type]["file"] = stack.enter_context(open(outmap[out_type]["file_path"], 'wb'))
-    elif output_parquet:
-        for out_type in outmap:
-            if not outmap[out_type]["compute"]:
-                continue
-            dtype = outmap[out_type]["dtype"]
-            outmap[out_type]["file"] = stack.enter_context(BufferedParquetWriter(outmap[out_type]["file_path"], dtype))
-    else:
-        for out_type in outmap:
-            if not outmap[out_type]["compute"]:
-                continue
-            out_file = stack.enter_context(open(outmap[out_type]["file_path"], 'w'))
-            if not noheader:
-                out_file.write(','.join(outmap[out_type]["headers"]) + '\n')
-            outmap[out_type]["file"] = out_file
+HANDLES_AGG = [AGG_FULL_UNCERTAINTY, AGG_SAMPLE_MEAN, AGG_WHEATSHEAF_MEAN]
+HANDLES_OCC = [OCC_FULL_UNCERTAINTY, OCC_SAMPLE_MEAN, OCC_WHEATSHEAF_MEAN]
+HANDLES_PSEPT = [AGG_WHEATSHEAF, OCC_WHEATSHEAF]
+
+
+def set_outputs_to_compute(outmap, output_flags):
+    """Keep only the requested output files that the output flags can fill
+
+    Args:
+        outmap (dict): Output types, with their "compute" entry updated in place
+        output_flags (List[bool]): Output flags, indexed by the AGG_* and OCC_* constants
+
+    Returns:
+        compute (bool): True if any output file is to be written
+    """
+    hasEPT = any(output_flags[idx] for idx in HANDLES_AGG + HANDLES_OCC)
+    hasPSEPT = any(output_flags[idx] for idx in HANDLES_PSEPT)
+    outmap["ept"]["compute"] = outmap["ept"]["compute"] and hasEPT
+    outmap["psept"]["compute"] = outmap["psept"]["compute"] and hasPSEPT
+    if not outmap["ept"]["compute"]:
+        logger.warning("WARNING: no valid output stream to fill EPT file")
+    if not outmap["psept"]["compute"]:
+        logger.warning("WARNING: no valid output stream to fill PSEPT file")
+    return outmap["ept"]["compute"] or outmap["psept"]["compute"]
 
 
 def run(
@@ -449,13 +453,17 @@ def run(
 
         # Detect .idx files for per-summary streaming path
         idx_handles_raw = []
-        for f in files:
+        for f, fin in zip(files, file_handles):
             idx_path = f.with_suffix(".idx")
             if idx_path.exists():
                 if idx_path.stat().st_size > 0:
                     idx_handles_raw.append(np.memmap(str(idx_path), mode="r", dtype=summary_stream_index_dtype))
-                else:
+                elif len(fin) <= SUMMARY_META_SIZE:
                     idx_handles_raw.append(np.empty(0, dtype=summary_stream_index_dtype))
+                else:
+                    # An empty .idx is only valid for a .bin with no records, otherwise its losses would be lost
+                    logger.warning("%s is empty but %s has records, ignoring the .idx file", idx_path, f)
+                    idx_handles_raw.append(None)
             else:
                 idx_handles_raw.append(None)
         n_idx = sum(h is not None for h in idx_handles_raw)
@@ -475,17 +483,6 @@ def run(
                 )
             max_summary_id = get_max_summary_id(file_handles)
 
-        if max_summary_id == 0:
-            return
-
-        file_data, use_return_period, agg_wheatsheaf_mean, occ_wheatsheaf_mean = read_input_files(
-            run_dir,
-            use_return_period,
-            agg_wheatsheaf_mean,
-            occ_wheatsheaf_mean,
-            sample_size,
-        )
-
         output_flags = [
             agg_full_uncertainty,
             agg_wheatsheaf,
@@ -497,23 +494,28 @@ def run(
             occ_wheatsheaf_mean,
         ]
 
-        # Check output_flags against output files
-        handles_agg = [AGG_FULL_UNCERTAINTY, AGG_SAMPLE_MEAN, AGG_WHEATSHEAF_MEAN]
-        handles_occ = [OCC_FULL_UNCERTAINTY, OCC_SAMPLE_MEAN, OCC_WHEATSHEAF_MEAN]
-        handles_psept = [AGG_WHEATSHEAF, OCC_WHEATSHEAF]
-        hasAGG = any([output_flags[idx] for idx in handles_agg])
-        hasOCC = any([output_flags[idx] for idx in handles_occ])
-        hasEPT = hasAGG or hasOCC
-        hasPSEPT = any([output_flags[idx] for idx in handles_psept])
-        outmap["ept"]["compute"] = outmap["ept"]["compute"] and hasEPT
-        outmap["psept"]["compute"] = outmap["psept"]["compute"] and hasPSEPT
-
-        if not outmap["ept"]["compute"]:
-            logger.warning("WARNING: no valid output stream to fill EPT file")
-        if not outmap["psept"]["compute"]:
-            logger.warning("WARNING: no valid output stream to fill PSEPT file")
-        if not (outmap["ept"]["compute"] or outmap["psept"]["compute"]):
+        if max_summary_id == 0:
+            # No losses: leave the requested files empty (csv header only), so later steps can read them.
+            # The input files aren't read, so wheatsheaf mean output that the periods file would turn off
+            # still gets an empty EPT file.
+            if set_outputs_to_compute(outmap, output_flags):
+                open_output_files(outmap, stack, output_binary, output_parquet, noheader)
             return
+
+        file_data, use_return_period, agg_wheatsheaf_mean, occ_wheatsheaf_mean = read_input_files(
+            run_dir,
+            use_return_period,
+            agg_wheatsheaf_mean,
+            occ_wheatsheaf_mean,
+            sample_size,
+        )
+        output_flags[AGG_WHEATSHEAF_MEAN] = agg_wheatsheaf_mean
+        output_flags[OCC_WHEATSHEAF_MEAN] = occ_wheatsheaf_mean
+
+        if not set_outputs_to_compute(outmap, output_flags):
+            return
+        hasAGG = any(output_flags[idx] for idx in HANDLES_AGG)
+        hasOCC = any(output_flags[idx] for idx in HANDLES_OCC)
 
         # ── Per-summary streaming path (idx files present) ───────────────────────
         if use_idx_path:
@@ -521,7 +523,7 @@ def run(
             no_of_periods = int(file_data["no_of_periods"])
 
             # Open output files before the loop so headers are written once
-            _open_output_files(outmap, stack, output_binary, output_parquet, noheader)
+            open_output_files(outmap, stack, output_binary, output_parquet, noheader)
 
             # Output buffers allocated once and reused across every per-summary generator
             # call (the write_* generators overwrite each row before yielding, so no zeroing).
@@ -642,7 +644,7 @@ def run(
         )
 
         # Initialise output files LEC
-        _open_output_files(outmap, stack, output_binary, output_parquet, noheader)
+        open_output_files(outmap, stack, output_binary, output_parquet, noheader)
 
         # Output aggregate reports to CSVs
         ept_buffer = np.empty(DEFAULT_BUFFER_SIZE, dtype=EPT_dtype)

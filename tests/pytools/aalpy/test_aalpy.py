@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 from oasislmf.pytools.common.data import occurrence_dtype, periods_dtype
 from oasislmf.pytools.common.event_stream import MEAN_IDX, SUMMARY_STREAM_ID, stream_info_to_bytes
+from oasislmf.pytools.aal.data import AAL_dtype, ALCT_dtype
 from oasislmf.pytools.aal.manager import (_AAL_REC_DTYPE, _AAL_REC_PERIOD_DTYPE, _SUMMARIES_DTYPE, _SUMMARIES_DTYPE_size,
                                           get_num_subsets, main, run_aal)
-from tests.pytools.utils import SUMMARY_BIN_TRUNCATIONS, make_idx_from_bin, truncate_last_summary_bin
+from tests.pytools.utils import SUMMARY_BIN_TRUNCATIONS, assert_empty_output, make_idx_from_bin, truncate_last_summary_bin
 
 TESTS_ASSETS_DIR = Path(__file__).parent.parent.parent.joinpath("assets").joinpath("test_aalpy")
 
@@ -83,8 +84,9 @@ def case_runner(sub_folder, test_name, out_ext="csv", meanonly=False):
             raise Exception(f"running 'aalpy {arg_str}' led to diff, see files at {error_path}") from e
 
 
-def test_empty_input():
-    """Test AAL does not crash and produces no output when summary binary has no loss records"""
+@pytest.mark.parametrize("out_ext", ["csv", "bin", "parquet"])
+def test_empty_input(out_ext):
+    """With no loss records, AAL writes the requested output files with no rows (headers only for csv)"""
     with TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         input_dir = tmp_dir / "input"
@@ -101,18 +103,13 @@ def test_empty_input():
 
         out_dir = tmp_dir / "out"
         out_dir.mkdir()
-        outfile = out_dir / "aal.csv"
+        aal_outfile = out_dir / f"aal.{out_ext}"
+        alct_outfile = out_dir / f"alct.{out_ext}"
 
-        kwargs = {
-            "run_dir": tmp_dir,
-            "subfolder": "gul",
-            "ext": "csv",
-            "aal": outfile,
-        }
-        main(**kwargs)
+        main(run_dir=tmp_dir, subfolder="gul", ext=out_ext, aal=aal_outfile, alct=alct_outfile)
 
-        # Early return when no loss records: output file should not be created
-        assert not outfile.exists(), "aal.csv should not be created when there are no loss records"
+        for outfile, dtype in [(aal_outfile, AAL_dtype), (alct_outfile, ALCT_dtype)]:
+            assert_empty_output(outfile, out_ext, dtype)
 
 
 def test_aal_output():
