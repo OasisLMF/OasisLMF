@@ -14,6 +14,7 @@ from oasislmf.pytools.common.data import (
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.pytools.common.id_index import get_idx as id_index_get_idx, NOT_FOUND as OCC_IDX_NOT_FOUND
 from oasislmf.pytools.common.input_files import (
+    occurrence_dtype,
     OccurrenceCSR,
     OCCURRENCE_INDEX_SOURCE_FILE,
     _occurrence_index_dir,
@@ -280,6 +281,18 @@ def test_read_occurrence():
         np.testing.assert_array_equal(np.sort(csr_slice["period_no"]), np.sort(expected))
 
 
+@pytest.mark.parametrize("periods", [[0, 1, 2], [1, 2, 4]], ids=["from_0", "past_last"])
+def test_read_occurrence_refuses_periods_out_of_range(periods):
+    """A period outside 1..no_of_periods would be written at index -1 (the last period) or past the end."""
+    with TemporaryDirectory() as d:
+        with open(Path(d, "occurrence.bin"), "wb") as f:
+            np.array([1, 3], dtype=np.int32).tofile(f)  # date algorithm, 3 periods
+            np.array([(event_id, period, 1) for event_id, period in enumerate(periods, start=1)],
+                     dtype=occurrence_dtype).tofile(f)
+        with pytest.raises(OasisException, match=r"period_no outside 1\.\.3"):
+            read_occurrence(d)
+
+
 def test_read_occurrence_granular():
     """Tests read_occurrence granular: correct metadata and CSR structure."""
     run_dir = Path(TESTS_ASSETS_DIR, "input")
@@ -333,13 +346,13 @@ def test_read_occurrence_ignores_index_of_a_different_occurrence_file():
 
         occurrence_fp = Path(run_dir, filename)
         occ_bytes = bytearray(occurrence_fp.read_bytes())
-        occ_bytes[-8:-4] = np.int32(999).tobytes()  # last record's period_no
+        occ_bytes[-12:-8] = np.int32(999).tobytes()  # last record's event_id
         occurrence_fp.write_bytes(occ_bytes)
         os.utime(occurrence_fp, (0, 0))  # older than the index
 
         occ_csr, *_ = read_occurrence(run_dir, filename)
         assert not isinstance(occ_csr.occ_offsets, np.memmap)
-        assert 999 in occ_csr.occ_flat["period_no"]
+        assert id_index_get_idx(occ_csr.event_id_index, np.int32(999)) != OCC_IDX_NOT_FOUND
 
 
 @pytest.mark.parametrize("missing", [OCCURRENCE_INDEX_SOURCE_FILE, "occ_flat.npy"])

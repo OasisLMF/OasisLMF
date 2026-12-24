@@ -839,7 +839,7 @@ The csv file should contain the following fields and include a header row.
 | Name              | Type   |  Bytes | Description                                                         | Example     |
 |:------------------|--------|--------| :-------------------------------------------------------------------|------------:|
 | event_id          | int    |    4   | The occurrence event_id                                             |  45567      |
-| period_no         | int    |    4   | A numbered period in which the event occurs                         |  56876      |
+| period_no         | int    |    4   | A numbered period in which the event occurs, from 1 to P            |  56876      |
 | occ_year          | int    |    4   | the year number of the event occurrence                             |   56876     |
 | occ_month         | int    |    4   | the month of the event occurrence                                   |   5         |
 | occ_day           | int    |    4   | the day of the event occurrence                                     |   16        |
@@ -857,6 +857,8 @@ The date fields are converted to a single number through an algorithm for effici
 
 ##### occurrencetobin
 A required parameter is -P, the total number of periods of event occurrences. The total number of periods is held in the header of the binary file and used in output calculations.
+
+Periods are numbered from 1, so every period_no must lie between 1 and P. aalpy, lecpy and pltpy refuse an occurrence file with a period_no outside that range: a file numbered from 0 would otherwise have its period 0 losses counted in the last period.
 
 ```
 $ occurrencetobin -P10000 < occurrence.csv > occurrence.bin
