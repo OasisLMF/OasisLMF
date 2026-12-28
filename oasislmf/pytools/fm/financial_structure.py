@@ -815,6 +815,18 @@ def extract_financial_structure(allocation_rule, fm_programme, fm_policytc, fm_p
                             node_cross_layers_arr[gp_idx] = nb_oasis_int(1)
                             node_layers_arr[parent_idx] = node_layers_arr[child_idx]
 
+    # The items a root_start link (negative from_agg_id) takes straight to a higher level get their
+    # layers from the levels below it, which the loop above reads after that link. Only the account
+    # level sits above the layers, and it is the last one, so its node is the cross layer node.
+    for i in range(fm_programme.shape[0]):
+        programme = fm_programme[i]
+        if programme['from_agg_id'] < 0 and programme['level_id'] == max_level:
+            parent_idx = node_level_start[max_level] + programme['to_agg_id']
+            item_idx = node_level_start[start_level] + (-programme['from_agg_id'])
+            if node_layers_arr[item_idx] > node_layers_arr[parent_idx]:
+                node_cross_layers_arr[parent_idx] = nb_oasis_int(1)
+                node_layers_arr[parent_idx] = node_layers_arr[item_idx]
+
     # compute number of steps (steps), max size of node to compute (compute_len)
     # Note: node_level_start was computed earlier for array-based indexing
     steps = max_level + (1 - start_level)
