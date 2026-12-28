@@ -794,22 +794,21 @@ def build_level_column_mapper(profile):
 
 
 @oasis_log
-def configure_step_policies(accounts_df, gul_inputs_df, level_column_mapper, oasis_files_prefixes):
+def configure_step_policies(accounts_df, level_column_mapper, oasis_files_prefixes):
     """Detect step policies and, if present, wire the step terms into the policy-all level.
 
     Determines whether any step policies are listed (non-null StepTriggerType with StepNumber > 0),
-    marks the affected gul rows with is_step, augments the policy-all level_column_mapper with the
-    step-policy term columns, and selects the step vs non-step fm_profile headers / bin name.
+    augments the policy-all level_column_mapper with the step-policy term columns, and selects the
+    step vs non-step fm_profile headers / bin name.
     ``level_column_mapper`` is mutated in place when step policies are present.
 
     Args:
         accounts_df (pandas.DataFrame): accounts data (StepTriggerType / StepNumber).
-        gul_inputs_df (pandas.DataFrame): GUL input items (gets an is_step column if stepped).
         level_column_mapper (dict): per-level column mapper (mutated in place if stepped).
         oasis_files_prefixes (dict): output file name prefixes.
 
     Returns:
-        tuple: (gul_inputs_df, extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name).
+        tuple: (extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name).
     """
     # Determine whether step policies are listed, are not full of nans and step
     # numbers are greater than zero
@@ -818,15 +817,7 @@ def configure_step_policies(accounts_df, gul_inputs_df, level_column_mapper, oas
     extra_fm_col = ['layer_id', 'PolNumber', 'NumberOfBuildings', 'IsAggregate']
     if 'StepTriggerType' in accounts_df and 'StepNumber' in accounts_df:
         fill_empty(accounts_df, ['StepTriggerType', 'StepNumber'], 0)
-        step_account = (accounts_df[accounts_df[accounts_df['StepTriggerType'].notnull()]['StepNumber'].gt(0)][['acc_id']]
-                        .drop_duplicates())
-        step_policies_present = bool(step_account.shape[0])
-        # this is done only for fmcalc to make sure it program nodes stay as a tree, remove 'is_step' logic when fmcalc is dropped
-        if step_policies_present:
-            step_account['is_step'] = 1
-            gul_inputs_df = gul_inputs_df.merge(step_account, how='left')
-            gul_inputs_df['is_step'] = gul_inputs_df['is_step'].fillna(0).astype('int8')
-            extra_fm_col.append('is_step')
+        step_policies_present = bool((accounts_df['StepTriggerType'].notnull() & accounts_df['StepNumber'].gt(0)).any())
     # If step policies listed, keep step trigger type and columns associated
     # with those step trigger types that are present
     if step_policies_present:
@@ -849,7 +840,7 @@ def configure_step_policies(accounts_df, gul_inputs_df, level_column_mapper, oas
         fm_profile_cols = fm_profile_headers
         profile_bin_name = f"{oasis_files_prefixes['fm_profile']}"
 
-    return gul_inputs_df, extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name
+    return extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name
 
 
 @oasis_log
@@ -1534,8 +1525,8 @@ def get_il_input_items(
         gul_inputs_df['PolNumber'] = pd.NA
         item_perils = gul_inputs_df[['peril_id']].drop_duplicates()
 
-        gul_inputs_df, extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name = configure_step_policies(
-            accounts_df, gul_inputs_df, level_column_mapper, oasis_files_prefixes)
+        extra_fm_col, step_policies_present, fm_profile_cols, profile_bin_name = configure_step_policies(
+            accounts_df, level_column_mapper, oasis_files_prefixes)
 
         # Binary file handles (always written)
         il_input_files['fm_policytc'] = os.path.join(target_dir, f"{oasis_files_prefixes['fm_policytc']}.bin")
@@ -1791,7 +1782,7 @@ def write_fm_structure_info(target_dir, site_collapse_level, max_buildings=1,
 
 def reset_gul_inputs(gul_inputs_df):
     return (
-        gul_inputs_df.drop(columns=["root_start", "agg_id_prev", "is_step", "FMTermGroupID",
+        gul_inputs_df.drop(columns=["root_start", "agg_id_prev", "FMTermGroupID",
                                     "profile_id", "level_id", 'fm_peril', 'need_tiv',
                                     'agg_tiv'], errors='ignore')
         .rename(columns={"agg_id": "agg_id_prev"}))
