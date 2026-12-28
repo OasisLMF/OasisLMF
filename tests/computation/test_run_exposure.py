@@ -272,9 +272,8 @@ def _assert_output_matches(actual_path, expected_path):
 
 def _run_exposure(output_file, **kwargs):
     return RunExposure(
-        **BASE_PARAMS,
+        **{**BASE_PARAMS, **kwargs},
         output_file=output_file,
-        **kwargs,
     ).run()
 
 
@@ -649,3 +648,38 @@ class TestRunExposurePreAnalysisHook(ComputationChecker):
         out = os.path.join(self.tmp.name, 'output.csv')
         _run_exposure(out, oed_location_csv=LOCATION, oed_accounts_csv=ACCOUNTS)
         _assert_output_matches(out, EXPECTED_ACC_LOC)
+
+
+class TestRunExposureStepAndBlanketTerms(ComputationChecker):
+    """An account whose flood cover is a step policy and whose wind cover is a blanket deductible and limit."""
+
+    LOCATION = dict(PortNumber=1, AccNumber=1, LocNumber=1, CountryCode='JP', LocPerilsCovered='OO1;WTC', LocPeril='OO1;WTC',
+                    LocCurrency='JPY', BuildingTIV=1000000, OtherTIV=0, ContentsTIV=0, BITIV=0)
+    POLICY = dict(PortNumber=1, AccNumber=1, AccCurrency='JPY', PolNumber=1, PolPerilsCovered='OO1;WTC')
+    FLOOD = dict(POLICY, PolPeril='OO1', StepFunctionName=27, StepTriggerType=1, StepNumber=1, TriggerType=2, TriggerBuildingStart=0,
+                 TriggerBuildingEnd=1, DeductibleBuilding=0, PayOutType=2, PayOutBuildingStart=0.5, PayOutBuildingEnd=0.5,
+                 PayOutLimitBuilding=1000000)
+    WIND = dict(POLICY, PolPeril='WTC', PolDedType6All=0, PolDed6All=100000, PolLimitType6All=0, PolLimit6All=600000)
+
+    def setUp(self):
+        self.tmp = self.tmp_dir()
+
+    def _loss_il(self, peril, loss_factor, **location_terms):
+        location, account, out = (os.path.join(self.tmp.name, f'{name}.csv') for name in ('location', 'account', 'output'))
+        pd.DataFrame([{**self.LOCATION, **location_terms}]).to_csv(location, index=False)
+        pd.DataFrame([self.FLOOD, self.WIND]).to_csv(account, index=False)
+        _run_exposure(out, oed_location_csv=location, oed_accounts_csv=account,
+                      model_perils_covered=[peril], loss_factor=[loss_factor])
+        return pd.read_csv(out)['loss_il'].sum()
+
+    def test_blanket_terms_apply_without_any_term_below_the_policy(self):
+        """The blanket terms were dropped when the policy was the first level of the file with terms."""
+        self.assertAlmostEqual(self._loss_il('WTC', 0.5), 400000, delta=1)  # 500000 less the deductible
+        self.assertAlmostEqual(self._loss_il('WTC', 1.0), 600000, delta=1)  # the limit
+
+    def test_blanket_terms_apply_with_a_location_deductible(self):
+        loss_il = self._loss_il('WTC', 0.5, LocDedType6All=0, LocDed6All=50000)
+        self.assertAlmostEqual(loss_il, 350000, delta=1)
+
+    def test_step_terms_still_apply(self):
+        self.assertAlmostEqual(self._loss_il('ORF', 1.0), 500000, delta=1)  # the step pays 50% of the value
