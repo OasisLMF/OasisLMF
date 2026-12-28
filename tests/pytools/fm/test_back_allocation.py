@@ -49,15 +49,40 @@ GULS = """event_id,item_id,sidx,loss
 MAX_SAMPLE_INDEX = 1
 
 
-def write_static(path, fm_profile=FM_PROFILE):
-    for name, content in [('fm_programme', FM_PROGRAMME), ('fm_policytc', FM_POLICYTC),
+# A wind and a quake item under one policy of two layers, 400000 and 600000 xs 400000, then account
+# terms (profile 4) that apply to the wind alone. The two items meet in the policy node and part again
+# at the account level, so generation links them to it directly, by a negative from_agg_id.
+WIND_TERMS_PROGRAMME = """from_agg_id,level_id,to_agg_id
+1,1,1
+2,1,1
+-1,2,1
+-2,2,2
+"""
+
+WIND_TERMS_POLICYTC = """level_id,agg_id,layer_id,profile_id
+1,1,1,2
+1,1,2,3
+2,1,1,4
+2,2,1,1
+"""
+
+WIND_TERMS_PROFILE = """profile_id,calcrule_id,deductible1,deductible2,deductible3,attachment1,limit1,share1,share2,share3
+1,100,0,0,0,0,0,0,0,0
+2,2,0,0,0,0,400000,1,0,0
+3,2,0,0,0,400000,600000,1,0,0
+4,{account_terms}
+"""
+
+
+def write_static(path, fm_profile=FM_PROFILE, fm_programme=FM_PROGRAMME, fm_policytc=FM_POLICYTC):
+    for name, content in [('fm_programme', fm_programme), ('fm_policytc', fm_policytc),
                           ('fm_profile', fm_profile), ('fm_xref', FM_XREF)]:
         (path / f'{name}.csv').write_text(content)
 
 
-def run_fm(tmp_path, allocation_rule, guls=GULS, fm_profile=FM_PROFILE, max_sample_index=MAX_SAMPLE_INDEX):
+def run_fm(tmp_path, allocation_rule, guls=GULS, fm_profile=FM_PROFILE, max_sample_index=MAX_SAMPLE_INDEX, **structure):
     """Return {(output_id, sidx): loss} for the sampled sidx only."""
-    write_static(tmp_path, fm_profile)
+    write_static(tmp_path, fm_profile, **structure)
 
     gul_path = tmp_path / 'guls.bin'
     (tmp_path / 'guls.csv').write_text(guls)
@@ -129,6 +154,27 @@ def test_back_allocated_losses_sum_to_the_layer_loss_for_any_losses_and_limits(a
         for layer_outputs, limit in [((1, 3), limits[0]), ((2, 4), limits[1])]:
             allocated = sum(losses.get((output_id, sidx), 0.) for output_id in layer_outputs)
             assert allocated == pytest.approx(min(total_gul, float(limit)), rel=1e-5, abs=1e-2)
+
+
+@pytest.mark.parametrize('allocation_rule', [1, 2, 3])
+@pytest.mark.parametrize('account_terms, wind_loss', [
+    ('14,0,0,0,0,300000,0,0,0', 300000.),  # limit
+    ('12,300000,0,0,0,0,0,0,0', 200000.),  # deductible
+    ('111,0,100000,0,0,0,1,0,0', 400000.),  # minimum deductible, a calcrule that needs the extras
+])
+def test_account_terms_on_one_peril_apply_to_every_layer(tmp_path, account_terms, wind_loss, allocation_rule):
+    """Account terms cover the sum of the layers, also when they apply to some of the perils only.
+
+    The account node took one layer from its items, before the policy level had given them two, so its
+    terms applied to layer 1 alone and layer 2 was paid as if the account had none.
+    """
+    losses = run_fm(tmp_path, allocation_rule, guls='event_id,item_id,sidx,loss\n1,1,1,500000\n1,2,1,500000\n',
+                    fm_profile=WIND_TERMS_PROFILE.format(account_terms=account_terms),
+                    fm_programme=WIND_TERMS_PROGRAMME, fm_policytc=WIND_TERMS_POLICYTC)
+
+    # each item has 200000 in layer 1 and 300000 in layer 2 before the account terms
+    assert [losses.get((output_id, 1), 0.) for output_id in (1, 2, 3, 4)] == pytest.approx(
+        [wind_loss * 0.4, wind_loss * 0.6, 200000., 300000.], rel=1e-6)
 
 
 def test_allocation_rule_0_builds_with_item_level_outputs(tmp_path):
