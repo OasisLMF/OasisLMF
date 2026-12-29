@@ -269,6 +269,15 @@ class TestCustomGulcalcCommand(TestCase):
             self.assertIn(f"-a {os.path.join(os.getcwd(), 'input', 'analysis_settings.json')} ",
                           get_cmd(**self._args('')))
 
+    def test_settings_path_falls_back_to_the_run_directory_itself(self):
+        """An older run directory only has its settings at the root, where gulmc and getmodel also look."""
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, setcwd(run_dir):
+            with open('analysis_settings.json', 'w') as f:
+                f.write('{}')
+            self.assertIn(f"-a {os.path.join(os.getcwd(), 'analysis_settings.json')} ", get_cmd(**self._args('')))
+
     def test_settings_path_exists_in_a_prepared_run_directory(self):
         """``-a`` must name the user's settings as prepare_run_directory copies them into the run directory.
 

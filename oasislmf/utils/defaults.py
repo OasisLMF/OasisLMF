@@ -121,6 +121,25 @@ def run_analysis_settings_fp(run_dir):
     return os.path.join(run_dir, 'input', 'analysis_settings.json')
 
 
+def get_run_analysis_settings_fp(run_dir):
+    """Find the analysis settings file of a model run directory.
+
+    Looks where :func:`run_analysis_settings_fp` puts it, then in the run directory itself,
+    where older run directories kept it.
+
+    Args:
+        run_dir (str): path to the model run directory
+
+    Returns:
+        str: the path of the analysis settings file, or None if the run directory has none
+    """
+    for settings_fp in (run_analysis_settings_fp(run_dir),
+                        os.path.join(run_dir, 'analysis_settings.json')):
+        if os.path.exists(settings_fp):
+            return settings_fp
+    return None
+
+
 # Default profiles that describe the financial terms in the OED acc. and loc.
 # (exposure) files, as well as how aggregation of FM input items is performed
 # in the different OED FM levels

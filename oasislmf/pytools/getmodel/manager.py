@@ -25,8 +25,8 @@ from oasis_data_manager.df_reader.config import get_df_reader, clean_config, Inp
 from oasis_data_manager.filestore.backends.base import BaseStorage
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.common.event_stream import PIPE_CAPACITY
-from oasislmf.utils.data import (analysis_settings_loader, get_run_analysis_settings_fp,
-                                 vulnerability_adjustments_have_valid_replacements)
+from oasislmf.utils.data import analysis_settings_loader, vulnerability_adjustments_have_valid_replacements
+from oasislmf.utils.defaults import get_run_analysis_settings_fp
 from oasislmf.pytools.common.data import (
     conditionalvulnerability_dtype, conditionalvulnerability_headers,
     areaperil_int, areaperil_int_size, nb_areaperil_int,

@@ -23,10 +23,10 @@ from ods_tools.oed import OedExposure
 from oasislmf.utils.data import (PANDAS_DEFAULT_NULL_VALUES, assign_risk_ids, factorize_array,
                                  factorize_ndarray, fast_zip_arrays,
                                  get_dataframe, get_timestamp,
-                                 get_run_analysis_settings_fp, get_utctimestamp, prepare_location_df,
-                                 structured_dtype_to_pandas,
+                                 get_utctimestamp, prepare_location_df, structured_dtype_to_pandas,
                                  validate_analysis_oed_fields,
                                  validate_vuln_csv_contents, validate_vulnerability_replacements)
+from oasislmf.utils.defaults import get_run_analysis_settings_fp
 from oasislmf.utils.exceptions import OasisException
 
 

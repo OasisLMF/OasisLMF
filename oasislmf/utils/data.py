@@ -62,7 +62,7 @@ from tabulate import tabulate
 
 from oasislmf.utils.deprecation import warn_deprecated
 from oasislmf.utils.defaults import (SOURCE_IDX, SAR_ID, DISAGGREGATION_MODES, DISAGGREGATION_NONE,
-                                     DISAGGREGATION_ITEMS, DISAGGREGATION_SAMPLES, run_analysis_settings_fp)
+                                     DISAGGREGATION_ITEMS, DISAGGREGATION_SAMPLES)
 from oasislmf.utils.exceptions import OasisException
 
 
@@ -996,25 +996,6 @@ def validate_vuln_csv_contents(file_path):
         # No fail if the file is not valid, just warn the user
         logger.warning(f"Error occurred while validating CSV file: {e}")
         return False
-
-
-def get_run_analysis_settings_fp(run_dir):
-    """Find the analysis settings file of a model run directory.
-
-    Looks where :func:`run_analysis_settings_fp` puts it, then in the run directory itself,
-    where older run directories kept it.
-
-    Args:
-        run_dir (str): path to the model run directory
-
-    Returns:
-        str: the path of the analysis settings file, or None if the run directory has none
-    """
-    for settings_fp in (run_analysis_settings_fp(run_dir),
-                        os.path.join(run_dir, 'analysis_settings.json')):
-        if os.path.exists(settings_fp):
-            return settings_fp
-    return None
 
 
 def validate_vulnerability_replacements(analysis_settings_json):

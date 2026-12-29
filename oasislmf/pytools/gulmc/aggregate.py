@@ -5,7 +5,8 @@ import numba as nb
 import numpy as np
 import pandas as pd
 from oasis_data_manager.filestore.backends.base import BaseStorage
-from oasislmf.utils.data import analysis_settings_loader, get_run_analysis_settings_fp
+from oasislmf.utils.data import analysis_settings_loader
+from oasislmf.utils.defaults import get_run_analysis_settings_fp
 from oasislmf.pytools.common.data import (
     areaperil_int, nb_areaperil_int, nb_oasis_int, nb_oasis_float, oasis_float, oasis_int,
     aggregatevulnerability_dtype, vulnerability_weight_dtype,
