@@ -21,6 +21,7 @@ import csv
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -73,10 +74,11 @@ def monitored_tool(cmdline):
 
 
 def process_memory(proc):
-    """Memory of a process and its USS in KB, the RSS standing in for the USS where the USS cannot be read.
+    """Memory of a process and its USS in KB; on macOS the RSS stands in for a USS that cannot be read.
 
     On macOS the USS needs ``task_for_pid``, which is denied to an unprivileged user even for its
-    own processes, so ``memory_full_info`` raises AccessDenied there for every monitored process.
+    own processes, so ``memory_full_info`` raises AccessDenied there for every monitored process. Elsewhere it is
+    denied for other users' processes, which are no part of this run.
 
     Args:
         proc (psutil.Process): the process.
@@ -84,11 +86,16 @@ def process_memory(proc):
     Returns:
         tuple[pmem, int]: the memory info (``memory_full_info`` when readable, else ``memory_info``) and the USS in
         KB (the RSS when the USS cannot be read).
+
+    Raises:
+        psutil.AccessDenied: the process belongs to another user (on macOS, only if its RSS cannot be read either).
     """
     try:
         mem = proc.memory_full_info()
         return mem, mem.uss // 1024
     except psutil.AccessDenied:
+        if sys.platform != 'darwin':
+            raise
         mem = proc.memory_info()
         return mem, mem.rss // 1024
 

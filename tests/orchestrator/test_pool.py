@@ -381,10 +381,7 @@ def test_pool_failure_terminates_hanging_workers_and_their_children(tmp_path, ru
                  factories={'gul': f'{FAKES}:HangOrRaiseGul', 'fm': FAKE_FACTORIES['fm']}, kill_grace=2)
     assert (info.value.chunk, info.value.event) == (2, RAISE_EVENT)
     grandchild = int((run_dir / 'grandchild.pid').read_text())
-    deadline = time.monotonic() + 10
-    while psutil.pid_exists(grandchild) and psutil.Process(grandchild).status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not psutil.pid_exists(grandchild) or psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
+    assert wait_until_exited(process_of(grandchild)) == []
     assert descendants() == []
 
 
@@ -409,6 +406,14 @@ def running(processes):
         except psutil.NoSuchProcess:
             pass
     return alive
+
+
+def process_of(pid):
+    """The process ``pid`` in a list, or an empty list when there is none any more."""
+    try:
+        return [psutil.Process(pid)]
+    except psutil.NoSuchProcess:
+        return []
 
 
 def add_descendants(processes, popen):
@@ -710,4 +715,4 @@ def test_terminate_kills_processes_that_ignore_sigterm():
     popen.stdout.close()
     pool._terminate([popen], grace=0.5)
     assert popen.returncode == -signal.SIGKILL
-    assert not psutil.pid_exists(grandchild_pid) or psutil.Process(grandchild_pid).status() == psutil.STATUS_ZOMBIE
+    assert wait_until_exited(process_of(grandchild_pid)) == []

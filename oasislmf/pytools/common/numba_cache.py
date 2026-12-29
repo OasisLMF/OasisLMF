@@ -17,6 +17,7 @@ renames it. When the lock cannot be taken (the lock file cannot be opened, the f
 mount without lock support, or on Windows another process holds it for longer than ``WINDOWS_LOCK_TIMEOUT``), the
 save is made without it, as without ``lock_cache_saves``, and a warning is logged once per process.
 """
+import contextlib
 import errno
 import logging
 import os
@@ -103,11 +104,12 @@ def _open_locked(index_path):
 
 
 def _close_locked(lock_file):
-    """Release the lock of a file ``_open_locked`` returned, and close it."""
-    try:
+    """Release the lock of a file ``_open_locked`` returned, and close it.
+
+    An error releasing the lock is ignored: closing the file releases it too, and the save itself is done.
+    """
+    with lock_file, contextlib.suppress(OSError):
         _unlock(lock_file)
-    finally:
-        lock_file.close()
 
 
 def _warn_unlocked_save(index_path, exc):

@@ -825,7 +825,7 @@ manifest.
   `tests/conftest.py`): tests that run bash scripts or pytools pipelines over OS pipes (the tools
   `select` on them, which Windows only allows on sockets), applied explicitly or through the
   fixtures `kernel_reference`, `full_kernel_reference` and `bash_whole_run`, and skipped on
-  Windows, on macOS (a pytool whose output is a regular file fails there, 10.4) or with
+  Windows, on macOS (not run there yet, 10.4) or with
   `OASIS_TEST_NO_BASH` set. Two more tests ask for `kernel_reference` only when
   `bash_available()`, so they compare with bash on Linux alone. Still run without bash: the
   runner's orchestrated whole run and a fully orchestrated chunked run compared with it, pool
@@ -883,21 +883,18 @@ manifest.
   `file://C:\...`: urllib takes `C:` as the host and opens an empty path (`URLError`, WinError 3).
   Every OED file given to a computation step as a string goes through it, so `generate-files` and
   `generate-keys` fail on Windows. `Path.as_uri()` would fix it there.
-- **pytools on macOS (not fixed here).** `write_mv_to_stream` selects on its output for
-  exceptional conditions too, and macOS reports one on every regular file, so a pytool whose
-  output is a regular file (`fmpy ... > file`, and likely summarypy's `-1 <file>` of a chunk
-  script) raises `OSError: error with input stream`. Pipes and FIFOs are not affected, and the
-  orchestrator's stages do not use it. The bash comparisons are skipped on macOS until it is
-  fixed.
+- **Bash comparisons on macOS (not run yet).** They were skipped because a pytool writing to a
+  regular file failed there. #2179 fixed that, and the pytools' lost end of file on FIFOs, so the
+  skip in `tests/bash_support.py` can go once a macOS CI run shows them passing.
 - **Memory on the default path.** The bash comparisons in `unittest.yml` each run the fixture's
   full kernel with bash at K = 2 (about 4.5 GB, 74 processes); fine on the 16 GB Linux runner,
   but they could move behind a dispatch input if that is too much.
 - **Package 15, manifest.** Not needed for `rerun()` (the script is written). Left open only if
   a record of what the orchestrator ran (plan JSON, worker count) is wanted in the run directory;
   `orchestrator.log` holds the per-chunk and per-job summary.
-- **Platform.** OasisPlatform must pass `orchestrator` in the params of
-  `generate_losses_chunk` / `generate_losses_output` (or `run_analysis`) to use it; nothing in
-  OasisLMF changes for that. Mixed chunks are interchangeable, so a partial rollout is safe.
+- **Platform.** No OasisPlatform change is needed: the option reaches the chunk and output steps
+  from the model's `oasislmf.json`, from `OASIS_ORCHESTRATOR` on the worker (its image sets
+  `OASIS_ENV_OVERRIDE=true`) or from `computation_settings` in the analysis settings. Mixed chunks are interchangeable, so a partial rollout is safe.
 
 ### 10.5 Resource manager (package 16)
 

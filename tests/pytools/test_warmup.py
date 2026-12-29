@@ -210,3 +210,16 @@ def test_an_error_of_the_cache_save_itself_is_raised_and_releases_the_lock(tmp_p
     assert saves == ['a']
     assert locks.calls == ([locks.LOCK_EX, locks.LOCK_UN] if platform == 'posix' else [locks.LK_NBLCK, locks.LK_UNLCK])
     logger.warning.assert_not_called()
+
+
+def test_an_error_releasing_the_lock_does_not_fail_a_cache_save(tmp_path, monkeypatch):
+    released = []
+
+    def failing_unlock(lock_file):
+        released.append(lock_file)
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(numba_cache, '_unlock', failing_unlock)
+    cache_file = _save_locked(tmp_path, ['a', 'b'])
+    assert _saved(cache_file) == {'a': 'a', 'b': 'b'}
+    assert len(released) == 2 and all(lock_file.closed for lock_file in released)

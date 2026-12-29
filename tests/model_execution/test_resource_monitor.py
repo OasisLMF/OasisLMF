@@ -1,10 +1,13 @@
 import os
+import types
 from collections import defaultdict
 from unittest import TestCase
 
 import numpy as np
 import psutil
+import pytest
 
+from oasislmf.execution import resource_monitor
 from oasislmf.execution.resource_monitor import _plot_cpu_time, monitored_tool, process_memory
 
 
@@ -115,7 +118,7 @@ def test_monitored_tool_from_command_line():
     assert monitored_tool(['bash', 'run_kernel.sh']) is None
 
 
-def test_process_memory_falls_back_to_rss_when_uss_is_denied(monkeypatch):
+def test_process_memory_falls_back_to_rss_when_uss_is_denied_on_macos_only(monkeypatch):
     proc = psutil.Process(os.getpid())
     mem, uss_kb = process_memory(proc)
     assert uss_kb == mem.uss // 1024
@@ -124,5 +127,9 @@ def test_process_memory_falls_back_to_rss_when_uss_is_denied(monkeypatch):
         raise psutil.AccessDenied(self.pid)
 
     monkeypatch.setattr(psutil.Process, 'memory_full_info', denied)
+    monkeypatch.setattr(resource_monitor, 'sys', types.SimpleNamespace(platform='linux'))
+    with pytest.raises(psutil.AccessDenied):
+        process_memory(proc)
+    monkeypatch.setattr(resource_monitor, 'sys', types.SimpleNamespace(platform='darwin'))
     mem, uss_kb = process_memory(proc)
     assert mem.rss > 0 and uss_kb == mem.rss // 1024

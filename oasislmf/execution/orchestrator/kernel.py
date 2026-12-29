@@ -237,6 +237,7 @@ def run_plan(plan, bash_params, mode, log_dir, script, executor='pool', n_worker
 
     Raises:
         subprocess.CalledProcessError: the run failed; the reason is in its output and in ``<log_dir>/stderror.err``.
+        OSError: ``input/events.bin`` cannot be read, or an output file cannot be renamed once the run is done.
     """
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}, expected one of {MODES}')

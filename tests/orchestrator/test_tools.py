@@ -233,9 +233,27 @@ def test_profile_tool_name(cmdline, expected):
     assert profile_kernel.tool_name(cmdline) == expected
 
 
-def test_profile_command(tmp_path):
-    code = "import sys; sys.argv[0] = 'busy'; sum(range(3_000_000))"
-    report = profile_kernel.profile_command([sys.executable, '-c', code], interval=0.01)
+BUSY_UNTIL_SAMPLED = """
+import os, sys, time
+sys.argv[0] = 'busy'
+deadline = time.monotonic() + 120
+while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
+    time.sleep(0.01)
+"""
+
+
+def test_profile_command(tmp_path, monkeypatch):
+    """The profiled process lives until it has been sampled, however slow the sampling is."""
+    sampled = tmp_path / 'sampled'
+    sample = profile_kernel._sample
+
+    def marking_sample(processes, seen, now):
+        sample(processes, seen, now)
+        if seen:
+            sampled.touch()
+
+    monkeypatch.setattr(profile_kernel, '_sample', marking_sample)
+    report = profile_kernel.profile_command([sys.executable, '-c', BUSY_UNTIL_SAMPLED, str(sampled)], interval=0.01)
     assert report['returncode'] == 0
     assert report['wall'] > 0 and report['n_processes'] >= 1
     assert 'busy' in report['tools']

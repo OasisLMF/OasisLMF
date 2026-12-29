@@ -883,7 +883,7 @@ class TestGenLosses(ComputationChecker):
     @patch('oasislmf.execution.runner.run_outputs')
     @patch('oasislmf.execution.runner.run_analysis')
     def test_losses__orchestrator__supplier_runner_reexporting_the_builtin_chunk_and_output_functions(self, mock_run_analysis,
-                                                                                                    mock_run_outputs):
+                                                                                                      mock_run_outputs):
         """A supplier_model_runner.py that imports everything from oasislmf's runner and overrides only ``run`` gets the
         option in the chunk and output steps, whose functions are oasislmf's own."""
         self.write_json(self.tmp_files.get('analysis_settings_json'), MIN_RUN_SETTINGS)

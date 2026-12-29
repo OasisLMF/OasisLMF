@@ -77,6 +77,12 @@ Each ignored setting is noted in the step's log.
 ## Use it on the platform
 
 The platform runs `generate-losses-chunk` and `generate-losses-output` for each analysis.
-OasisPlatform has to pass the `orchestrator` option to those steps for its workers to use it;
-OasisLMF needs no other change. A chunk made by the orchestrator can be gathered with chunks made
-by the script.
+OasisPlatform needs no change to use the orchestrator, only a worker whose OasisLMF has the option;
+an older OasisLMF ignores it. Set it in one of these places, each overriding the ones before it:
+
+1. `"orchestrator": true` in the model's `oasislmf.json`, for every analysis of that model.
+2. `OASIS_ORCHESTRATOR=true` in the worker's environment, for one worker deployment. The worker image
+   sets `OASIS_ENV_OVERRIDE=true`, which makes OasisLMF read its options from `OASIS_<OPTION>` variables.
+3. `"computation_settings": {"orchestrator": true}` in the analysis settings, for one analysis.
+
+A chunk made by the orchestrator can be gathered with chunks made by the script.

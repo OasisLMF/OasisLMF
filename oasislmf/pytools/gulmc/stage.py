@@ -604,7 +604,6 @@ class GulmcStage:
                 out.write(memoryview(self.byte_mv[:compute_info['cursor']]))
 
         logger.info(f"event {event_id} DONE")
-        return True
 
     def close(self):
         """Release the footprint and any other resource the stage holds."""
