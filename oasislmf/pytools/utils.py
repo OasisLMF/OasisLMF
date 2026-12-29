@@ -1,4 +1,5 @@
 """General-purpose utilities."""
+import contextlib
 import logging
 import numpy as np
 import os
@@ -6,6 +7,8 @@ import shutil
 import tempfile
 import uuid
 import warnings
+
+from oasislmf.pytools.common.numba_cache import lock_cache_saves_if_requested
 
 
 def logging_set_handlers(logger_name, handler, log_level):
@@ -84,78 +87,96 @@ def redirect_logging(exec_name, log_dir='./log'):
     """
     def inner(func):
         def wrapper(*args, **kwargs):
-            _tmp_dir = tempfile.mkdtemp(prefix=f'oasis_{exec_name}_', dir=os.environ.get('OASIS_TMPDIR')) \
-                if os.environ.get('OASIS_PYTEST_REDIRECT_LOGS') else None
-            # OASIS_PYTOOLS_LOG_DIR lets the invoking bash script isolate each
-            # chunk's pytool logs into its own directory (e.g. log/<process_number>)
-            # instead of every concurrently-running chunk sharing the same flat
-            # './log', which is what `log_dir` would otherwise always resolve to.
-            _log_dir = _tmp_dir or os.environ.get('OASIS_PYTOOLS_LOG_DIR') or log_dir
-            os.makedirs(_log_dir, exist_ok=True)
-            logging_config = list(logging.root.manager.loggerDict.keys())
-            logging_state = logging_snapshot(logging_config + ['oasislmf', 'py.warnings'])
-            previous_showwarning = warnings.showwarning
-            logging.captureWarnings(True)
-            formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-            log_file = f'{exec_name}_{os.getpid()}_{uuid.uuid4()}.log'
+            with pytool_logging(exec_name, log_dir, kwargs.get('logging_level')) as logger:
+                try:
+                    logger.info(kwargs)
+                    logger.info('starting process')
 
-            log_level = os.environ.get('OASIS_PYTOOLS_LOG_LEVEL', None)
-            log_level = kwargs.get('logging_level', None) if log_level is None else log_level
-            # convert to int representation
-            if isinstance(log_level, str):
-                if log_level.isdigit():
-                    log_level = int(log_level)
-                else:
-                    log_level = logging.getLevelName(log_level)
-                    log_level = log_level if isinstance(log_level, int) else None
-
-            log_level = logging.WARNING if log_level is None else log_level
-
-            childFileHandler = logging.FileHandler(os.path.join(_log_dir, log_file))
-            childFileHandler.setLevel(log_level)
-            childFileHandler.setFormatter(formatter)
-
-            rootFileHandler = logging.FileHandler(os.path.join(_log_dir, log_file))
-            rootFileHandler.setLevel(logging.INFO)
-            rootFileHandler.setFormatter(formatter)
-
-            # Set all logger handlers to level ERROR
-            for lg_name in logging_config:
-                logging_set_handlers(lg_name, childFileHandler, log_level)
-
-            # Set root oasislmf logger to INFO
-            logger = logging.getLogger('oasislmf')
-            logger.setLevel(logging.INFO)
-            logger.addHandler(rootFileHandler)
-
-            # Set warning log handler if not in debug
-            warn_logger = logging.getLogger('py.warnings')
-            warn_logger.addHandler(rootFileHandler)
-
-            # # Debug: print logging tree
-            # import ipdb; ipdb.set_trace()
-            # import logging_tree; logging_tree.printout()
-            try:
-                logger.info(kwargs)
-                logger.info('starting process')
-
-                # Run the wrapped function
-                retval = func(*args, **kwargs)
-                logger.info('finishing process')
-                return retval
-            except Exception as err:
-                logger.exception(err)
-                raise err
-            finally:
-                logging_restore(logging_state)
-                childFileHandler.close()
-                rootFileHandler.close()
-                if warnings.showwarning is not previous_showwarning:
-                    logging.captureWarnings(False)
-                if _tmp_dir:
-                    shutil.rmtree(_tmp_dir, ignore_errors=True)
+                    retval = func(*args, **kwargs)
+                    logger.info('finishing process')
+                    return retval
+                except Exception as err:
+                    logger.exception(err)
+                    raise err
         return wrapper
     return inner
+
+
+@contextlib.contextmanager
+def pytool_logging(exec_name, log_dir='./log', log_level=None):
+    """Redirect the process's logging and Python warnings to a pytools log file while the context is active.
+
+    The setup ``redirect_logging`` gives a pytool's main: warnings are captured (``logging.captureWarnings``),
+    ``oasislmf.*`` loggers that exist on entry write to ``<log dir>/<exec_name>_<pid>_<uuid>.log`` at the log level,
+    the ``oasislmf`` logger (and with it every ``oasislmf.*`` logger created later) and ``py.warnings`` at INFO, and
+    the handlers other loggers had are raised to ERROR. Everything is put back on exit.
+
+    With ``OASIS_NUMBA_CACHE_LOCK=1`` in the environment (``oasislmf warmup`` sets it), the process's Numba cache
+    saves are also made to take a file lock from then on (``pytools.common.numba_cache``).
+
+    The log directory is a temporary one when ``OASIS_PYTEST_REDIRECT_LOGS`` is set (removed on exit), else
+    ``OASIS_PYTOOLS_LOG_DIR``, else ``log_dir``. The log level is ``OASIS_PYTOOLS_LOG_LEVEL``, else ``log_level``,
+    else WARNING.
+
+    Args:
+        exec_name (str): name of the tool, the start of the log file's name.
+        log_dir (str): log directory when neither environment variable sets one.
+        log_level (int | str, optional): log level when ``OASIS_PYTOOLS_LOG_LEVEL`` is not set.
+
+    Yields:
+        logging.Logger: the ``oasislmf`` logger.
+    """
+    lock_cache_saves_if_requested()
+    _tmp_dir = tempfile.mkdtemp(prefix=f'oasis_{exec_name}_', dir=os.environ.get('OASIS_TMPDIR')) \
+        if os.environ.get('OASIS_PYTEST_REDIRECT_LOGS') else None
+    # OASIS_PYTOOLS_LOG_DIR lets each chunk's bash script isolate its pytool logs in log/<process_number>.
+    _log_dir = _tmp_dir or os.environ.get('OASIS_PYTOOLS_LOG_DIR') or log_dir
+    os.makedirs(_log_dir, exist_ok=True)
+    logging_config = list(logging.root.manager.loggerDict.keys())
+    logging_state = logging_snapshot(logging_config + ['oasislmf', 'py.warnings'])
+    previous_showwarning = warnings.showwarning
+    logging.captureWarnings(True)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    log_file = f'{exec_name}_{os.getpid()}_{uuid.uuid4()}.log'
+
+    log_level = os.environ.get('OASIS_PYTOOLS_LOG_LEVEL', log_level)
+    if isinstance(log_level, str):
+        if log_level.isdigit():
+            log_level = int(log_level)
+        else:
+            log_level = logging.getLevelName(log_level)
+            log_level = log_level if isinstance(log_level, int) else None
+
+    log_level = logging.WARNING if log_level is None else log_level
+
+    child_handler = logging.FileHandler(os.path.join(_log_dir, log_file))
+    child_handler.setLevel(log_level)
+    child_handler.setFormatter(formatter)
+
+    root_handler = logging.FileHandler(os.path.join(_log_dir, log_file))
+    root_handler.setLevel(logging.INFO)
+    root_handler.setFormatter(formatter)
+
+    for lg_name in logging_config:
+        logging_set_handlers(lg_name, child_handler, log_level)
+
+    logger = logging.getLogger('oasislmf')
+    logger.setLevel(logging.INFO)
+    logger.addHandler(root_handler)
+
+    warn_logger = logging.getLogger('py.warnings')
+    warn_logger.addHandler(root_handler)
+
+    try:
+        yield logger
+    finally:
+        logging_restore(logging_state)
+        child_handler.close()
+        root_handler.close()
+        if warnings.showwarning is not previous_showwarning:
+            logging.captureWarnings(False)
+        if _tmp_dir:
+            shutil.rmtree(_tmp_dir, ignore_errors=True)
 
 
 def assert_allclose(x, y, rtol=1e-10, atol=1e-8, x_name="x", y_name="y"):

@@ -8,7 +8,7 @@ from .command import OasisBaseCommand
 # Deletion runs in a subprocess with NUMBA_DISABLE_JIT=1 because Numba
 # re-creates cache files instantly if JIT is active in the same process
 
-_CACHE_GLOBS = ('*.nbi', '*.nbc')
+_CACHE_GLOBS = ('*.nbi', '*.nbc', '*.nbi.lock')
 
 _DELETE_SCRIPT = """\
 import sys

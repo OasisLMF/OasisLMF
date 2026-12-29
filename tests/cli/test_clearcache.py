@@ -45,13 +45,13 @@ def create_cache_files(directory):
     """Create .nbi/.nbc files and returns their paths"""
     files = []
     for name in ('foo', 'bar'):
-        for ext in ('.nbi', '.nbc'):
+        for ext in ('.nbi', '.nbc', '.nbi.lock'):
             f = directory / (name + ext)
             f.write_bytes(b'hello world')
             files.append(f)
     nested = directory / 'subpkg'
     nested.mkdir()
-    for ext in ('.nbi', '.nbc'):
+    for ext in ('.nbi', '.nbc', '.nbi.lock'):
         f = nested / ('nested_func' + ext)
         f.write_bytes(b'world hello')
         files.append(f)

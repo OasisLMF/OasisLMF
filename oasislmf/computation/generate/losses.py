@@ -8,6 +8,7 @@ __all__ = [
 ]
 
 import importlib
+import inspect
 import io
 import json
 import multiprocessing
@@ -65,6 +66,17 @@ IL_RULE_0_UNDER_RI = (
     "Allocation rule 0 for insured losses cannot feed reinsurance: it outputs one loss per policy "
     "layer, and the reinsurance scopes need the insured loss of each item. Use an IL allocation rule "
     "of 1, 2 or 3 with reinsurance.")
+
+
+ORCHESTRATOR_PARAM = {'name': 'orchestrator', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
+                      'help': 'Run the kernel with the event-worker orchestrator (a pool of Python workers) instead of the generated '
+                              'bash script. Runs it does not support fall back to the bash script with a warning'}
+"""The ``orchestrator`` step parameter of the generate-losses steps that run the kernel."""
+
+SUPPLIER_RUNNER_ORCHESTRATOR_WARNING = (
+    "%(package)s.supplier_model_runner.%(function)s does not take an 'orchestrator' argument, so the orchestrator is not "
+    "used: running the kernel with the bash script instead. To use it, give %(function)s an 'orchestrator' parameter "
+    "and pass it on to oasislmf.execution.runner.%(function)s")
 
 
 # outputs whose processes (pltpy, aalpy, lecpy) read the occurrence file
@@ -130,6 +142,28 @@ class GenerateLossesBase(ComputationStep):
             return importlib.import_module('{}.supplier_model_runner'.format(package_name)), package_name
         else:
             return runner, package_name
+
+    def _runner_orchestrator(self, model_runner_module, package_name, function_name):
+        """Whether to give the ``orchestrator`` option to the model runner's ``function_name``.
+
+        True when the option is on and the runner takes it (``runner_takes_orchestrator``). When it is on and a model's
+        own runner does not take it, a warning says that the bash script runs instead, and the runner is called with
+        the arguments it gets without the option.
+
+        Args:
+            model_runner_module (module): the model runner, from ``_get_model_runner``.
+            package_name (str | None): the model package of a supplier runner, for the warning.
+            function_name (str): ``run``, ``run_analysis`` or ``run_outputs``.
+
+        Returns:
+            bool: pass ``orchestrator=True`` to the runner.
+        """
+        if not self.orchestrator:
+            return False
+        if runner_takes_orchestrator(model_runner_module, function_name):
+            return True
+        self.logger.warning(SUPPLIER_RUNNER_ORCHESTRATOR_WARNING, {'package': package_name, 'function': function_name})
+        return False
 
     def _check_ktool_rules(self):
         """Check the given ktool allocation rules are within valid ranges
@@ -253,6 +287,29 @@ class GenerateLossesBase(ComputationStep):
             'Killing all processes. To disable this automated check run with `--kernel-disable-guard`.\n'
             'Logs stored in: {}'.format(run_log_fp)
         )
+
+
+def runner_takes_orchestrator(model_runner_module, function_name):
+    """True when the model runner's ``function_name`` can be given the ``orchestrator`` option.
+
+    The built-in runner (``oasislmf.execution.runner``) always can, and so can a model's own ``supplier_model_runner``
+    for a function it takes unchanged from the built-in runner (``from oasislmf.execution.runner import *``). Any other
+    function of a supplier runner can only when it names an ``orchestrator`` parameter. Taken through ``**kwargs``,
+    the option could reach a function that does not accept it (``genbash`` raises TypeError), or be dropped without a
+    word.
+
+    Args:
+        model_runner_module (module): the model runner, from ``_get_model_runner``.
+        function_name (str): ``run``, ``run_analysis`` or ``run_outputs``.
+    """
+    function = getattr(model_runner_module, function_name, None)
+    if model_runner_module is runner or function is getattr(runner, function_name):
+        return True
+    try:
+        parameter = inspect.signature(function).parameters.get('orchestrator')
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 
 class GenerateLossesDir(GenerateLossesBase):
@@ -534,6 +591,7 @@ class GenerateLossesPartial(GenerateLossesDir):
          'help': 'Number of fm per load balancer (0 means no load balancer)'},
         {'name': 'kernel_disable_guard', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
          'help': 'Disables error handling in the kernel run script (abort on non-zero exitcode or output on stderr)'},
+        ORCHESTRATOR_PARAM,
         {'name': 'kernel_fifo_relative', 'default': False, 'type': str2bool, 'const': True,
          'nargs': '?', 'help': 'Create kernel fifo queues under the ./fifo dir'},
         {'name': 'gul_random_generator', 'default': 2, 'type': int,
@@ -575,7 +633,7 @@ class GenerateLossesPartial(GenerateLossesDir):
         self._load_stored_run_settings(model_run_fp)
 
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
-        model_runner_module, _ = self._get_model_runner()
+        model_runner_module, package_name = self._get_model_runner()
         if not self.script_fp:
             script_name = 'run_analysis.sh' if not self.process_number else f'{self.process_number}.run_analysis.sh'
             self.script_fp = os.path.join(os.path.abspath(model_run_fp), script_name)
@@ -621,6 +679,8 @@ class GenerateLossesPartial(GenerateLossesDir):
         bash_params['analysis_pk'] = self.kwargs.get('analysis_pk', None)
         bash_params['resource_monitor_interval'] = self.resource_monitor_interval
         bash_params['disable_resource_report'] = self.disable_resource_report
+        if self._runner_orchestrator(model_runner_module, package_name, 'run_analysis'):
+            bash_params['orchestrator'] = True
 
         with setcwd(model_run_fp):
             try:
@@ -650,6 +710,7 @@ class GenerateLossesOutput(GenerateLossesDir):
          'help': 'Number of kernel calculation processes to use'},
         {'name': 'kernel_disable_guard', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
          'help': 'Disables error handling in the kernel run script (abort on non-zero exitcode or output on stderr)'},
+        ORCHESTRATOR_PARAM,
         {'name': 'kernel_fifo_relative', 'default': False, 'type': str2bool, 'const': True,
          'nargs': '?', 'help': 'Create kernel fifo queues under the ./fifo dir'},
 
@@ -668,7 +729,7 @@ class GenerateLossesOutput(GenerateLossesDir):
         model_run_fp = GenerateLossesDir._get_output_dir(self)
         self._load_stored_run_settings(model_run_fp)
 
-        model_runner_module, _ = self._get_model_runner()
+        model_runner_module, package_name = self._get_model_runner()
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
 
         if not self.script_fp:
@@ -692,6 +753,8 @@ class GenerateLossesOutput(GenerateLossesDir):
         bash_params['resource_monitor_interval'] = self.resource_monitor_interval
         bash_params['analysis_pk'] = self.kwargs.get('analysis_pk', None)
         bash_params['disable_resource_report'] = self.disable_resource_report
+        if self._runner_orchestrator(model_runner_module, package_name, 'run_outputs'):
+            bash_params['orchestrator'] = True
         with setcwd(model_run_fp):
             try:
                 self.logger.info('Generating Loss outputs in {}'.format(model_run_fp))
@@ -749,6 +812,7 @@ class GenerateLosses(GenerateLossesDir):
          'help': 'Number of fm per load balancer (0 means no load balancer)'},
         {'name': 'kernel_disable_guard', 'default': False, 'type': str2bool, 'const': True, 'nargs': '?',
          'help': 'Disables error handling in the kernel run script (abort on non-zero exitcode or output on stderr)'},
+        ORCHESTRATOR_PARAM,
         {'name': 'kernel_fifo_relative', 'default': False, 'type': str2bool, 'const': True,
          'nargs': '?', 'help': 'Create kernel fifo queues under the ./fifo dir'},
         {'name': 'gul_random_generator', 'default': 2, 'type': int,
@@ -790,6 +854,7 @@ class GenerateLosses(GenerateLossesDir):
         script_fp = os.path.join(os.path.abspath(model_run_fp), 'run_kernel.sh')
         ri_layers = self._get_num_ri_layers(self.settings, model_run_fp)
         model_runner_module, package_name = self._get_model_runner()
+        orchestrator = self._runner_orchestrator(model_runner_module, package_name, 'run')
         if self.kwargs.get("socket_server_ip"):
             os.environ['OASIS_SOCKET_SERVER_IP'] = self.kwargs['socket_server_ip']
         if self.kwargs.get("socket_server_port"):
@@ -849,8 +914,13 @@ class GenerateLosses(GenerateLossesDir):
                         disable_resource_report=self.disable_resource_report,
                         log_level=self.logger.getEffectiveLevel(),
                     )
+                    if orchestrator:
+                        run_args['orchestrator'] = True
                     model_runner_module.run(self.settings, **run_args)
                 except TypeError:
+                    # A runner given `orchestrator` takes it by name, so it is not an old runner: this TypeError is the run's own.
+                    if orchestrator:
+                        raise
                     warnings.warn(
                         f"{package_name}.supplier_model_runner doesn't accept new runner arguments, please add **kwargs to the run function signature")
                     run_args = dict(
