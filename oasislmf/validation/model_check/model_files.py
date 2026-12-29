@@ -8,7 +8,6 @@ __all__ = [
     'check_event_files',
     'check_aggregate_vulnerability',
     'read_lossfactor_amplification_ids',
-    'has_gulmc_model_data',
 ]
 
 import json
@@ -384,13 +383,6 @@ def _footprint_class(model_storage):
     return None
 
 
-def has_gulmc_model_data(model_storage):
-    """Whether the model data has a damage bin dictionary, footprint or vulnerability file in a format gulmc reads."""
-    gulmc_files = {'damage_bin_dict.bin', 'damage_bin_dict.csv', vulnerability_dataset, zvulnerability_filename, 'vulnerability.bin',
-                   'vulnerability.csv'}
-    return bool(gulmc_files & set(model_storage.listdir())) or _footprint_class(model_storage) is not None
-
-
 def _check_footprint_index(report, footprint):
     """Check the event index a binary footprint was opened with, which its ``get_event`` searches with ``np.searchsorted``."""
     if isinstance(footprint, FootprintBinZ):
@@ -424,7 +416,8 @@ def _mark_hit_bins(hit_bins, rows, intensity_bins):
     np.bitwise_or.at(hit_bins, (rows, intensity_bins >> 3), (0x80 >> (intensity_bins & 7)).astype(np.uint8))
 
 
-def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None, full_model=False):
+def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperils=None, dynamic=False, max_events=None, full_model=False,
+                   gulmc=True):
     """Read the footprint for each selected event and check its rows, as the run would read them.
 
     Only the rows of ``portfolio_areaperils`` are checked, as the run reads no others, unless ``full_model`` is set or no
@@ -437,7 +430,9 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         events file resolved.
         ``footprint.events``: no events file resolved, so contents are not checked (warning).
         ``footprint.sample``: only ``max_events`` evenly spaced events were checked (info).
-        ``footprint.load``: the footprint could not be opened or read (error).
+        ``footprint.load``: the footprint could not be opened (error).
+        ``footprint.event_read``: the footprint opened, but an event could not be read from it (error).
+        ``footprint.dynamic_engine``: the model data has a dynamic footprint but ``gulmc`` is off (error); nothing else is checked.
         ``footprint.dynamic_option``: the model data has a dynamic footprint but ``dynamic`` is off (error).
         ``footprint.areaperil_contiguous``: an areaperil's rows are split within an event (error).
         ``footprint.areaperil_zero``: events contain areaperil 0, which the kernels skip; only when every row is checked (warning).
@@ -459,6 +454,7 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
         dynamic (bool): whether the run sets ``dynamic_footprint``. Whether the footprint is dynamic is read from the model data.
         max_events (int, optional): check at most this many events.
         full_model (bool): check the rows of every areaperil, not just ``portfolio_areaperils``.
+        gulmc (bool): whether the run uses gulmc, not modelpy and gulpy.
 
     Returns:
         FootprintSummary: intensity bin count, events checked, the areaperils and intensity bins the checked rows hit, and,
@@ -469,6 +465,10 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
     summary = FootprintSummary()
     footprint_class = _footprint_class(model_storage)
 
+    if footprint_class is FootprintParquetDynamic and not gulmc:
+        report.error('footprint.dynamic_engine', 'the model data has a dynamic footprint, which modelpy and gulpy cannot run (the run '
+                     'raises); use gulmc')
+        return summary
     if event_ids is None:
         report.warning('footprint.events', 'no events file resolved, footprint contents not checked')
         _check_index_without_events(report, model_storage, footprint_class)
@@ -544,7 +544,8 @@ def scan_footprint(report, model_storage, run_dir, event_ids, portfolio_areaperi
                     hit = (pr > 0) & (ib >= 1) & (ib <= nib) & (in_scope if scope is not None else np.isin(ap, portfolio_aps))
                     _mark_hit_bins(summary.areaperil_hit_bins, np.searchsorted(portfolio_aps, ap[hit]), ib[hit])
     except Exception as e:
-        report.error('footprint.load', f'{type(e).__name__}: {e}')
+        opened = summary.num_intensity_bins is not None
+        report.error('footprint.event_read' if opened else 'footprint.load', f'{type(e).__name__}: {e}')
         return summary
     finally:
         os.chdir(cwd)

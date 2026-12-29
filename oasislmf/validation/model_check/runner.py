@@ -11,9 +11,27 @@ import pandas as pd
 from ...pytools.getmodel.manager import get_conditional_vuln_ids
 from ...pytools.gulmc.aggregate import read_aggregate_vulnerability
 from .inputs import check_amplifications, check_items, check_items_against_model, check_keys, check_lookup_dicts, load_portfolio
-from .model_files import (check_aggregate_vulnerability, check_damage_bins, check_event_files, check_vulnerability, has_gulmc_model_data,
-                          load_vulnerability, read_lossfactor_amplification_ids, scan_footprint)
+from .model_files import (check_aggregate_vulnerability, check_damage_bins, check_event_files, check_vulnerability, load_vulnerability,
+                          read_lossfactor_amplification_ids, scan_footprint)
+from .report import ERROR, WARNING
 from .settings import check_settings, resolve_run_files
+
+# the model data errors that stop GenerateLossesDir building the gulmc, or modelpy and gulpy, structures. It builds them unless
+# model_custom_gulcalc is set, whichever binary the run then uses
+STRUCTURE_BUILD_CHECKS = frozenset([
+    'damage_bin_dict.exists',
+    'footprint.load',
+    'footprint.dynamic_engine',
+    'vulnerability.exists',
+    'vulnerability.format',
+    'vulnerability.idx_range',
+    'vulnerability.damage_bin_min',
+    'vulnerability.damage_bin_header',
+    'vulnerability.intensity_bin_min',
+    'aggregate_vulnerability.weights',
+    'aggregate_vulnerability.sub_ids',
+    'items.vulnerability_exists',
+])
 
 
 def _vulnerability_ids_to_load(items, model_storage):
@@ -62,15 +80,16 @@ def _intensity_bins_hit_by_function(items, footprint, model_storage, other_ids=(
     return hit_bins
 
 
-def _filter_items_by_peril(report, items, keys, peril_filter, input_dir, custom_gulcalc=None):
+def _filter_items_by_peril(report, items, keys, peril_filter, input_dir, custom_gulcalc=None, undeclared_gulcalc=None):
     """Keep the items a peril specific run computes: those on an areaperil of a keys row whose peril is in ``peril_filter``.
 
     gulmc applies the filter only when the keys are written as ``keys.csv`` or ``keys.bin`` (issue #2393), and the run
-    does not pass it to a custom gulcalc, so in those cases every item is kept.
+    does not pass it to a custom gulcalc, so in those cases every item is kept. With an undeclared one the filter is applied, as
+    the structure build still applies it.
 
     Reports:
-        ``items.peril_filter``: how many items the filter keeps (info), none of them (error), or that the run computes every
-        item regardless: with parquet keys (warning) or a custom gulcalc (info).
+        ``items.peril_filter``: how many items the filter keeps (info), none of them (error, or warning with an undeclared
+        gulcalc), or that the run computes every item regardless: with parquet keys (warning) or a custom gulcalc (info).
     """
     if items is None or not peril_filter:
         return items
@@ -86,17 +105,19 @@ def _filter_items_by_peril(report, items, keys, peril_filter, input_dir, custom_
     if keys is None or not {'PerilID', 'AreaPerilID'}.issubset(keys.columns):
         return items
     kept = np.isin(items['areaperil_id'], keys.loc[keys['PerilID'].isin(peril_filter), 'AreaPerilID'].to_numpy())
+    unless = f', unless {undeclared_gulcalc} runs a ground-up binary of its own, which is not passed the filter' if undeclared_gulcalc else ''
     if not kept.any():
-        report.error('items.peril_filter', f'peril_filter {peril_filter} keeps none of the {len(items)} items: every loss will be zero')
+        report.add(WARNING if undeclared_gulcalc else ERROR, 'items.peril_filter',
+                   f'peril_filter {peril_filter} keeps none of the {len(items)} items: every loss will be zero{unless}')
     else:
         report.info('items.peril_filter', f'peril_filter {peril_filter} keeps {int(kept.sum())} of {len(items)} items; '
-                    'the other items are not run, so they are not checked against the model data')
+                    f'the other items are not checked against the model data, as they are not run{unless}')
     return items[kept]
 
 
 def run_model_check(report, run_dir, model_storage, analysis_settings, model_settings, merged_settings,
                     lookup_config_json=None, dynamic_footprint=False, max_events=None, full_model=False, check_portfolio=True,
-                    peril_filter=None, custom_gulcalc=None, supplier_model_runner=None):
+                    peril_filter=None, custom_gulcalc=None, undeclared_gulcalc=None, gulmc=True):
     """Check that the model data, settings and generated inputs in ``run_dir`` form a runnable analysis.
 
     ``run_dir`` must be laid out like a loss run: oasis files in ``input/`` and the model data linked in ``static/``.
@@ -114,11 +135,14 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
         full_model (bool): check every vulnerability function and footprint row, not just those the portfolio uses.
         check_portfolio (bool): whether ``input/`` holds generated oasis files to check.
         peril_filter (list, optional): the ``peril_filter`` option of the run; the analysis settings' one takes precedence.
-        custom_gulcalc (str, optional): the custom ground-up binary the run uses instead of gulmc, which reads its own model
-            data, so the footprint, vulnerability and damage bin files are not checked.
-        supplier_model_runner (str, optional): the model's ``supplier_model_runner.py``, when no setting names a custom binary.
-            It may run gulmc or a binary of its own, so the footprint, vulnerability and damage bin files are checked, with
-            errors reported as warnings. If the model data has none of them, it is taken to run a binary of its own.
+        custom_gulcalc (str, optional): the run's ``model_custom_gulcalc``. The binary reads its own model data and the run opens
+            no other, so the footprint, vulnerability and damage bin files are not checked.
+        undeclared_gulcalc (str, optional): what may run a ground-up binary of the model's own although ``model_custom_gulcalc``
+            is not set: a ``<supplier>_<model>_gulcalc`` on PATH or a ``supplier_model_runner.py``. The run still builds the
+            gulmc, or modelpy and gulpy, structures first, so the errors that stop that (``STRUCTURE_BUILD_CHECKS``) stay
+            errors. The other errors in the footprint, vulnerability and damage bin files are reported as warnings, as only
+            gulmc, or modelpy and gulpy, would compute losses from them.
+        gulmc (bool): whether the run uses gulmc, not modelpy and gulpy, when it does not use a custom ground-up binary.
 
     Returns:
         CheckReport: ``report``.
@@ -130,21 +154,25 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
 
     check_settings(report, analysis_settings, model_settings, merged_settings, peril_filter)
     run_files = resolve_run_files(report, merged_settings, run_dir, model_storage)
-    if supplier_model_runner and not custom_gulcalc and not has_gulmc_model_data(model_storage):
-        # a runner that wraps gulmc needs these files
-        custom_gulcalc, supplier_model_runner = f'run by {supplier_model_runner}', None
+    engine = 'gulmc' if gulmc else 'modelpy and gulpy'
+    model_data_errors = nullcontext()
     if custom_gulcalc:
         report.info('model.custom_gulcalc', f'the run uses the custom ground-up binary {custom_gulcalc}, which reads its own model data; '
                     'footprint, vulnerability and damage bin files are not checked')
-    elif supplier_model_runner:
-        report.info('model.custom_gulcalc', f'{supplier_model_runner} can run a ground-up binary of its own, which reads its own model '
-                    'data; footprint, vulnerability and damage bin errors are reported as warnings')
+    elif undeclared_gulcalc:
+        report.info('model.custom_gulcalc', f'model_custom_gulcalc is not set, so although {undeclared_gulcalc} may run a ground-up binary '
+                    f'of its own, the run first builds the {engine} structures from the footprint, vulnerability and damage bin files; '
+                    'errors that stop that are reported as errors, any others in those files as warnings')
+        model_data_errors = report.errors_as_warnings(
+            f'an error if the losses are computed by {engine}', keep=STRUCTURE_BUILD_CHECKS,
+            keep_reason='this stops the run before any ground-up binary starts; if the model runs its own, set model_custom_gulcalc to it')
 
     portfolio = {'items': None, 'coverages': None}
     if check_portfolio:
         portfolio = load_portfolio(report, input_dir)
         check_keys(report, portfolio['keys'], portfolio['keys_errors'], merged_settings)
-    items = _filter_items_by_peril(report, portfolio['items'], portfolio.get('keys'), peril_filter, input_dir, custom_gulcalc)
+    items = _filter_items_by_peril(report, portfolio['items'], portfolio.get('keys'), peril_filter, input_dir, custom_gulcalc,
+                                   undeclared_gulcalc)
 
     event_ids = check_event_files(report, run_files)
     amp_ids = read_lossfactor_amplification_ids(static_dir)
@@ -155,13 +183,11 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
         check_lookup_dicts(report, lookup_config_json, None, {}, amp_ids, model_settings=merged_settings)
         return report
 
-    model_data_errors = (report.errors_as_warnings(f'an error if {supplier_model_runner} runs gulmc') if supplier_model_runner
-                         else nullcontext())
     with model_data_errors:
         damage_bins = check_damage_bins(report, model_storage)
         footprint = scan_footprint(report, model_storage, run_dir, event_ids,
                                    portfolio_areaperils=None if items is None else np.unique(items['areaperil_id']),
-                                   dynamic=dynamic_footprint, max_events=max_events, full_model=full_model)
+                                   dynamic=dynamic_footprint, max_events=max_events, full_model=full_model, gulmc=gulmc)
 
         vuln = load_vulnerability(report, model_storage, None if full_model else _vulnerability_ids_to_load(items, model_storage))
         agg_map = {}
@@ -171,10 +197,12 @@ def run_model_check(report, run_dir, model_storage, analysis_settings, model_set
                                                                  other_ids=vuln.available_ids if full_model else ())
             check_vulnerability(report, vuln, damage_bins, footprint.num_intensity_bins, zero_bin_is_point=zero_bin_is_point,
                                 hit_intensity_bins=hit_intensity_bins, sampled=footprint.sampled)
-            agg_map = check_aggregate_vulnerability(report, model_storage, vuln.available_ids,
-                                                    None if items is None else np.unique(items['vulnerability_id']))
+            if gulmc:
+                agg_map = check_aggregate_vulnerability(report, model_storage, vuln.available_ids,
+                                                        None if items is None else np.unique(items['vulnerability_id']))
 
-        cond_ids = get_conditional_vuln_ids(model_storage)
+        # modelpy and gulpy read neither aggregate nor conditional vulnerabilities, so items on one are missing from the vulnerability file
+        cond_ids = get_conditional_vuln_ids(model_storage) if gulmc else ()
         if check_portfolio:
             check_items_against_model(report, items, portfolio['coverages'], vuln, agg_map, footprint, cond_ids)
     check_lookup_dicts(report, lookup_config_json, None if vuln is None else vuln.available_ids, agg_map, amp_ids, cond_ids,

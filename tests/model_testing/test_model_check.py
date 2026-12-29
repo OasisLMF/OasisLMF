@@ -16,12 +16,17 @@ from oasislmf.cli.root import RootCmd
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 from oasislmf.pytools.converters.data import TOOL_INFO
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
+from oasislmf.computation.generate.losses import GenerateLossesDir
 from oasislmf.computation.run.check import CheckModel
 from oasislmf.lookup.builtin import write_sorted_lookup
 from oasislmf.pytools.common.input_files import KEYS_DTYPE
-from oasislmf.pytools.common.data import damagebin_dtype, items_dtype, occurrence_dtype, oasis_float, vulnerability_dtype
+from oasislmf.pytools.common.data import (correlations_dtype, damagebin_dtype, items_dtype, occurrence_dtype, oasis_float,
+                                          vulnerability_dtype)
 from oasislmf.pytools.getmodel.common import Event_dtype, EventIndexBin_dtype, EventIndexBinZ_dtype, FootprintHeader
 from oasislmf.pytools.getmodel.manager import VulnerabilityIndex_dtype
+from oasislmf.pytools.getmodel.structure import create_getmodel_structure
+from oasislmf.pytools.gul.structure import create_gulpy_structure
+from oasislmf.pytools.gulmc.structure import create_gulmc_structure
 from oasislmf.utils.exceptions import OasisException
 from oasislmf.validation.model_check import CheckReport, run_model_check
 from oasislmf.validation.model_check.model_files import load_vulnerability, scan_footprint
@@ -1217,51 +1222,193 @@ def test_supported_peril_groups_cover_their_perils(tmp_path, supported, errors):
     assert ('keys.supported_perils' in checks(report, 'WARNING')) == bool(errors)
 
 
-@pytest.mark.parametrize('gulcalc', [{'custom_gulcalc': 'supplier_model_gulcalc'},
-                                     {'supplier_model_runner': 'model/supplier_model_runner.py'}], ids=['custom_gulcalc', 'supplier_model_runner'])
-def test_custom_gulcalc_model_data_is_not_checked(tmp_path, gulcalc):
-    """A supplier_model_runner.py with no footprint, vulnerability or damage bin file to run gulmc on runs a binary of its own."""
-    model = default_model()
-    model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None, 'static/vulnerability.bin': None,
-                          'static/damage_bin_dict.bin': None}
-    report = run_check(tmp_path, model, **gulcalc)
+NO_MODEL_FILES = {'static/footprint.bin': None, 'static/footprint.idx': None, 'static/vulnerability.bin': None,
+                  'static/damage_bin_dict.bin': None}
+
+
+def test_custom_gulcalc_model_data_is_not_checked(tmp_path):
+    model = {**default_model(), 'raw_files': NO_MODEL_FILES}
+    report = run_check(tmp_path, model, custom_gulcalc='supplier_model_gulcalc')
     assert not report.errors and not report.warnings, report.format()
     assert 'model.custom_gulcalc' in checks(report, 'INFO')
 
 
-@pytest.mark.parametrize('runner', [True, False])
-def test_check_model_takes_a_supplier_model_runner_to_choose_the_gulcalc(tmp_path, runner):
-    """A supplier_model_runner.py can pass its own gulcalc to the run, under a name no setting gives (PiWindComplexModel)."""
+def write_loss_run_inputs(root, model):
+    """The rest of the generated files the loss run reads from ``input/``, for the items of ``model``."""
+    correlations = np.zeros(len(model['items']), dtype=correlations_dtype)
+    correlations['item_id'] = [item[0] for item in model['items']]
+    correlations.tofile(root / 'input' / 'correlations.bin')
+    pd.DataFrame([{'loc_id': 1, 'loc_idx': 0, 'item_id': item[0], 'coverage_id': item[1], 'coverage_type_id': 1, 'peril_id': 'WTC',
+                   'building_id': 1, 'agg_id': item[0], 'tiv': 100.} for item in model['items']]).to_csv(
+        root / 'input' / 'gul_summary_map.csv', index=False)
+    (root / 'input' / 'location.csv').write_text(MIN_LOC)
+
+
+@pytest.mark.parametrize('gulmc', [True, False], ids=['gulmc', 'gulpy'])
+@pytest.mark.parametrize('model_files', [True, False], ids=['model_files', 'no_model_files'])
+@pytest.mark.parametrize('gulcalc', [None, 'test_test_gulcalc', 'supplier_model_runner.py', 'model_custom_gulcalc'])
+def test_check_agrees_with_the_loss_run_on_opening_the_model_data(tmp_path, monkeypatch, gulcalc, model_files, gulmc):
+    """The loss run opens the model data unless model_custom_gulcalc is set, even if it then runs a binary of the model's own."""
     model = default_model()
-    model['raw_files'] = {'static/footprint.bin': None, 'static/footprint.idx': None}
+    if not model_files:
+        model['raw_files'] = NO_MODEL_FILES
     write_run_dir(tmp_path, model)
+    write_loss_run_inputs(tmp_path, model)
     analysis_fp, model_fp = write_settings(tmp_path)
+    options = {'model_data_dir': str(tmp_path / 'static'), 'analysis_settings_json': analysis_fp, 'model_settings_json': model_fp, 'gulmc': gulmc}
     package_dir = tmp_path / 'model_execution_worker'
     package_dir.mkdir()
-    if runner:
-        (package_dir / 'supplier_model_runner.py').write_text('')
-    step = CheckModel(model_data_dir=str(tmp_path / 'static'), check_inputs_dir=str(tmp_path / 'input'), analysis_settings_json=analysis_fp,
-                      model_settings_json=model_fp, model_package_dir=str(package_dir))
-    if not runner:
-        with pytest.raises(OasisException, match='errors'):
-            step.run()
-        return
-    report = step.run()
-    custom = [f for f in report.findings if f.check == 'model.custom_gulcalc']
-    assert len(custom) == 1 and custom[0].level == 'INFO' and 'supplier_model_runner.py' in custom[0].message, report.format()
-    # the runner may run gulmc, so the footprint is still checked, with its errors as warnings
-    footprint_load = next(f for f in report.findings if f.check == 'footprint.load')
-    assert footprint_load.level == 'WARNING' and 'supplier_model_runner.py runs gulmc' in footprint_load.message
+    if gulcalc == 'supplier_model_runner.py':
+        (package_dir / gulcalc).write_text('')
+        options['model_package_dir'] = str(package_dir)
+    elif gulcalc:
+        binary = package_dir / ('test_test_gulcalc' if gulcalc == 'test_test_gulcalc' else 'other_gulcalc')
+        binary.write_text('#!/bin/sh\n')
+        binary.chmod(0o755)
+        monkeypatch.setenv('PATH', str(package_dir), prepend=os.pathsep)
+        if gulcalc == 'model_custom_gulcalc':
+            options['model_custom_gulcalc'] = 'other_gulcalc'
+
+    check = CheckModel(**options, check_inputs_dir=str(tmp_path / 'input'), check_report_json=str(tmp_path / 'report.json'))
+    losses = GenerateLossesDir(**options, oasis_files_dir=str(tmp_path / 'input'), model_run_dir=str(tmp_path / 'run'), check_oed=False)
+    if model_files or gulcalc == 'model_custom_gulcalc':
+        check.run()
+        losses.run()
+    else:
+        with pytest.raises(OasisException, match='3 errors'):
+            check.run()
+        with pytest.raises(Exception, match='no valid footprint found|damage_bin_dict file not found'):
+            losses.run()
+
+    findings = json.loads((tmp_path / 'report.json').read_text())['findings']
+    errors = [f for f in findings if f['level'] == 'ERROR']
+    assert all(('set model_custom_gulcalc to it' in f['message']) == bool(gulcalc) for f in errors)
+    custom = [f['message'] for f in findings if f['check'] == 'model.custom_gulcalc']
+    assert len(custom) == bool(gulcalc)
+    if gulcalc and gulcalc != 'model_custom_gulcalc':
+        assert gulcalc in custom[0] and 'model_custom_gulcalc is not set' in custom[0]
 
 
-def test_supplier_model_runner_model_data_errors_are_warnings(tmp_path):
+def model_with(raw_files=None, **changes):
+    return {**default_model(), **changes, 'raw_files': raw_files or {}}
+
+
+def items_on_vulnerability(vulnerability_id):
+    return [(1, 1, 10, 1, 1), (2, 2, 20, vulnerability_id, 2)]
+
+
+def vulnerability_with_row(*row):
+    return default_model()['vulnerability'] + [row]
+
+
+# model, the errors that stop the gulmc structure build, the errors that stop the modelpy and gulpy ones, and the problems that stop
+# neither build, so are warnings
+STRUCTURE_BUILDS = {
+    'no_damage_bins': (model_with(damage_bins=None), {'damage_bin_dict.exists'}, {'damage_bin_dict.exists'}, set()),
+    'empty_footprint': (model_with({'static/footprint.bin': b''}), {'footprint.load'}, {'footprint.load'}, set()),
+    'no_vulnerability': (model_with({'static/vulnerability.bin': None}), {'vulnerability.exists'}, {'vulnerability.exists'}, set()),
+    'vulnerability_part_row': (model_with({'static/vulnerability.bin': b'abc'}, append_files=('static/vulnerability.bin',)),
+                               {'vulnerability.format'}, {'vulnerability.format'}, set()),
+    'vulnerability_idx_past_end': (
+        model_with({'static/vulnerability.idx': np.array([(1, 4 + 12 * 3, 24, 0)], VulnerabilityIndex_dtype).tobytes()}, vulnerability_format='idx'),
+        {'vulnerability.idx_range'}, {'vulnerability.idx_range'}, set()),
+    'damage_bin_0': (model_with(vulnerability=vulnerability_with_row(1, 1, 0, .1)),
+                     {'vulnerability.damage_bin_min'}, {'vulnerability.damage_bin_min'}, {'vulnerability.probability_sum'}),
+    'damage_bin_above_header': (model_with(vulnerability=vulnerability_with_row(1, 1, 4, .1)),
+                                {'vulnerability.damage_bin_header'}, {'vulnerability.damage_bin_header'}, {'vulnerability.damage_bin_dict'}),
+    'intensity_bin_0': (model_with(vulnerability=vulnerability_with_row(1, 0, 1, .1)),
+                        {'vulnerability.intensity_bin_min'}, {'vulnerability.intensity_bin_min'}, {'vulnerability.probability_sum'}),
+    'item_vulnerability_missing': (model_with(items=items_on_vulnerability(99)),
+                                   {'items.vulnerability_exists'}, {'items.vulnerability_exists'}, set()),
+    'placeholder_item_parquet': (model_with(items=items_on_vulnerability(-1), vulnerability_format='parquet'),
+                                 {'items.vulnerability_exists'}, {'items.vulnerability_exists'}, set()),
+    'aggregate_without_weights': (model_with(aggregate_vulnerability=[(5, 1)]), {'aggregate_vulnerability.weights'}, set(), set()),
+    'aggregate_sub_id_missing': (model_with(aggregate_vulnerability=[(5, 7)], weights=[(20, 7, 1)], items=items_on_vulnerability(5)),
+                                 {'aggregate_vulnerability.sub_ids'}, {'items.vulnerability_exists'}, set()),
+    'aggregate': (model_with(aggregate_vulnerability=[(5, 1)], weights=[(20, 1, 1)], items=items_on_vulnerability(5)),
+                  set(), {'items.vulnerability_exists'}, set()),
+    'conditional_vulnerability': (
+        model_with({'static/conditional_vulnerability.csv': b'vulnerability_id,source_damage_bin,damage_bin,probability\n99,1,1,1\n'},
+                   items=items_on_vulnerability(99)), set(), {'items.vulnerability_exists'}, set()),
+    'placeholder_item': (model_with(items=items_on_vulnerability(-1)), set(), set(), {'items.vulnerability_placeholder'}),
+    'damage_bins_out_of_order': (model_with(damage_bins=[default_model()['damage_bins'][i] for i in (0, 2, 1)]),
+                                 set(), set(), {'damage_bin_dict.contiguous'}),
+    'damage_bin_above_dict': (model_with(vulnerability=vulnerability_with_row(1, 1, 4, 1.5), num_damage_bins=4), set(), set(),
+                              {'vulnerability.damage_bin_dict', 'vulnerability.probability_range', 'vulnerability.probability_sum'}),
+    'footprint_rows': (model_with(footprint={1: [(10, 1, 1.)], 2: [(10, 2, .6), (20, 5, 1.), (10, 1, .3)]}), set(), set(),
+                       {'footprint.areaperil_contiguous', 'footprint.intensity_range', 'footprint.probability_sum'}),
+    'footprint_event_part_row': (model_with(
+        {'static/footprint.idx': np.array([(3, FootprintHeader.itemsize, 5)], EventIndexBin_dtype).tobytes()},
+        append_files=('static/footprint.idx',), events_p=[1, 2, 3]), set(), set(), {'footprint.event_read'}),
+}
+
+
+@pytest.mark.parametrize('gulmc', [True, False], ids=['gulmc', 'gulpy'])
+@pytest.mark.parametrize('case', STRUCTURE_BUILDS)
+def test_undeclared_gulcalc_errors_are_those_that_stop_the_structure_build(tmp_path, case, gulmc):
+    model, gulmc_errors, gulpy_errors, warnings = STRUCTURE_BUILDS[case]
+    errors = gulmc_errors if gulmc else gulpy_errors
+    write_run_dir(tmp_path, model)
+    write_loss_run_inputs(tmp_path, model)
+    report = check_written_run_dir(tmp_path, undeclared_gulcalc='test_test_gulcalc', gulmc=gulmc)
+    assert checks(report, 'ERROR') == errors and warnings <= checks(report, 'WARNING'), report.format()
+
+    def build_structures():
+        if gulmc:
+            create_gulmc_structure(str(tmp_path), set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+        else:
+            create_getmodel_structure(str(tmp_path), set(), [])
+            create_gulpy_structure(str(tmp_path), set(), [])
+
+    if errors:
+        with pytest.raises(Exception):
+            build_structures()
+    else:
+        build_structures()
+
+
+def test_dynamic_footprint_is_an_error_with_gulmc_off(tmp_path):
+    """modelpy refuses it while building its structures, before opening the footprint (test_dynamic_footprint_sparse.py)."""
+    report = CheckReport()
+    scan_footprint(report, write_dynamic_footprint(tmp_path), str(tmp_path), [1, 2], dynamic=True, gulmc=False)
+    assert checks(report) == {'footprint.dynamic_engine'}, report.format()
+
+
+def test_undeclared_gulcalc_model_data_errors_are_warnings(tmp_path):
     model = default_model()
     model['vulnerability'] = model['vulnerability'] + [(1, 2, 3, .5)]  # probabilities sum to 1.5
-    model['items'] = model['items'] + [(3, 3, 20, 9, 3)]  # coverage 3 does not exist, vulnerability 9 does not exist
-    model['keys'] = model['keys'] + [(3, 'WTC', 1, 20, 9)]
-    report = run_check(tmp_path, model, supplier_model_runner='model/supplier_model_runner.py')
+    model['items'] = model['items'] + [(3, 3, 20, 1, 3)]  # coverage 3 does not exist
+    model['keys'] = model['keys'] + [(3, 'WTC', 1, 20, 1)]
+    report = run_check(tmp_path, model, undeclared_gulcalc='model/supplier_model_runner.py')
     assert checks(report, 'ERROR') == {'items.coverage_range'}, report.format()
-    assert {'vulnerability.duplicates', 'vulnerability.probability_sum', 'items.vulnerability_exists'} <= checks(report, 'WARNING')
+    found = {f.check: f.message for f in report.warnings}
+    for check in ('vulnerability.duplicates', 'vulnerability.probability_sum'):
+        assert found[check].endswith('an error if the losses are computed by gulmc')
+
+
+@pytest.mark.parametrize('peril, level', [('WTC', 'INFO'), ('ORF', 'WARNING')], ids=['keeps_some_items', 'keeps_no_item'])
+def test_peril_filter_with_undeclared_gulcalc(tmp_path, peril, level):
+    """The structure build applies the filter, so item 3's missing vulnerability does not stop it, but a custom binary is not passed it."""
+    model = default_model()
+    model['items'] = model['items'] + [(3, 1, 30, 9, 3)]
+    model['keys'] = model['keys'] + [(3, 'WSS', 1, 30, 9)]
+    model_settings = {**MODEL_SETTINGS, 'lookup_settings': {'supported_perils': [{'id': p, 'desc': p} for p in ('WTC', 'WSS', 'ORF')]}}
+    report = run_check(tmp_path, model, model_settings=model_settings, peril_filter=[peril], undeclared_gulcalc='test_test_gulcalc')
+    assert not report.errors, report.format()
+    finding = next(f for f in report.findings if f.check == 'items.peril_filter')
+    assert finding.level == level and 'unless test_test_gulcalc runs a ground-up binary of its own' in finding.message
+    write_loss_run_inputs(tmp_path, model)
+    create_gulmc_structure(str(tmp_path), set(), [peril], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')
+
+
+def test_custom_gulcalc_not_on_path_is_the_only_error(tmp_path):
+    write_run_dir(tmp_path, {**default_model(), 'raw_files': NO_MODEL_FILES})
+    analysis_fp, model_fp = write_settings(tmp_path)
+    with pytest.raises(OasisException):
+        CheckModel(model_data_dir=str(tmp_path / 'static'), check_inputs_dir=str(tmp_path / 'input'), analysis_settings_json=analysis_fp,
+                   model_settings_json=model_fp, model_custom_gulcalc='not_a_real_gulcalc', check_report_json=str(tmp_path / 'report.json')).run()
+    findings = json.loads((tmp_path / 'report.json').read_text())['findings']
+    assert [f['check'] for f in findings if f['level'] == 'ERROR'] == ['model.custom_gulcalc']
 
 
 def test_event_occurrence_pair_and_peril_filter(tmp_path):

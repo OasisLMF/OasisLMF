@@ -51,6 +51,8 @@ class CheckModel(ComputationStep):
          'help': 'The run sets dynamic_footprint, which a dynamic footprint in the model data needs (intensity bins are computed at run time)'},
         {'name': 'peril_filter', 'default': [], 'nargs': '+',
          'help': 'The run is peril specific: check only the items it computes (the analysis settings peril_filter takes precedence)'},
+        {'name': 'gulmc', 'type': str2bool, 'const': True, 'nargs': '?', 'default': True,
+         'help': 'Whether the run uses gulmc. False checks the model data as modelpy and gulpy read it'},
         {'name': 'check_warnings_as_errors', 'type': str2bool, 'const': True, 'nargs': '?', 'default': False,
          'help': 'Fail on WARNING level findings as well as ERROR'},
     ]
@@ -119,19 +121,30 @@ class CheckModel(ComputationStep):
             return False
 
     def _custom_gulcalc(self, report):
-        """The custom ground-up binary the loss run would use, as GenerateLosses resolves it, or None for gulmc."""
-        try:
-            return resolve_custom_gulcalc_cmd(self.model_custom_gulcalc, self.settings)
-        except OasisException as e:
-            report.error('model.custom_gulcalc', str(e))
-            return None
+        """``model_custom_gulcalc``, the only setting with which GenerateLossesDir does not open the model data, or None.
 
-    def _supplier_model_runner(self):
-        """The ``supplier_model_runner.py`` in ``model_package_dir``, or None.
-
-        As in GenerateFiles, it can pass the run a binary of its own under a name no setting gives (PiWindComplexModel,
-        ComplexModelAPI), but many wrap the standard pipeline and run gulmc.
+        Reports:
+            ``model.custom_gulcalc``: the binary is not on PATH (error).
         """
+        if self.model_custom_gulcalc:
+            try:
+                resolve_custom_gulcalc_cmd(self.model_custom_gulcalc, self.settings)
+            except OasisException as e:
+                report.error('model.custom_gulcalc', str(e))
+        return self.model_custom_gulcalc
+
+    def _undeclared_gulcalc(self):
+        """What may run a ground-up binary of the model's own although ``model_custom_gulcalc`` is not set, or None.
+
+        Either ``<supplier>_<model>_gulcalc``, which the run picks up from PATH, or the ``supplier_model_runner.py`` in
+        ``model_package_dir``. As in GenerateFiles, that can pass the run a binary under a name no setting gives
+        (PiWindComplexModel, ComplexModelAPI), but many wrap the standard pipeline and run gulmc.
+        """
+        if self.model_custom_gulcalc:
+            return None
+        inferred_gulcalc = resolve_custom_gulcalc_cmd(None, self.settings)
+        if inferred_gulcalc:
+            return f'{inferred_gulcalc} (on PATH)'
         supplier_runner = os.path.join(self.model_package_dir, 'supplier_model_runner.py') if self.model_package_dir else None
         return supplier_runner if supplier_runner and os.path.isfile(supplier_runner) else None
 
@@ -156,7 +169,7 @@ class CheckModel(ComputationStep):
                             lookup_config_json=self.lookup_config_json, dynamic_footprint=self.dynamic_footprint,
                             max_events=self.check_max_events, full_model=self.full_model_check, check_portfolio=inputs_generated,
                             peril_filter=self.peril_filter, custom_gulcalc=self._custom_gulcalc(report),
-                            supplier_model_runner=self._supplier_model_runner())
+                            undeclared_gulcalc=self._undeclared_gulcalc(), gulmc=self.gulmc)
         finally:
             if not self.check_dir:
                 shutil.rmtree(run_dir, ignore_errors=True)

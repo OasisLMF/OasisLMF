@@ -20,8 +20,9 @@ except ImportError:
     gpd = None
 
 from ...lookup.builtin import Lookup, load_sorted_lookup
-from ...pytools.common.data import areaperil_int, vulnerability_dtype
+from ...pytools.common.data import areaperil_int, null_index, vulnerability_dtype
 from ...pytools.common.input_files import KEYS_DTYPE, read_amplifications, read_coverages
+from ...pytools.getmodel.vulnerability import vulnerability_dataset
 from ...pytools.gulmc.items import read_items
 from ...utils.status import OASIS_KEYS_STATUS
 from .report import INFO, WARNING
@@ -165,7 +166,11 @@ def check_items_against_model(report, items, coverages, vuln, agg_map, footprint
     """Check items against the vulnerability and footprint data gulmc reads.
 
     Reports:
-        ``items.vulnerability_exists``: item vulnerability ids in no vulnerability, aggregate or conditional file (error).
+        ``items.vulnerability_exists``: item vulnerability ids in no vulnerability, aggregate or conditional file, so the run raises
+        (error).
+        ``items.vulnerability_placeholder``: items with vulnerability id -1, which generation gives the items of a model with a
+        ground-up binary of its own. ``get_vulns`` also marks a function it did not find with -1, so unless the vulnerability file is
+        parquet the run does not raise, and gives them an empty function (error).
         ``items.hit_by_events``: items whose areaperil no checked event hits; error if none are hit, warning otherwise.
 
     Args:
@@ -183,8 +188,14 @@ def check_items_against_model(report, items, coverages, vuln, agg_map, footprint
     if vuln is not None:
         item_vulns = np.unique(items['vulnerability_id'])
         known = np.union1d(np.union1d(vuln.available_ids, np.array(sorted(agg_map), dtype=vulnerability_dtype['vulnerability_id'])), cond_ids)
+        missing = np.setdiff1d(item_vulns, known)
+        placeholder = (missing == null_index) & (vuln.source != vulnerability_dataset)
         report.missing('items.vulnerability_exists', f'item vulnerability ids missing from {vuln.source} (the run raises)',
-                       np.setdiff1d(item_vulns, known).tolist())
+                       missing[~placeholder].tolist())
+        if placeholder.any():
+            report.error('items.vulnerability_placeholder', f'items have vulnerability_id {null_index}, the placeholder for a model with its '
+                         'own ground-up binary, which gulmc and gulpy run with an empty vulnerability function',
+                         count=int((items['vulnerability_id'] == null_index).sum()))
 
     if footprint is not None and footprint.hit_areaperils is not None and footprint.events_checked:
         not_hit = ~np.isin(items['areaperil_id'], footprint.hit_areaperils)

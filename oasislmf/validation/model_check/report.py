@@ -69,8 +69,13 @@ class CheckReport:
         self.passed.append(check)
 
     @contextmanager
-    def errors_as_warnings(self, reason):
+    def errors_as_warnings(self, reason, keep=(), keep_reason=''):
         """Record the ERROR findings added inside the ``with`` block as WARNING, with ``reason`` appended to their message.
+
+        Args:
+            reason (str): when the finding would be an error.
+            keep (container): checks whose findings stay ERROR.
+            keep_reason (str): why, appended to the message of those instead of ``reason``.
 
         Yields:
             CheckReport: this report.
@@ -81,8 +86,9 @@ class CheckReport:
         finally:
             for finding in self.findings[start:]:
                 if finding.level == ERROR:
-                    finding.level = WARNING
-                    finding.message = f'{finding.message}; {reason}'
+                    kept = finding.check in keep
+                    finding.level = ERROR if kept else WARNING
+                    finding.message = f'{finding.message}; {keep_reason if kept else reason}'
 
     def missing(self, check, message, missing_values, level=ERROR):
         """Record a finding if ``missing_values`` is non-empty, else mark ``check`` as passed."""
