@@ -11,8 +11,8 @@ from ..utils.defaults import RUN_ANALYSIS_SETTINGS_FP
 from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
-from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs,
-                   create_bash_analysis, create_bash_outputs, genbash, has_platform_progress)
+from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
+                   create_bash_outputs, genbash, has_platform_progress)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
 
