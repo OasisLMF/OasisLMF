@@ -52,7 +52,8 @@ from ...utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_STD_SHUFFLE, KERNEL_N_FM
                                KERNEL_ALLOC_GUL_MAX, KERNEL_ALLOC_IL_DEFAULT,
                                KERNEL_ALLOC_RI_DEFAULT,
                                KERNEL_MEAN_SAMPLE_IDX, KERNEL_NUM_PROCESSES,
-                               KERNEL_STD_DEV_SAMPLE_IDX, KERNEL_TIV_SAMPLE_IDX)
+                               KERNEL_STD_DEV_SAMPLE_IDX, KERNEL_TIV_SAMPLE_IDX,
+                               run_analysis_settings_fp)
 from ...utils.exceptions import OasisException
 from ...utils.inputs import str2bool
 from ...utils.path import setcwd
@@ -714,14 +715,14 @@ class GenerateLosses(GenerateLossesDir):
 
     The script creates a time-stamped folder in the model run directory and
     sets that as the new model run directory, copies the analysis settings
-    JSON file into the run directory and creates the following folder
+    JSON file into its ``input`` subfolder and creates the following folder
     structure
     ::
 
-        |-- analysis_settings.json
         |-- fifo
         |-- input
             |-- RI_1
+            |-- analysis_settings.json
         |-- output
         |-- ri_layers.json
         |-- run_kernel.sh
@@ -1286,9 +1287,7 @@ class GenerateLossesDummyModel(GenerateDummyOasisFiles):
                 Path(directory).mkdir(parents=True, exist_ok=True)
 
         # Write new analysis_settings.json to target directory
-        analysis_settings_fp = os.path.join(
-            self.target_dir, 'input', 'analysis_settings.json'
-        )
+        analysis_settings_fp = run_analysis_settings_fp(self.target_dir)
         with open(analysis_settings_fp, 'w') as f:
             json.dump(self.settings, f, indent=4, ensure_ascii=False)
 

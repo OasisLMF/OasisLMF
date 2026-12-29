@@ -112,6 +112,15 @@ SUMMARY_TOP_LEVEL_COLS = ['layer_id', SOURCE_IDX['acc'], 'PolNumber']
 STATIC_DATA_FP = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)), '_data')
 
 
+def run_analysis_settings_fp(run_dir):
+    """Where a model run directory keeps its copy of the analysis settings.
+
+    This is the user's file as given, copied in by ``prepare_run_directory``.
+    ``output/analysis_settings.json`` is the processed copy.
+    """
+    return os.path.join(run_dir, 'input', 'analysis_settings.json')
+
+
 # Default profiles that describe the financial terms in the OED acc. and loc.
 # (exposure) files, as well as how aggregation of FM input items is performed
 # in the different OED FM levels

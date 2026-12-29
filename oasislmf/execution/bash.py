@@ -69,8 +69,8 @@ from ..utils.defaults import (EVE_DEFAULT_SHUFFLE, EVE_FISHER_YATES,
                               KERNEL_N_FM_PER_LB, KERNEL_N_GUL_PER_LB,
                               KERNEL_ALLOC_GUL_DEFAULT,
                               KERNEL_ALLOC_IL_DEFAULT, KERNEL_ALLOC_RI_DEFAULT,
-                              SERVER_DEFAULT_IP, SERVER_DEFAULT_PORT)
-from ..utils.data import run_analysis_settings_fp
+                              SERVER_DEFAULT_IP, SERVER_DEFAULT_PORT,
+                              run_analysis_settings_fp)
 from ..utils.exceptions import OasisException
 from ..pytools.getmodel.common import SECTION_MERGE_DEFAULT
 from ..utils.ping import platform_progress_configured
