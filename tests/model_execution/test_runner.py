@@ -10,6 +10,7 @@ from oasislmf.utils.path import setcwd
 from oasislmf.execution import runner
 from oasislmf.execution.resource_monitor import ResourceMonitor
 from oasislmf.execution.bash import bash_params, get_complex_model_cmd
+from oasislmf.execution.bin import prepare_run_directory
 from oasislmf.execution.runner import rerun
 from oasislmf.utils.exceptions import OasisException
 
@@ -267,6 +268,28 @@ class TestCustomGulcalcCommand(TestCase):
         with TemporaryDirectory() as run_dir, setcwd(run_dir):
             self.assertIn(f"-a {os.path.join(os.getcwd(), 'input', 'analysis_settings.json')} ",
                           get_cmd(**self._args('')))
+
+    def test_settings_path_exists_in_a_prepared_run_directory(self):
+        """``-a`` must name the user's settings as prepare_run_directory copies them into the run directory.
+
+        See https://github.com/OasisLMF/OasisLMF/issues/2394.
+        """
+        settings = '{"model_settings": {"event_set": "p"}}'
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, TemporaryDirectory() as oasis_src_fp, \
+                TemporaryDirectory() as model_data_fp, TemporaryDirectory() as settings_dir:
+            analysis_settings_fp = os.path.join(settings_dir, 'my_settings.json')
+            with open(analysis_settings_fp, 'w') as f:
+                f.write(settings)
+            prepare_run_directory(run_dir, oasis_src_fp, model_data_fp, analysis_settings_fp)
+
+            with setcwd(run_dir):
+                args = get_cmd(**self._args('')).split()
+            settings_arg = args[args.index('-a') + 1]
+            self.assertTrue(os.path.isfile(settings_arg), f'{settings_arg} does not exist')
+            with open(settings_arg) as f:
+                self.assertEqual(f.read(), settings)
 
     def test_run_command(self):
         proc = mock.Mock(pid=1, returncode=0)
