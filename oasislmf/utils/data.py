@@ -998,16 +998,20 @@ def validate_vuln_csv_contents(file_path):
         return False
 
 
-def validate_vulnerability_replacements(analysis_settings_json):
+def validate_vulnerability_replacements(analysis_settings_json, run_dir=None):
     """Validate vulnerability replacements in analysis settings file.
     If vulnerability replacements are specified as a file path, check that the file exists.
     This way the user will be warned early if the vulnerability option selected is not valid.
 
+    A relative file path is relative to the run directory. Before that exists (``run_dir`` is None) the file
+    can't be checked.
+
     Args:
         analysis_settings_json (str): JSON file path to analysis settings file
+        run_dir (str, optional): the run directory a relative ``replace_file`` is resolved from
 
     Returns:
-        bool: True if the vulnerability replacements are present and valid, False otherwise
+        bool: True if the vulnerability replacements are present and valid, False otherwise or if not checked
     """
     if analysis_settings_json is None:
         return False
@@ -1025,7 +1029,10 @@ def validate_vulnerability_replacements(analysis_settings_json):
         logger.info('Vulnerability replacements are specified in the analysis settings file')
         return True
     if isinstance(vulnerability_replacements, str):
-        abs_path = os.path.abspath(vulnerability_replacements)
+        if run_dir is None and not os.path.isabs(vulnerability_replacements):
+            logger.info('Vulnerability replacements file will be read from the run directory: {}'.format(vulnerability_replacements))
+            return False
+        abs_path = os.path.abspath(os.path.join(run_dir or '', vulnerability_replacements))
         if not os.path.isfile(abs_path):
             logger.warning('Vulnerability replacements file does not exist: {}'.format(abs_path))
             return False

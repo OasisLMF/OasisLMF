@@ -701,7 +701,7 @@ def get_vulnerability_replacements(run_dir, vuln_ids_set):
         logger.warning(f"analysis_settings.json not found in {run_dir}.")
         return None
 
-    if not validate_vulnerability_replacements(settings_path):
+    if not validate_vulnerability_replacements(settings_path, run_dir):
         return None
 
     vulnerability_replacements_key = analysis_settings_loader(settings_path).get('vulnerability_adjustments')
@@ -720,7 +720,7 @@ def get_vulnerability_replacements(run_dir, vuln_ids_set):
         vuln_adj = np.array(flat_data, dtype=vulnerability_dtype)
     elif isinstance(vulnerability_replacements_field, str):
         # Load csv file
-        absolute_path = os.path.abspath(vulnerability_replacements_field)
+        absolute_path = os.path.abspath(os.path.join(run_dir, vulnerability_replacements_field))
         logger.debug(f"loading {absolute_path}")
         vuln_adj = np.loadtxt(absolute_path, dtype=vulnerability_dtype, delimiter=",", skiprows=1, ndmin=1)
     vuln_adj = np.array([adj_vuln for adj_vuln in vuln_adj if adj_vuln['vulnerability_id'] in vuln_ids_set],
