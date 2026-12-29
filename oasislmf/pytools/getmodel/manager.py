@@ -343,13 +343,14 @@ def load_vulns_bin_idx_adjusted(vulns_bin, vulns_idx_bin, vuln_map, vuln_map_key
     adj_vuln_index = 0
     hm_info, hm_lookup, hm_index = hm_unpack(vuln_map)
 
+    ids_to_replace = set()
+    if adj_vuln_data is not None:
+        for adj_vuln in adj_vuln_data:
+            ids_to_replace.add(adj_vuln['vulnerability_id'])
+
     for idx_i in range(vulns_idx_bin.shape[0]):
         vuln_idx = vulns_idx_bin[idx_i]
         vuln_id = vuln_idx['vulnerability_id']
-
-        # Check if current vulnerability id is in the adjustment data
-        while adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data) and adj_vuln_data[adj_vuln_index]['vulnerability_id'] < vuln_id:
-            adj_vuln_index += 1
 
         slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
         if slot != HM_NOT_FOUND:
@@ -359,13 +360,13 @@ def load_vulns_bin_idx_adjusted(vulns_bin, vulns_idx_bin, vuln_map, vuln_map_key
             start = (vuln_idx['offset'] - vuln_offset) // rowsize
             end = start + vuln_idx['size'] // rowsize
 
-            # Apply data from vulns_bin or adj_vuln_data
+            if vuln_id in ids_to_replace:
+                # Skip original curve data for replaced vulnerabilities
+                continue
+
+            # Apply data from vulns_bin
             for vuln_i in range(start, end):
-                if (adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data) and adj_vuln_data[adj_vuln_index]['vulnerability_id'] == vuln_id):
-                    load_vuln_probability(cur_vuln_array, adj_vuln_data[adj_vuln_index], vuln_id)
-                    adj_vuln_index += 1
-                else:
-                    load_vuln_probability(cur_vuln_array, vulns_bin[vuln_i], vuln_id)
+                load_vuln_probability(cur_vuln_array, vulns_bin[vuln_i], vuln_id)
 
     # Add remaining adj_vuln_data
     while adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data):
@@ -476,7 +477,7 @@ def load_vulns_bin_adjusted(vulns_bin, vuln_map, vuln_map_keys, num_damage_bins,
 
 
 @nb.njit(cache=True)
-def update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, adj_vuln_data):
+def update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, adj_vuln_data, num_damage_bins, num_intensity_bins):
     """Update the vulnerability array with adjustment data (used for parquet loading).
 
     Args:
@@ -484,11 +485,23 @@ def update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, adj_vul
         vuln_map (np.ndarray[uint8]): packed hashmap table mapping vuln_id to dense index.
         vuln_map_keys (np.ndarray[int32]): array of unique vulnerability ids (hashmap keys).
         adj_vuln_data (List[vulnerability_dtype]): The vulnerability adjustment data.
+        num_damage_bins (int): number of damage bins in the data
+        num_intensity_bins (int): the number of intensity bins
 
     Returns:
         3D array: The updated vulnerability data array.
     """
     hm_info, hm_lookup, hm_index = hm_unpack(vuln_map)
+    replaced_ids = set()
+    for adj_vuln in adj_vuln_data:
+        vuln_id = adj_vuln['vulnerability_id']
+        replaced_ids.add(vuln_id)
+        slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
+        if slot != HM_NOT_FOUND:
+            dense_i = hm_index[slot]
+            # Zero out original curve for the replaced vulnerability before applying adjustments
+            vuln_array[dense_i].fill(0)
+
     for adj_vuln in adj_vuln_data:
         vuln_id = adj_vuln['vulnerability_id']
         slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
@@ -611,7 +624,7 @@ def get_vulns(
                 vuln_array[dense_i] = vuln_array_parquet[i]
         # update vulnerability array with adjustment data if present
         if vuln_adj is not None and len(vuln_adj) > 0:
-            vuln_array = update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, vuln_adj)
+            vuln_array = update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, vuln_adj, num_damage_bins, num_intensity_bins)
         vuln_ids = vuln_map_keys.copy()
 
     else:
