@@ -2,6 +2,7 @@
 This file tests gulmc functionality
 """
 import filecmp
+import inspect
 import logging
 import os
 import shutil
@@ -13,12 +14,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from oasis_data_manager.filestore.backends.base import BaseStorage
+from oasis_data_manager.filestore.backends.local import LocalStorage
 from oasis_data_manager.filestore.config import get_storage_from_config_path
 from oasislmf.pytools.getmodel.common import FootprintHeader
 from oasislmf.pytools.getmodel.footprint import SHARED_MANIFEST, Footprint
 from oasislmf.pytools.gulmc.items import get_dynamic_footprint_adjustments
 from oasislmf.pytools.gulmc.manager import run as run_gulmc
-from oasislmf.pytools.gulmc.structure import create_gulmc_structure, dynamic_footprint_path
+from oasislmf.pytools.gulmc.structure import build_structures, create_gulmc_structure, dynamic_footprint_path
 from oasislmf.pytools.utils import assert_allclose
 from oasislmf.pytools.converters.bintocsv.manager import bintocsv
 from tests.pytools.utils import copy_test_model, read_gul_stream, set_coverage_buildings
@@ -683,14 +686,25 @@ def test_dynamic_footprint_structures_load_no_sections_unless_saved(tmp_path, fo
     assert footprint_reads
 
 
+@pytest.fixture
+def remote_storage_arguments(monkeypatch):
+    """Limit local storage to the get_storage_url arguments S3 and Azure accept; it takes any keyword itself."""
+    get_storage_url = LocalStorage.get_storage_url
+    signature = inspect.signature(BaseStorage.get_storage_url)
+
+    def checked_get_storage_url(self, *args, **kwargs):
+        signature.bind(self, *args, **kwargs)
+        return get_storage_url(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalStorage, 'get_storage_url', checked_get_storage_url)
+
+
 @pytest.mark.parametrize("weights, expected_warnings", [
     (False, []),
     (True, ['without an aggregate vulnerability table']),
 ], ids=["no-aggregate-files", "weights-only"])
-def test_aggregate_vulnerability_files_are_optional(tmp_path, caplog, weights, expected_warnings):
+def test_aggregate_vulnerability_files_are_optional(tmp_path, caplog, remote_storage_arguments, weights, expected_warnings):
     """A model without aggregate vulnerabilities logs no warning, unless it has weights that nothing uses."""
-    from oasislmf.pytools.gulmc.structure import build_structures
-
     run_dir = copy_test_model(tmp_path / 'run', TESTS_ASSETS_DIR.joinpath("test_adjustments_1"))
     if weights:
         run_dir.joinpath('static', 'weights.csv').write_text('areaperil_id,vulnerability_id,weight\n54,2,1.0\n')
@@ -699,3 +713,11 @@ def test_aggregate_vulnerability_files_are_optional(tmp_path, caplog, weights, e
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == len(expected_warnings), warnings
     assert all(expected in warning for expected, warning in zip(expected_warnings, warnings)), warnings
+
+
+def test_aggregate_vulnerability_without_weights_raises(tmp_path, remote_storage_arguments):
+    """Aggregate vulnerabilities can't be used without their weights: the error says where they are missing from."""
+    run_dir = copy_test_model(tmp_path / 'run', TESTS_ASSETS_DIR.joinpath("test_adjustments_1"))
+    run_dir.joinpath('static', 'aggregate_vulnerability.csv').write_text('aggregate_vulnerability_id,vulnerability_id\n100,2\n')
+    with pytest.raises(FileNotFoundError, match='Vulnerability weights file not found at .*static'):
+        build_structures(str(run_dir), set(), [], False, 'oasis_data_manager.df_reader.reader.OasisPandasReader')

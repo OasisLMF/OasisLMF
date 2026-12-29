@@ -485,11 +485,11 @@ def build_structures(run_dir, ignore_file_type, peril_filter, dynamic_footprint,
 
     if aggregate_vulnerability is not None and aggregate_weights is None:
         raise FileNotFoundError(
-            f"Vulnerability weights file not found at {model_storage.get_storage_url('', print_safe=True)[1]}"
+            f"Vulnerability weights file not found at {model_storage.get_storage_url('', encode_params=False)[1]}"
         )
     if aggregate_vulnerability is None and aggregate_weights is not None:
         logger.warning(
-            f"Vulnerability weights found at {model_storage.get_storage_url('', print_safe=True)[1]} without an "
+            f"Vulnerability weights found at {model_storage.get_storage_url('', encode_params=False)[1]} without an "
             "aggregate vulnerability table. The weights only apply to aggregate vulnerabilities, so they are ignored."
         )
 
