@@ -307,6 +307,31 @@ class TestGetVulns(TestCase):
             idx_with_adj = np.where(vulns_id_idx_adj == vuln_id)[0][0]
             self.assertTrue(np.array_equal(vuln_array_idx[idx_no_adj], vuln_array_idx_adj[idx_with_adj]))
 
+    def test_partial_replacement_drops_the_original_curve(self):
+        """A replacement that lists only some bins replaces the whole function, whatever the file format."""
+        settings = {'vulnerability_adjustments': {'replace_data': {'2': [[1, 1, 1.0]]}}}
+        idx_dir = os.path.join(self.temp_dir, 'with_idx')
+        os.makedirs(idx_dir)
+        shutil.copy(os.path.join(self.temp_dir, 'vul.bin'), os.path.join(idx_dir, 'vulnerability.bin'))
+        shutil.copy(os.path.join(self.temp_dir, 'vul.idx'), os.path.join(idx_dir, 'vulnerability.idx'))
+        cases = [('csv', self.static_path, self.ignore_file_type - {'csv'}),
+                 ('bin', self.static_path, self.ignore_file_type - {'bin'}),
+                 ('parquet', self.static_path, self.ignore_file_type - {'parquet'}),
+                 ('bin with idx', idx_dir, set())]
+        for name, model_dir, ignore_file_type in cases:
+            with self.subTest(name):
+                with mock.patch('os.path.exists', return_value=True), \
+                        mock.patch('oasislmf.pytools.getmodel.manager.analysis_settings_loader', return_value=settings), \
+                        mock.patch('oasislmf.utils.data.analysis_settings_loader', return_value=settings):
+                    vuln_array, vuln_ids, _ = get_vulns(LocalStorage(root_dir=model_dir, cache_dir=None), model_dir, self.vuln_map,
+                                                        self.vuln_map_keys, self.num_intensity_bins, ignore_file_type=ignore_file_type)
+                for vuln_id, vuln in zip(vuln_ids, vuln_array):
+                    expected = self.expected_outputs['vuln_array'][self.vuln_dict_base[vuln_id]]
+                    if vuln_id == 2:
+                        expected = np.zeros_like(expected)
+                        expected[0, 0] = 1.0
+                    np.testing.assert_array_equal(vuln, expected)
+
     def test_get_vulns_zipped(self):
         # zipped bin + idx, read under the ktools names (.z) and under the uncompressed names
         zip_dir = os.path.join(self.temp_dir, 'zipped')
