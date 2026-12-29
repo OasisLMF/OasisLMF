@@ -1483,7 +1483,7 @@ class TestValidateVulnerabilityReplacements(TestCase):
             with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
                     'replace_file': 'valid_path.csv'}}):
                 with patch('os.path.isfile', return_value=True):
-                    result = validate_vulnerability_replacements('dummy_path')
+                    result = validate_vulnerability_replacements('dummy_path', run_dir='run')
                     # Check that the log contains the expected substrings
                     self.assertTrue(result)
                     message_found = any('Vulnerability replacements found in file:' in args[0] and 'valid_path.csv' in args[0]
@@ -1494,7 +1494,7 @@ class TestValidateVulnerabilityReplacements(TestCase):
         with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
                 'replace_file': 'invalid_path.csv'}}):
             with patch('os.path.isfile', return_value=False):
-                result = validate_vulnerability_replacements('dummy_path')
+                result = validate_vulnerability_replacements('dummy_path', run_dir='run')
                 self.assertFalse(result)
                 message_found = any('Vulnerability replacements file does not exist:' in args[0] and 'invalid_path.csv' in args[0]
                                     for args, _ in self.mock_logger.warning.call_args_list)
@@ -1508,7 +1508,7 @@ class TestValidateVulnerabilityReplacements(TestCase):
             with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
                     'replace_file': 'invalid_contents.csv'}}):
                 with patch('os.path.isfile', return_value=True):
-                    validate_vulnerability_replacements('dummy_path')
+                    validate_vulnerability_replacements('dummy_path', run_dir='run')
                     message_found = any('does not have the expected columns.' in args[0] and 'invalid_contents.csv' in args[0]
                                         for args, _ in self.mock_logger.warning.call_args_list)
                     self.assertTrue(message_found, "Expected log message not found")
@@ -1520,7 +1520,7 @@ class TestValidateVulnerabilityReplacements(TestCase):
             with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
                     'replace_file': 'invalid_contents.csv'}}):
                 with patch('os.path.isfile', return_value=True):
-                    validate_vulnerability_replacements('dummy_path')
+                    validate_vulnerability_replacements('dummy_path', run_dir='run')
                     message_found = any('Vulnerability replacements file is not valid' in args[0] and 'invalid_contents.csv' in args[0]
                                         for args, _ in self.mock_logger.warning.call_args_list)
                     self.assertTrue(message_found, "Expected log message not found")
@@ -1532,10 +1532,18 @@ class TestValidateVulnerabilityReplacements(TestCase):
             with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
                     'replace_file': 'invalid_contents.csv'}}):
                 with patch('os.path.isfile', return_value=True):
-                    validate_vulnerability_replacements('dummy_path')
+                    validate_vulnerability_replacements('dummy_path', run_dir='run')
                     message_found = any('Vulnerability replacements file is not valid' in args[0] and 'invalid_contents.csv' in args[0]
                                         for args, _ in self.mock_logger.warning.call_args_list)
                     self.assertTrue(message_found, "Expected log message not found")
+
+    def test_relative_file_path_is_not_checked_without_a_run_directory(self):
+        with patch('oasislmf.utils.data.analysis_settings_loader', return_value={'vulnerability_adjustments': {
+                'replace_file': 'static/vuln_adj.csv'}}):
+            self.assertFalse(validate_vulnerability_replacements('dummy_path'))
+        self.mock_logger.warning.assert_not_called()
+        self.mock_logger.info.assert_called_with(
+            'Vulnerability replacements file will be read from the run directory: static/vuln_adj.csv')
 
 
 class TestValidateVulnCsvProbabilityDtype(TestCase):

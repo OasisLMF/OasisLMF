@@ -11,6 +11,7 @@ from oasislmf.pytools.common.hashmap import (
     _try_add_key as hm_try_add_key, index_dtype as hm_index_dtype,
     i_add_key_fail as hm_i_add_key_fail, new_slot_bit as hm_new_slot_bit,
 )
+from oasislmf.utils.path import setcwd
 from oasis_data_manager.filestore.backends.local import LocalStorage
 from oasislmf.pytools.converters.csvtobin.manager import csvtobin
 
@@ -242,6 +243,24 @@ class TestGetVulns(TestCase):
                     expected_index = self.vuln_dict_base[vuln_id]
                     actual_index = np.where(vulns_id == vuln_id)[0][0]
                     self.assertTrue(np.array_equal(vuln_array[actual_index], self.expected_outputs['vuln_array_adj'][expected_index]))
+
+    def test_relative_replace_file_is_read_from_the_run_directory(self):
+        """The directory the run was started from holds a file at the same relative path, which is not the one read."""
+        start_dir, run_dir = (os.path.join(self.temp_dir, name) for name in ('start', 'run'))
+        for directory, probability in [(start_dir, 0.25), (run_dir, 1.0)]:
+            os.makedirs(os.path.join(directory, 'static'))
+            pd.DataFrame({'vulnerability_id': [2], 'intensity_bin_id': [1], 'damage_bin_id': [1], 'probability': [probability]}).to_csv(
+                os.path.join(directory, 'static', 'vuln_adj.csv'), index=False)
+        settings = {'vulnerability_adjustments': {'replace_file': 'static/vuln_adj.csv'}}
+        model_storage = LocalStorage(root_dir=self.static_path, cache_dir=None)
+        with setcwd(start_dir), mock.patch('os.path.exists', return_value=True), \
+                mock.patch('oasislmf.pytools.getmodel.manager.analysis_settings_loader', return_value=settings), \
+                mock.patch('oasislmf.utils.data.analysis_settings_loader', return_value=settings):
+            for given_run_dir in (run_dir, os.path.join('..', 'run')):
+                with self.subTest(run_dir=given_run_dir):
+                    vuln_array, _, _ = get_vulns(model_storage, given_run_dir, self.vuln_map, self.vuln_map_keys,
+                                                 self.num_intensity_bins, ignore_file_type={'bin', 'parquet'})
+                    self.assertEqual(vuln_array[self.vuln_dict_base[2], 0, 0], 1.0)
 
     def test_get_vulns_compare(self):
         # First, run the function without any adjustments
