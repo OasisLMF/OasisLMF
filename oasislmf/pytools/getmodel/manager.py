@@ -340,42 +340,36 @@ def load_vulns_bin_idx_adjusted(vulns_bin, vulns_idx_bin, vuln_map, vuln_map_key
     n_vulns = len(vuln_map_keys)
     vuln_array = np.zeros((n_vulns, num_damage_bins, num_intensity_bins), dtype=oasis_float)
     vuln_ids = np.full(n_vulns, null_index)
-    adj_vuln_index = 0
+    ids_to_replace = set()
     hm_info, hm_lookup, hm_index = hm_unpack(vuln_map)
+
+    if adj_vuln_data is not None:
+        for adj_vuln in adj_vuln_data:
+            ids_to_replace.add(adj_vuln['vulnerability_id'])
 
     for idx_i in range(vulns_idx_bin.shape[0]):
         vuln_idx = vulns_idx_bin[idx_i]
         vuln_id = vuln_idx['vulnerability_id']
 
-        # Check if current vulnerability id is in the adjustment data
-        while adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data) and adj_vuln_data[adj_vuln_index]['vulnerability_id'] < vuln_id:
-            adj_vuln_index += 1
-
         slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
         if slot != HM_NOT_FOUND:
             dense_i = hm_index[slot]
             vuln_ids[dense_i] = vuln_id
+            if vuln_id in ids_to_replace:
+                continue
             cur_vuln_array = vuln_array[dense_i]
             start = (vuln_idx['offset'] - vuln_offset) // rowsize
             end = start + vuln_idx['size'] // rowsize
 
-            # Apply data from vulns_bin or adj_vuln_data
             for vuln_i in range(start, end):
-                if (adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data) and adj_vuln_data[adj_vuln_index]['vulnerability_id'] == vuln_id):
-                    load_vuln_probability(cur_vuln_array, adj_vuln_data[adj_vuln_index], vuln_id)
-                    adj_vuln_index += 1
-                else:
-                    load_vuln_probability(cur_vuln_array, vulns_bin[vuln_i], vuln_id)
+                load_vuln_probability(cur_vuln_array, vulns_bin[vuln_i], vuln_id)
 
-    # Add remaining adj_vuln_data
-    while adj_vuln_data is not None and adj_vuln_index < len(adj_vuln_data):
-        adj_vuln = adj_vuln_data[adj_vuln_index]
-        vuln_id = adj_vuln['vulnerability_id']
-        slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
-        if slot != HM_NOT_FOUND:
-            dense_i = hm_index[slot]
-            load_vuln_probability(vuln_array[dense_i], adj_vuln, vuln_id)
-        adj_vuln_index += 1
+    if adj_vuln_data is not None:
+        for adj_vuln in adj_vuln_data:
+            vuln_id = adj_vuln['vulnerability_id']
+            slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
+            if slot != HM_NOT_FOUND:
+                load_vuln_probability(vuln_array[hm_index[slot]], adj_vuln, vuln_id)
 
     return vuln_array, vuln_ids
 
@@ -477,7 +471,9 @@ def load_vulns_bin_adjusted(vulns_bin, vuln_map, vuln_map_keys, num_damage_bins,
 
 @nb.njit(cache=True)
 def update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, adj_vuln_data):
-    """Update the vulnerability array with adjustment data (used for parquet loading).
+    """Replace the functions listed in the adjustment data (used for parquet loading).
+
+    A listed function is cleared first, so bins the adjustment data leaves out are 0.
 
     Args:
         vuln_array (3D array): The vulnerability data array.
@@ -489,6 +485,11 @@ def update_vuln_array_with_adj_data(vuln_array, vuln_map, vuln_map_keys, adj_vul
         3D array: The updated vulnerability data array.
     """
     hm_info, hm_lookup, hm_index = hm_unpack(vuln_map)
+    for adj_vuln in adj_vuln_data:
+        slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, adj_vuln['vulnerability_id'])
+        if slot != HM_NOT_FOUND:
+            vuln_array[hm_index[slot]] = 0
+
     for adj_vuln in adj_vuln_data:
         vuln_id = adj_vuln['vulnerability_id']
         slot = hm_find_key(hm_info, hm_lookup, hm_index, vuln_map_keys, vuln_id)
