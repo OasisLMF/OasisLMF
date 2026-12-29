@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 from unittest.mock import patch
 
+from oasislmf.utils.path import setcwd
 from oasislmf.execution import runner
 from oasislmf.execution.resource_monitor import ResourceMonitor
 from oasislmf.execution.bash import bash_params, get_complex_model_cmd
+from oasislmf.execution.bin import prepare_run_directory
 from oasislmf.execution.runner import rerun
 from oasislmf.utils.exceptions import OasisException
 
@@ -251,7 +253,7 @@ class TestCustomGulcalcCommand(TestCase):
                     process_id=2, max_process_id=8, gul_alloc_rule=0, stderr_guard=False)
 
     def _assert_command(self, get_cmd):
-        binary_cmd = f"my_gulcalc -e 2 8 -a {os.path.abspath('analysis_settings.json')} -p input"
+        binary_cmd = f"my_gulcalc -e 2 8 -a {os.path.abspath(os.path.join('input', 'analysis_settings.json'))} -p input"
         self.assertEqual(get_cmd(**self._args(self.ITEM_OUTPUT)), binary_cmd + self.ITEM_OUTPUT)
         self.assertEqual(get_cmd(**self._args('')), binary_cmd)
 
@@ -259,11 +261,50 @@ class TestCustomGulcalcCommand(TestCase):
         with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
             self._assert_command(get_complex_model_cmd('my_gulcalc', {}))
 
+    def test_settings_path_resolved_from_the_run_directory(self):
+        # bash_params creates the builder before the caller moves into the run directory
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, setcwd(run_dir):
+            self.assertIn(f"-a {os.path.join(os.getcwd(), 'input', 'analysis_settings.json')} ",
+                          get_cmd(**self._args('')))
+
+    def test_settings_path_falls_back_to_the_run_directory_itself(self):
+        """An older run directory only has its settings at the root, where gulmc and getmodel also look."""
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, setcwd(run_dir):
+            with open('analysis_settings.json', 'w') as f:
+                f.write('{}')
+            self.assertIn(f"-a {os.path.join(os.getcwd(), 'analysis_settings.json')} ", get_cmd(**self._args('')))
+
+    def test_settings_path_exists_in_a_prepared_run_directory(self):
+        """``-a`` must name the user's settings as prepare_run_directory copies them into the run directory.
+
+        See https://github.com/OasisLMF/OasisLMF/issues/2394.
+        """
+        settings = '{"model_settings": {"event_set": "p"}}'
+        with mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'):
+            get_cmd = get_complex_model_cmd('my_gulcalc', {})
+        with TemporaryDirectory() as run_dir, TemporaryDirectory() as oasis_src_fp, \
+                TemporaryDirectory() as model_data_fp, TemporaryDirectory() as settings_dir:
+            analysis_settings_fp = os.path.join(settings_dir, 'my_settings.json')
+            with open(analysis_settings_fp, 'w') as f:
+                f.write(settings)
+            prepare_run_directory(run_dir, oasis_src_fp, model_data_fp, analysis_settings_fp)
+
+            with setcwd(run_dir):
+                args = get_cmd(**self._args('')).split()
+            settings_arg = args[args.index('-a') + 1]
+            self.assertTrue(os.path.isfile(settings_arg), f'{settings_arg} does not exist')
+            with open(settings_arg) as f:
+                self.assertEqual(f.read(), settings)
+
     def test_run_command(self):
         proc = mock.Mock(pid=1, returncode=0)
         proc.communicate.return_value = (b'', None)
         with TemporaryDirectory() as tmp_dir, \
-                mock.patch('oasislmf.execution.runner.shutil.which', return_value='/usr/bin/my_gulcalc'), \
+                mock.patch('oasislmf.execution.bash.shutil.which', return_value='/usr/bin/my_gulcalc'), \
                 mock.patch('oasislmf.execution.runner.check_custom_gulcalc_can_read_inputs'), \
                 mock.patch('oasislmf.execution.runner.genbash') as genbash, \
                 mock.patch('oasislmf.execution.runner.subprocess.Popen', return_value=proc), \
@@ -532,10 +573,10 @@ class TestRunCustomGulcalcCommand(TestCase):
     def test_custom_gulcalc_builds_its_own_command(self):
         getmodel_cmd = self._getmodel_cmd_passed_to_genbash(executables=['fake_gulcalc'], custom_gulcalc_cmd='fake_gulcalc')
 
-        binary_cmd = 'fake_gulcalc -e 2 4 -a {} -p input'.format(os.path.abspath('analysis_settings.json'))
+        binary_cmd = 'fake_gulcalc -e 2 4 -a {} -p input'.format(os.path.abspath(os.path.join('input', 'analysis_settings.json')))
         self.assertEqual(self._build(getmodel_cmd), binary_cmd + ' | tee fifo/gul_P2')
         self.assertEqual(self._build(getmodel_cmd, item_output=''), binary_cmd)
-        self.assertTrue(self._build(getmodel_cmd, stderr_guard=True).endswith(') 2>> log/gul_stderror.err'))
+        self.assertTrue(self._build(getmodel_cmd, stderr_guard=True).endswith(') 2>> $LOG_DIR/gul_stderror.err'))
 
     def test_custom_gulcalc_missing_from_path_is_an_error(self):
         with self.assertRaises(OasisException):

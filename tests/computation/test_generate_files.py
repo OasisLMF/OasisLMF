@@ -264,14 +264,15 @@ class TestGenFiles(ComputationChecker):
             expected_err_msg = f'Currency Convertion needs to be specified in order to convert term to reporting currency {CURRENCY}'
             self.assertIn(expected_err_msg, str(context.exception))
 
-    def test_files__model_settings_given__group_fields_are_missing__warning_logged(self):
+    def test_files__model_settings_given__group_fields_are_missing__no_warning(self):
+        # data_settings is optional: leaving it out uses the default group columns
         model_settings_file = self.tmp_files.get('model_settings_json').name
         with self.tmp_dir() as t_dir:
             with self._caplog.at_level(logging.WARN):
                 call_args = {**self.ri_args, 'oasis_files_dir': t_dir, 'model_settings_json': model_settings_file}
                 file_gen_return = self.manager.generate_files(**call_args)
-                self.assertIn('WARNING: Failed to load "damage_group_fields"', self._caplog.messages[0])
-                self.assertIn('WARNING: Failed to load "hazard_group_fields"', self._caplog.messages[1])
+                self.assertFalse([m for m in self._caplog.messages if 'group_fields' in m or 'data_settings' in m],
+                                 self._caplog.messages)
 
     def test_files__model_settings_given__group_fields_are_set(self):
         model_settings_file = self.tmp_files.get('model_settings_json')

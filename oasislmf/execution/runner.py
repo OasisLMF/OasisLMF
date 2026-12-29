@@ -1,7 +1,6 @@
 import glob
 import logging
 import os
-import shutil
 import subprocess
 import json
 import re
@@ -11,7 +10,8 @@ from ..utils.exceptions import OasisException
 from ..utils.log import oasis_log
 from ..utils.ping import oasis_ping
 from .bash import (bash_wrapper, check_custom_gulcalc_can_read_inputs, create_bash_analysis,
-                   create_bash_outputs, genbash, has_platform_progress)
+                   create_bash_outputs, genbash, get_complex_model_cmd, has_platform_progress,
+                   resolve_custom_gulcalc_cmd)
 from .resource_monitor import MONITORED_TOOLS, ResourceMonitor
 
 
@@ -196,61 +196,15 @@ def run(analysis_settings,
         ):
     model_df_engine = model_df_engine or df_engine
 
-    #  MOVED into bash_params #########################################
-    #  keep here for the moment and refactor after testing
-    #
-    #  Example:
-    #  from .bash import get_complex_model_cmd
-    #  <var> = get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings)
-    #
-    # If `given_gulcalc_cmd` is set then always run as a complex model
-    # and raise an exception when not found in PATH
-    if custom_gulcalc_cmd:
-        if not shutil.which(custom_gulcalc_cmd):
-            raise OasisException(
-                'Run error: Custom Gulcalc command "{}" explicitly set but not found in path.'.format(custom_gulcalc_cmd)
-            )
-    # when not set then fallback to previous behaviour:
-    # Check if a custom binary `<supplier>_<model>_gulcalc` exists in PATH
-    else:
-        inferred_gulcalc_cmd = "{}_{}_gulcalc".format(
-            analysis_settings.get('model_supplier_id'),
-            analysis_settings.get('model_name_id'))
-        if shutil.which(inferred_gulcalc_cmd):
-            custom_gulcalc_cmd = inferred_gulcalc_cmd
+    # an explicit custom gulcalc must be on PATH; otherwise `<supplier>_<model>_gulcalc` is used if it is
+    custom_gulcalc_cmd = resolve_custom_gulcalc_cmd(custom_gulcalc_cmd, analysis_settings)
 
     check_custom_gulcalc_can_read_inputs(
         'input', custom_gulcalc_cmd or (custom_get_getmodel_cmd and 'custom_get_getmodel_cmd'),
         custom_gulcalc_supports_packing)
 
-    # TODO: should be integrated into bash.py
-    if custom_gulcalc_cmd:
-        if not custom_get_getmodel_cmd:
-            def custom_get_getmodel_cmd(
-                number_of_samples,
-                gul_threshold,
-                use_random_number_file,
-                item_output,
-                process_id,
-                max_process_id,
-                gul_alloc_rule,
-                stderr_guard,
-                **kwargs
-            ):
-
-                cmd = "{} -e {} {} -a {} -p {}".format(
-                    custom_gulcalc_cmd,
-                    process_id,
-                    max_process_id,
-                    os.path.abspath("analysis_settings.json"),
-                    "input")
-                cmd = '{}{}'.format(cmd, item_output)
-                if stderr_guard:
-                    cmd = '({}) 2>> log/gul_stderror.err'.format(cmd)
-
-                return cmd
-
-    ###########################################################
+    if custom_gulcalc_cmd and not custom_get_getmodel_cmd:
+        custom_get_getmodel_cmd = get_complex_model_cmd(custom_gulcalc_cmd, analysis_settings)
 
     # Calls run_analysis + run_outputs in a single script
     progress_totals = genbash(

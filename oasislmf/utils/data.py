@@ -1011,8 +1011,19 @@ def validate_vulnerability_replacements(analysis_settings_json):
     """
     if analysis_settings_json is None:
         return False
+    return vulnerability_adjustments_have_valid_replacements(
+        analysis_settings_loader(analysis_settings_json).get('vulnerability_adjustments'))
 
-    vulnerability_adjustments_key = analysis_settings_loader(analysis_settings_json).get('vulnerability_adjustments')
+
+def vulnerability_adjustments_have_valid_replacements(vulnerability_adjustments_key):
+    """Validate the vulnerability replacements of an analysis settings ``vulnerability_adjustments`` entry.
+
+    Args:
+        vulnerability_adjustments_key (dict or None): the ``vulnerability_adjustments`` entry
+
+    Returns:
+        bool: True if the vulnerability replacements are present and valid, False otherwise
+    """
     if vulnerability_adjustments_key is None:
         return False
 

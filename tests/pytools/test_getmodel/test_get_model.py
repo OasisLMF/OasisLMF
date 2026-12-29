@@ -1,10 +1,14 @@
 from unittest import main, TestCase, mock
 
+import json
+import logging
 import os
 import shutil
 import tempfile
 
-from oasislmf.pytools.getmodel.manager import get_vulns
+from oasislmf.execution.bin import prepare_run_directory
+from oasislmf.pytools.getmodel.manager import get_vulns, get_vulnerability_replacements
+from oasislmf.pytools.gulmc.aggregate import get_vuln_rngadj
 from oasislmf.pytools.getmodel.vulnerability import vulnerability_to_parquet
 from oasislmf.pytools.common.hashmap import (
     init_dict as hm_init_dict, unpack as hm_unpack, rehash as hm_rehash,
@@ -685,6 +689,36 @@ class TestGetVulns(TestCase):
             with self.assertRaisesRegex(FileNotFoundError, msg):
                 vulnerability_to_parquet(run_dir)
 
+    def test_vulnerability_adjustments_read_from_a_prepared_run_directory(self):
+        """gulmc and getmodel find vulnerability_adjustments where prepare_run_directory puts the settings.
+
+        Neither is mocked, so a reader looking anywhere else in the run directory finds no
+        settings and silently skips the adjustments. See
+        https://github.com/OasisLMF/OasisLMF/issues/2394.
+        """
+        settings = {
+            'model_supplier_id': 'OasisLMF', 'model_name_id': 'PiWind', 'model_settings': {},
+            'gul_output': True, 'gul_summaries': [{'id': 1, 'ord_output': {'elt_sample': True}}],
+            'vulnerability_adjustments': {'adjustments': {'2': 0.5}, 'replace_data': {'2': [[1, 1, 1.0]]}},
+        }
+        run_dir = os.path.join(self.temp_dir, 'run')
+        source_dir = os.path.join(self.temp_dir, 'source')
+        os.makedirs(source_dir)
+        analysis_settings_fp = os.path.join(source_dir, 'my_settings.json')
+        with open(analysis_settings_fp, 'w') as f:
+            json.dump(settings, f)
+        prepare_run_directory(run_dir, source_dir, source_dir, analysis_settings_fp)
+
+        with self.subTest(reader='gulmc get_vuln_rngadj'):
+            vuln_adj = get_vuln_rngadj(run_dir, self.vuln_map, self.vuln_map_keys)
+            self.assertEqual(vuln_adj[self.vuln_dict_base[2]], 0.5)
+            self.assertEqual(vuln_adj[self.vuln_dict_base[1]], 1.0)
+
+        with self.subTest(reader='getmodel get_vulnerability_replacements'):
+            replacements = get_vulnerability_replacements(run_dir, set(self.vuln_map_keys))
+            self.assertIsNotNone(replacements)
+            self.assertEqual(replacements.tolist(), [(2, 1, 1, 1.0)])
+
     def tearDown(self):
         # numba leaks the arguments of a jitted function when an exception propagates into it from a jitted callee
         # (numba/numba#10803), so the error tests leave vulnerability.bin mapped and Windows can't delete it (#2238)
@@ -832,6 +866,32 @@ class GetModelTests(TestCase):
     #     print()
     #     print(second_vulnerability_array)
     #     print(vulnerability_array)
+
+
+ADJUSTMENTS_SETTINGS = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'test_adjustments_1', 'analysis_settings.json')
+
+
+def _write_replacement_settings(settings_fp):
+    with open(ADJUSTMENTS_SETTINGS) as f:
+        settings = json.load(f)
+    settings['vulnerability_adjustments'] = {'replace_data': {'1': [[1, 1, 0.5], [1, 2, 0.5]]}}
+    with open(settings_fp, 'w') as f:
+        json.dump(settings, f)
+
+
+def test_vulnerability_replacements_read_from_run_input_dir(tmp_path):
+    """A run directory keeps its analysis settings in input/."""
+    (tmp_path / 'input').mkdir()
+    _write_replacement_settings(tmp_path / 'input' / 'analysis_settings.json')
+    replacements = get_vulnerability_replacements(str(tmp_path), {1, 2})
+    assert replacements['vulnerability_id'].tolist() == [1, 1]
+    assert replacements['probability'].tolist() == [0.5, 0.5]
+
+
+def test_vulnerability_replacements_without_analysis_settings(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert get_vulnerability_replacements(str(tmp_path), {1}) is None
+    assert not caplog.records
 
 
 if __name__ == "__main__":
