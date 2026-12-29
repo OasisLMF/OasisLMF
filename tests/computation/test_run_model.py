@@ -128,6 +128,49 @@ class TestRunModel(ComputationChecker):
         expected_err_msg = "The parameter 'gulmc' has an invalid value 'invalid-string' for boolean."
         self.assertIn(expected_err_msg, str(context.exception))
 
+    def _run_model_exposure(self, **kwargs):
+        """Run `model run` on a two-location, two-portfolio file and return the exposure GenerateFiles receives."""
+        header, row = MIN_LOC.strip().splitlines()
+        loc_2 = row.replace('10002082046', '10002082047', 1).replace('1,A11111', '2,A11111', 1)
+        self.write_str(self.tmp_files.get('oed_location_csv'), '\n'.join([header, row, loc_2]) + '\n')
+
+        files_mock = MagicMock()
+        losses_mock = MagicMock()
+        losses_mock._get_output_dir.return_value = self.tmp_dirs.get('model_run_dir').name
+        with patch.object(oasislmf.computation.run.model, 'GenerateFiles', files_mock), \
+                patch.object(oasislmf.computation.run.model, 'GenerateLosses', losses_mock):
+            self.manager.run_model(**self.min_args, **kwargs)
+        return files_mock.call_args.kwargs['exposure_data']
+
+    def test_model_run__no_filter_keeps_every_location(self):
+        exposure_data = self._run_model_exposure()
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082046', '10002082047'])
+
+    def test_model_run__location_filter_is_applied(self):
+        exposure_data = self._run_model_exposure(location=['10002082047'])
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082047'])
+
+    def test_model_run__portfolio_filter_is_applied(self):
+        exposure_data = self._run_model_exposure(portfolio=['2'])
+        self.assertEqual(exposure_data.location.dataframe['LocNumber'].astype(str).tolist(), ['10002082047'])
+
+    def test_model_run__filters_keep_account_level_ri_scope(self):
+        """A blank LocNumber in the scope covers the whole account, so no filter may drop the row."""
+        self.write_str(self.tmp_files.get('oed_info_csv'), MIN_INF)
+        self.write_str(self.tmp_files.get('oed_scope_csv'), MIN_SCP.replace('10002082047', ''))
+        ri_files = {name: self.tmp_files[name].name for name in ('oed_accounts_csv', 'oed_info_csv', 'oed_scope_csv')}
+        for filters in ({'location': ['10002082047']}, {'portfolio': ['1']}, {'account': ['A11111']}):
+            with self.subTest(filters):
+                exposure_data = self._run_model_exposure(**ri_files, **filters)
+                self.assertEqual(exposure_data.ri_scope.dataframe['AccNumber'].tolist(), ['A11111'])
+
+    def test_model_run__filtered_run_checks_ri_scope(self):
+        self.write_str(self.tmp_files.get('oed_info_csv'), MIN_INF)
+        self.write_str(self.tmp_files.get('oed_scope_csv'), MIN_SCP.replace('1,1,A11111', '1,,A11111'))
+        ri_files = {name: self.tmp_files[name].name for name in ('oed_accounts_csv', 'oed_info_csv', 'oed_scope_csv')}
+        with self.assertRaisesRegex(OasisException, 'ri_scope'):
+            self._run_model_exposure(**ri_files, location=['10002082047'])
+
     def test_model_run__with_pre_analysis(self):
         pre_mock = MagicMock()
         files_mock = MagicMock()

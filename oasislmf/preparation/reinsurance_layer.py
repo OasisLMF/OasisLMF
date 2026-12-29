@@ -436,6 +436,11 @@ def write_files_for_reinsurance(ri_info_df, ri_scope_df, xref_descriptions_df, o
     assigned for each row of the reinsurance info dataframe. Finally, the
     Oasis structure is written out.
 
+    Contracts with no matching scope give no recovery. If that is every
+    contract of an inuring priority and risk level, their structure is still
+    written, as one layer left on the default no loss profiles, so the RI
+    levels do not depend on the scope.
+
     Args:
         ri_info_df (pandas.DataFrame): reinsurance info, one row per contract
         ri_scope_df (pandas.DataFrame): reinsurance scope, joined to ri_info_df on ReinsNumber
@@ -514,7 +519,17 @@ def write_files_for_reinsurance(ri_info_df, ri_scope_df, xref_descriptions_df, o
 
             del ri_info_no_fac
 
-            profile_maps = [xref_df.copy() for i in range(ri_df['layer_id'].max())]
+            if ri_df.empty:
+                logger.warning(
+                    f'No reinsurance scope found for the treaties with inuring priority {inuring_priority} '
+                    f'and risk level {risk_level}: they give no recovery'
+                )
+                layer_count = 1
+                ri_df['profile_id'] = NO_LOSS_PROFILE_ID
+            else:
+                layer_count = ri_df['layer_id'].max()
+
+            profile_maps = [xref_df.copy() for i in range(layer_count)]
             for i, df in enumerate(profile_maps):
                 df['layer_id'] = i + 1
             profile_map_df = pd.concat(profile_maps, ignore_index=True)

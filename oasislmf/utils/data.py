@@ -42,7 +42,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from ods_tools.oed import fill_empty, OedExposure, OdsException, AnalysisSettingHandler, ModelSettingHandler
+from ods_tools.oed import fill_empty, OedExposure, OedSource, OdsException, AnalysisSettingHandler, ModelSettingHandler
 from ods_tools.oed.oed_schema import OedSchema
 
 try:
@@ -809,6 +809,7 @@ def prepare_reinsurance_df(ri_info, ri_scope):
 
 
 OED_FILE_KEYS = ('location', 'account', 'ri_info', 'ri_scope')
+EXPOSURE_FILTER_KEYS = ('location_numbers', 'account_numbers', 'portfolio_numbers')
 
 
 def local_oed_files_as_paths(data_config):
@@ -831,6 +832,30 @@ def local_oed_files_as_paths(data_config):
     return data_config
 
 
+def load_exposure(data_config):
+    """Create the ``OedExposure`` of a computation step, applying the exposure filters to every file but ri_scope.
+
+    A blank PortNumber, AccNumber or LocNumber in ri_scope means the treaty is not restricted by that field.
+    ods_tools releases that drop those rows when a filter is set silently remove the treaty's cover. Scope rows
+    for locations outside the filter match nothing, so keeping the whole scope is right with any ods_tools release.
+
+    Args:
+        data_config (dict): keyword arguments for ``OedExposure``
+
+    Returns:
+        OedExposure: the filtered exposure, checked if ``check_oed`` is set in data_config
+    """
+    if data_config.get('ri_scope') is None or not any(data_config.get(key) for key in EXPOSURE_FILTER_KEYS):
+        return OedExposure(**data_config)
+
+    exposure_data = OedExposure(**{**data_config, 'ri_scope': None, 'check_oed': False})
+    exposure_data.ri_scope = OedSource.from_oed_info(
+        exposure_data, 'ReinsScope', OedExposure.resolve_oed_info(data_config['ri_scope'], exposure_data.df_engine))
+    if data_config.get('check_oed'):
+        exposure_data.check()
+    return exposure_data
+
+
 def get_exposure_data(computation_step, add_internal_col=False):
     try:
         if 'exposure_data' in computation_step.kwargs:
@@ -848,7 +873,7 @@ def get_exposure_data(computation_step, add_internal_col=False):
                 data_config["base_df_engine"] = computation_step.kwargs.get('base_df_engine', data_config.get("base_df_engine", None))
                 data_config["exposure_df_engine"] = computation_step.kwargs.get('exposure_df_engine', data_config.get("exposure_df_engine", None))
                 data_config["additional_fields"] = DEFAULT_ADDITIONAL_FIELDS
-                exposure_data = OedExposure(**local_oed_files_as_paths(data_config))
+                exposure_data = load_exposure(local_oed_files_as_paths(data_config))
             else:
                 logger.debug("ExposureData info was not created, oed input file must have default name (location, account, ...)")
                 # Set OED schema info/version priority based on CLI/config json first, then analysis_settings version

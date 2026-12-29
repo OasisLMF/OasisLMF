@@ -172,8 +172,15 @@ class TestGetExposureDataConfigSettings(ComputationChecker):
     def test_config_contains_all_expected_keys(self):
         expected = {'location', 'account', 'ri_info', 'ri_scope',
                     'oed_schema_info', 'currency_conversion', 'check_oed',
-                    'use_field', 'reporting_currency', 'backend_dtype'}
+                    'use_field', 'location_numbers', 'portfolio_numbers', 'account_numbers',
+                    'base_df_engine', 'exposure_df_engine', 'reporting_currency', 'backend_dtype'}
         self.assertEqual(set(self._config().keys()), expected)
+
+    def test_exposure_filters_are_passed_through(self):
+        config = self._config(location=['L1'], portfolio=['P1'], account=['A1'])
+        self.assertEqual(config['location_numbers'], ['L1'])
+        self.assertEqual(config['portfolio_numbers'], ['P1'])
+        self.assertEqual(config['account_numbers'], ['A1'])
 
 
 class TestOverrideParamPreExist(ComputationChecker):
@@ -338,6 +345,28 @@ class _RunExposureIntegrationBase(ComputationChecker):
             oed_accounts_csv=ACCOUNTS,
         )
         _assert_output_matches(out, EXPECTED_ACC_LOC)
+
+    def test_location_filter_keeps_only_that_location(self):
+        """Ground-up loss is per location, so the filtered run must match that location's rows of the full run."""
+        out = self._output_file()
+        self._run(
+            out,
+            oed_location_csv=LOCATION,
+            oed_accounts_csv=ACCOUNTS,
+            location=['10002082047'],
+        )
+        actual = pd.read_csv(out)
+        expected = pd.read_csv(EXPECTED_ACC_LOC)
+        expected = expected[expected['LocNumber'] == 10002082047]
+        self.assertEqual(actual['LocNumber'].unique().tolist(), [10002082047])
+        cols = ['PortNumber', 'AccNumber', 'LocNumber', 'PolNumber', 'coverage_type_id', 'loss_gul']
+        pd.testing.assert_frame_equal(
+            expected[cols].reset_index(drop=True),
+            actual[cols].reset_index(drop=True),
+            check_exact=False,
+            rtol=1e-4,
+            check_dtype=False,
+        )
 
     def test_extra_summary_col_already_in_the_level_matches_the_plain_run(self):
         """An extra_summary_cols entry the level already has is dropped rather than repeated.
@@ -585,6 +614,106 @@ class TestRunExposureRiLayer(ComputationChecker):
         self.assertEqual(sorted(ri_rows['loss_factor_idx'].unique()), [0, 1])
         totals = ri_rows.groupby('loss_factor_idx')['loss_ri'].sum()
         self.assertLess(totals[0], totals[1])
+
+
+class TestRunExposureFiltersWithRi(ComputationChecker):
+    """Exposure filters on a portfolio with reinsurance must match a location file cut by hand.
+
+    Two locations with the same TIV, one in account A11111 and one in A2, each with an insured loss of 87,000.
+    """
+    LOC_A1 = '10002082047'
+    LOC_A2 = '10002082046'
+    FILE_PARAMS = {
+        'location': 'oed_location_csv',
+        'account': 'oed_accounts_csv',
+        'ri_info': 'oed_info_csv',
+        'ri_scope': 'oed_scope_csv',
+    }
+
+    def setUp(self):
+        self.tmp = self.tmp_dir()
+        location = self._read(LOCATION)
+        location = location[location['LocNumber'].isin([self.LOC_A1, self.LOC_A2])].assign(BuildingTIV='790000')
+        self.location = location.assign(AccNumber=location['LocNumber'].map({self.LOC_A1: 'A11111', self.LOC_A2: 'A2'}))
+        account = self._read(ACCOUNTS)
+        self.account = pd.concat([account, account.assign(AccNumber='A2')])
+        self.ri_info = self._quota_share()
+
+    @staticmethod
+    def _read(path):
+        return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+    def _quota_share(self, **values):
+        """A quota share ceding half of each account's loss."""
+        return self._read(RI_INFO).assign(ReinsType='QS', RiskLevel='ACC', CededPercent='0.5', **values)
+
+    def _scope(self, *rows):
+        """Scope rows of the quota share, blank in every field not given."""
+        blank = dict.fromkeys(self._read(RI_SCOPE).columns, '')
+        return pd.DataFrame([{**blank, 'ReinsNumber': '1', 'PortNumber': '1', 'OEDVersion': '4.0.0', **row} for row in rows])
+
+    def _run(self, name, ri_scope, location_df=None, ri_info=None, **filters):
+        """Run in its own directory and return the (loss_il, loss_ri) of each location."""
+        run_dir = os.path.join(self.tmp.name, name)
+        os.makedirs(run_dir)
+        files = {
+            'location': self.location if location_df is None else location_df,
+            'account': self.account,
+            'ri_info': self.ri_info if ri_info is None else ri_info,
+            'ri_scope': ri_scope,
+        }
+        params = {}
+        for file_name, df in files.items():
+            params[self.FILE_PARAMS[file_name]] = os.path.join(run_dir, f'{file_name}.csv')
+            df.to_csv(params[self.FILE_PARAMS[file_name]], index=False)
+        output_file = os.path.join(run_dir, 'output.csv')
+        _run_exposure(output_file, run_dir=os.path.join(run_dir, 'run'), **params, **filters)
+        losses = pd.read_csv(output_file, dtype={'LocNumber': str}).groupby('LocNumber')[['loss_il', 'loss_ri']].sum()
+        return {loc_number: tuple(row.round(2)) for loc_number, row in losses.iterrows()}
+
+    def _assert_filter_matches_cut_file(self, ri_scope, kept, expected, **filters):
+        cut_file = self._run('cut', ri_scope, location_df=self.location[self.location['LocNumber'].isin(kept)])
+        self.assertEqual(cut_file, expected)
+        self.assertEqual(self._run('filtered', ri_scope, **filters), expected)
+
+    def test_location_no_treaty_covers_has_no_recovery(self):
+        self._assert_filter_matches_cut_file(
+            self._scope({'AccNumber': 'A2', 'LocNumber': self.LOC_A2}),
+            kept=[self.LOC_A1], expected={self.LOC_A1: (87000, 87000)}, location=[self.LOC_A1])
+
+    def test_account_filter_with_treaty_on_another_account_has_no_recovery(self):
+        self._assert_filter_matches_cut_file(
+            self._scope({'AccNumber': 'A2'}),
+            kept=[self.LOC_A1], expected={self.LOC_A1: (87000, 87000)}, account=['A11111'])
+
+    def test_location_filter_keeps_account_level_treaty(self):
+        self._assert_filter_matches_cut_file(
+            self._scope({'AccNumber': 'A11111'}),
+            kept=[self.LOC_A1], expected={self.LOC_A1: (87000, 43500)}, location=[self.LOC_A1])
+
+    def test_account_filter_keeps_portfolio_level_treaty(self):
+        self.ri_info = self._quota_share().assign(RiskLevel='SEL')
+        self._assert_filter_matches_cut_file(
+            self._scope({}),
+            kept=[self.LOC_A1], expected={self.LOC_A1: (87000, 43500)}, account=['A11111'])
+
+    def test_filter_listing_every_location_changes_nothing(self):
+        """The scope mixes an account level row with a location level one, so dropping only the first is silent."""
+        self._assert_filter_matches_cut_file(
+            self._scope({'AccNumber': 'A11111'}, {'AccNumber': 'A2', 'LocNumber': self.LOC_A2}),
+            kept=[self.LOC_A1, self.LOC_A2],
+            expected={self.LOC_A1: (87000, 43500), self.LOC_A2: (87000, 43500)},
+            location=[self.LOC_A1, self.LOC_A2])
+
+    def test_treaties_without_scope_give_no_recovery(self):
+        """An inuring priority with no scope still gets its RI level, whether or not another priority has one."""
+        ri_info = pd.concat([self._quota_share(), self._quota_share(ReinsNumber='2', InuringPriority='2')])
+        for name, reins_number, expected_net in (('one_priority', '2', 43500), ('no_priority', '3', 87000)):
+            with self.subTest(name):
+                losses = self._run(name, self._scope({'AccNumber': 'A11111', 'ReinsNumber': reins_number}), ri_info=ri_info)
+                self.assertEqual(losses, {self.LOC_A1: (87000, expected_net), self.LOC_A2: (87000, 87000)})
+                with open(os.path.join(self.tmp.name, name, 'run', 'ri_layers.json')) as f:
+                    self.assertEqual([layer['inuring_priority'] for layer in json.load(f).values()], [1, 2])
 
 
 def _write_tiv_multiplier_module(module_path):
