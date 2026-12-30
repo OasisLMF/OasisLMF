@@ -3,6 +3,7 @@ import struct
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -96,6 +97,26 @@ def test_fm():
 def test_gul():
     case_runner("bintocsv", "gul", "misc", "raw_guls")
     case_runner("csvtobin", "gul", "misc", "raw_guls", abnormal_dtype=True, stream_type=2, max_sample_index=1, packed=False)
+
+
+@pytest.mark.parametrize("file_type,id_col", [("fm", "output_id"), ("gul", "item_id")])
+def test_loss_stream_buffer_full(file_type, id_col):
+    """The output buffer filling up must not change the csv, wherever it fills: in the middle of an item (the rest
+    of the item's rows used to be written under event 0 and item 0), at the end of an item or at the end of an
+    event. The text is compared, not the parsed table, so that an empty line shows."""
+    ids = [(event, item, sidx) for event in (1, 2) for item in (1, 2, 3) for sidx in (1, 2, 3)]
+    expected = pd.DataFrame(ids, columns=["event_id", id_col, "sidx"])
+    expected["loss"] = np.arange(1., len(expected) + 1)
+    with TemporaryDirectory() as tmp:
+        expected.to_csv(Path(tmp, "in.csv"), index=False)
+        csvtobin(Path(tmp, "in.csv"), Path(tmp, "in.bin"), file_type, stream_type=2, max_sample_index=3)
+        bintocsv(Path(tmp, "in.bin"), Path(tmp, "whole.csv"), file_type)
+        whole = Path(tmp, "whole.csv").read_text()
+        pd.testing.assert_frame_equal(pd.read_csv(Path(tmp, "whole.csv")), expected, check_dtype=False)
+        for buffer_size in range(1, len(expected) + 2):
+            with patch(f"oasislmf.pytools.converters.bintocsv.utils.{file_type}.DEFAULT_BUFFER_SIZE", buffer_size):
+                bintocsv(Path(tmp, "in.bin"), Path(tmp, "out.csv"), file_type)
+            assert Path(tmp, "out.csv").read_text() == whole, f"{file_type} csv with a buffer of {buffer_size} rows"
 
 
 def test_gul_tobin_rejects_invalid_stream_type():

@@ -24,6 +24,8 @@ class FMReader(EventReader):
         read_buffer_state_dtype = np.dtype([
             ('len_sample', oasis_int),
             ('reading_losses', np.bool_),
+            ('current_event_id', event_id_dtype),
+            ('current_item_id', item_id_dtype),
         ])
 
         self.state = np.zeros(1, dtype=read_buffer_state_dtype)[0]
@@ -45,6 +47,10 @@ class FMReader(EventReader):
 
 @nb.njit(cache=True)
 def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id, data, idxs, state):
+    # Read from state, not from the event_id and item_id params: the caller passes 0 on a fresh call, also when it
+    # resumes in the middle of an item (output array full), where no header is read below to set them.
+    event_id = state["current_event_id"]
+    item_id = state["current_item_id"]
     last_event_id = event_id
     idx = idxs[0]
 
@@ -61,12 +67,16 @@ def read_buffer(byte_mv, cursor, valid_buff, event_id, item_id, data, idxs, stat
                 event_id_new, cursor = mv_read(byte_mv, cursor, event_id_dtype,
                                                event_id_dtype_size)
                 if last_event_id != 0 and event_id_new != last_event_id:
-                    # New event, return to process the previous event
+                    # New event, return to process the previous event. Clear current_event_id so that the
+                    # resumed call doesn't detect this same boundary again.
+                    state["current_event_id"] = 0
                     _update_idxs()
                     return cursor - event_id_dtype_size, last_event_id, item_id, 1
                 event_id = event_id_new
                 item_id, cursor = mv_read(byte_mv, cursor, item_id_dtype,
                                           item_id_dtype_size)
+                state["current_event_id"] = event_id
+                state["current_item_id"] = item_id
                 state["reading_losses"] = True
             else:
                 break  # Not enough for whole summary header
@@ -125,6 +135,8 @@ def fm_tocsv(stack, file_in, file_out, file_type, noheader):
 
     for event_id in fm_reader.read_streams(streams_in):
         idx = fm_reader.idx
+        if idx[0] == 0:
+            continue  # nothing was read for this event since the last write (the buffer filled at its last row)
         data = fm_reader.data[:idx[0]]
         write_ndarray_to_fmt_csv(
             file_out,
