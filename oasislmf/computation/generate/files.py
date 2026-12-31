@@ -432,10 +432,12 @@ class GenerateFiles(ComputationStep):
 
         damage_group_id_cols: List[str] = process_group_id_cols(group_id_cols=damage_group_id_cols,
                                                                 exposure_df_columns=location_df,
-                                                                has_correlation_groups=correlations)
+                                                                has_correlation_groups=correlations,
+                                                                default_group_id_cols=DAMAGE_GROUP_ID_COLS)
         hazard_group_id_cols: List[str] = process_group_id_cols(group_id_cols=hazard_group_id_cols,
                                                                 exposure_df_columns=location_df,
-                                                                has_correlation_groups=correlations)
+                                                                has_correlation_groups=correlations,
+                                                                default_group_id_cols=HAZARD_GROUP_ID_COLS)
         gul_inputs_df = get_gul_input_items(
             location_df,
             keys_df,
