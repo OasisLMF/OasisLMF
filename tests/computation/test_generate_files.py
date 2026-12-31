@@ -398,6 +398,43 @@ class TestGenFiles(ComputationChecker):
                 self.assertEqual(step.settings['data_settings']['hazard_group_fields'], fields)
 
     @patch('oasislmf.computation.generate.files.GenerateFiles._get_output_dir')
+    def test_files__cyber_class_of_business__no_location_file__missing_group_fields_use_the_account(self, mock_output_dir):
+        """Without a location file, the fallback group fields leave out LocNumber, which an account file doesn't have.
+
+        Four accounts with one peril each, so grouping by account gives 4 damage and 4 hazard
+        groups. Falling back to all the default fields failed with a KeyError on LocNumber.
+        """
+        model_settings_file = self.tmp_files.get('model_settings_json')
+        correlation_settings = [
+            {"peril_correlation_group": 1, "damage_correlation_value": "0.7", "hazard_correlation_value": "0.4"}]
+
+        for fields in ({'hazard_group_fields': ['areaperil_id']},
+                       {'damage_group_fields': ['LocNumber'], 'hazard_group_fields': ['LocNumber']}):
+            for correlations in (False, True):
+                with self.subTest(fields=fields, correlations=correlations), self.tmp_dir() as t_dir:
+                    self.write_json(model_settings_file, {
+                        "version": "3",
+                        "model_settings": {"correlation_settings": correlation_settings} if correlations else {},
+                        "lookup_settings": {"supported_perils": [
+                            {"id": "CSB", "desc": "Cyber Security Data and Privacy Breach", "peril_correlation_group": 1}]},
+                        "model_default_samples": 10,
+                        "data_settings": fields})
+                    run_dir = os.path.join(t_dir, 'runs', 'files-TIMESTAMP')
+                    mock_output_dir.return_value = run_dir
+                    self.manager.generate_files(
+                        oed_accounts_csv=str(CYBER_RI_DATA.joinpath('account.csv')),
+                        keys_data_path=str(CYBER_RI_DATA.joinpath('keys.csv')),
+                        keys_errors_path=str(CYBER_RI_DATA.joinpath('keys-errors.csv')),
+                        model_settings_json=model_settings_file.name,
+                        oasis_files_dir=t_dir,
+                    )
+                    items = np.fromfile(os.path.join(run_dir, 'items.bin'), dtype=items_dtype)
+                    hazard_group_ids = set(read_correlations(run_dir)['hazard_group_id'].tolist())
+
+                    self.assertEqual((len(set(items['group_id'].tolist())), len(hazard_group_ids)), (4, 4),
+                                     '(damage groups, hazard groups)')
+
+    @patch('oasislmf.computation.generate.files.GenerateFiles._get_output_dir')
     def test_files__the_deprecated_do_disaggregation_is_honoured_on_every_route(self, mock_output_dir):
         """do_disaggregation given on its own still chooses the mode; given with disaggregation, it loses.
 

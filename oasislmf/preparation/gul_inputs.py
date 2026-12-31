@@ -282,9 +282,11 @@ def process_group_id_cols(group_id_cols, exposure_df_columns, has_correlation_gr
     2. be listed as a useful internal col
 
     When no column is left, because every requested column is missing or none was requested,
-    ``default_group_id_cols`` is used instead, with a warning if columns were requested. Without
-    this, correlations would leave ``peril_correlation_group`` as the only column, and every
-    location in the portfolio would share one group per peril correlation group.
+    the valid columns of ``default_group_id_cols`` are used instead, with a warning if columns were
+    requested. Without this, correlations would leave ``peril_correlation_group`` as the only
+    column, and every location in the portfolio would share one group per peril correlation group.
+    An account-only portfolio, such as cyber, has no ``LocNumber``, so it falls back to
+    ``PortNumber`` and ``AccNumber``.
 
     Args:
         group_id_cols: (List[str]) the ID columns that are going to be filtered
@@ -305,10 +307,10 @@ def process_group_id_cols(group_id_cols, exposure_df_columns, has_correlation_gr
             warnings.warn('Column {} not found in loc file, or a valid internal oasis column'.format(col))
 
     if not filtered_cols:
+        filtered_cols = [col for col in default_group_id_cols if col in valid_cols]
         if group_id_cols:
-            warnings.warn('None of the group id columns {} is in the loc file or a valid internal oasis column, '
-                          'using the default group id columns {} instead'.format(list(group_id_cols), list(default_group_id_cols)))
-        filtered_cols = list(default_group_id_cols)
+            warnings.warn('None of the group id columns {} is in the exposure file or a valid internal oasis column, '
+                          'using the default group id columns {} instead'.format(list(group_id_cols), filtered_cols))
 
     if PERIL_CORRELATION_GROUP_COL not in filtered_cols and has_correlation_groups is True:
         filtered_cols.append(PERIL_CORRELATION_GROUP_COL)

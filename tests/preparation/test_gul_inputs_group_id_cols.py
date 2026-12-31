@@ -78,3 +78,17 @@ def test_every_column_missing_uses_the_default_columns_given():
                                        default_group_id_cols=['PortNumber', 'LocNumber'])
 
     assert result == ['PortNumber', 'LocNumber', PERIL_CORRELATION_GROUP_COL]
+
+
+@pytest.mark.parametrize('has_correlation_groups, expected', [
+    (False, ['PortNumber', 'AccNumber']),
+    (True, ['PortNumber', 'AccNumber', PERIL_CORRELATION_GROUP_COL]),
+])
+def test_default_columns_missing_from_the_exposure_are_left_out(has_correlation_groups, expected):
+    """An account-only portfolio, such as cyber, has no LocNumber. The warning names the columns used."""
+    with pytest.warns(UserWarning) as record:
+        result = process_group_id_cols(['LocNumber'], ['loc_id', 'PortNumber', 'AccNumber'],
+                                       has_correlation_groups=has_correlation_groups)
+
+    assert result == expected
+    assert "using the default group id columns ['PortNumber', 'AccNumber'] instead" in str(record[-1].message)
